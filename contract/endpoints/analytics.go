@@ -12,11 +12,10 @@ var (
 	GetAnalyticsFunnel   = New[GetAnalyticsFunnelQuery, apitypes.AnalyticsFunnel]("GET /v1/orgs/{org}/apps/{app}/analytics/funnel")
 	GetAnalyticsTable    = New[GetAnalyticsTableQuery, apitypes.AnalyticsTable]("GET /v1/orgs/{org}/apps/{app}/analytics/table")
 	GetAnalyticsChanges  = New[GetAnalyticsChangesQuery, apitypes.AnalyticsChanges]("GET /v1/orgs/{org}/apps/{app}/analytics/changes")
-	OpenAnalytics        = New[None, apitypes.AnalyticsOpen]("POST /v1/orgs/{org}/apps/{app}/analytics/open")
 	GetTraffic           = New[TrafficQuery, apitypes.AppTraffic]("GET /v1/orgs/{org}/apps/{app}/analytics/traffic")
 	GetTrafficRequests   = New[TrafficQuery, apitypes.AppTrafficRequests]("GET /v1/orgs/{org}/apps/{app}/analytics/traffic/requests")
 
-	_ = public.Add(GetAnalytics, GetAnalyticsVisitors, GetAnalyticsVisitor, GetAnalyticsChart, GetAnalyticsFunnel, GetAnalyticsTable, GetAnalyticsChanges, OpenAnalytics, GetTraffic, GetTrafficRequests)
+	_ = public.Add(GetAnalytics, GetAnalyticsVisitors, GetAnalyticsVisitor, GetAnalyticsChart, GetAnalyticsFunnel, GetAnalyticsTable, GetAnalyticsChanges, GetTraffic, GetTrafficRequests)
 )
 
 type GetAnalyticsQuery struct {

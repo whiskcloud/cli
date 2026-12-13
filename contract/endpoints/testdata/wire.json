@@ -565,17 +565,6 @@
       ],
       "type": "object"
     },
-    "apitypes.AnalyticsOpen": {
-      "properties": {
-        "url": {
-          "type": "string"
-        }
-      },
-      "required": [
-        "url"
-      ],
-      "type": "object"
-    },
     "apitypes.AnalyticsPrevious": {
       "properties": {
         "from": {
@@ -15408,11 +15397,6 @@
     "POST /v1/orgs/{org}/apps/{app}/active": {
       "answer": {
         "$ref": "#/$defs/apitypes.App"
-      }
-    },
-    "POST /v1/orgs/{org}/apps/{app}/analytics/open": {
-      "answer": {
-        "$ref": "#/$defs/apitypes.AnalyticsOpen"
       }
     },
     "POST /v1/orgs/{org}/apps/{app}/cdn/purge": {
