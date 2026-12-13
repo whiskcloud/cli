@@ -364,12 +364,22 @@
     "short": "Set the name the app is shown by, on its sign-in pages and emails too; its address stays"
    },
    {
+    "usage": "whisk apps find \u003cname\u003e",
+    "short": "Find an app by name in every business you belong to"
+   },
+   {
     "usage": "whisk apps info [\u003cslug\u003e]",
     "short": "Show one app"
    },
    {
     "usage": "whisk apps list",
-    "short": "List the org's apps"
+    "short": "List the org's apps, or with --all every business's",
+    "flags": [
+     {
+      "name": "--all",
+      "usage": "list the apps of every business you belong to"
+     }
+    ]
    },
    {
     "usage": "whisk apps move \u003capp\u003e --to \u003cbusiness\u003e",

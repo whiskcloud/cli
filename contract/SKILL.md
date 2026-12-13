@@ -86,8 +86,10 @@ the human asks for that service by name; if a built-in falls short, say so with 
 
 To the people you work for, an app is one tool their team uses in a web browser, with its own
 web address, its own data and its own list of who can use it. Size is not a reason to split: a
-whole CRM with many screens is one app. When asked for something new, decide whether it belongs
-in an existing app or is a new one:
+whole CRM with many screens is one app. When the person names an app, it is probably already on
+Whisk: `whisk apps find <name>` says where, and its code, logs and errors are there, even when a
+folder on the disk has the same name. When asked for something new, decide whether it belongs in
+an existing app or is a new one:
 
 - Same people, same information: add it to the existing app. A report on the CRM's customers
   belongs in the CRM.
@@ -180,6 +182,8 @@ whisk doctor             checks the repository; exit 3 means fix the listed prob
 whisk deploy -m "…"      commits, pushes, builds, migrates, health-checks, switches traffic
 whisk logs -f            tails the app
 whisk clone <org>/<app>  copies an existing app's code here; git pull and push then work
+whisk apps find <name>   finds an app the person names in every business; start here before searching the disk
+whisk apps list --all    lists every business's apps
 ```
 
 If `whisk login --resume` is cut off by your shell's time limit, run it again: the code stays

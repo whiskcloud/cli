@@ -303,8 +303,12 @@ func TestLoginForTheWholeAccount(t *testing.T) {
 
 	b.orgs = []string{"acme", "sober"}
 	r = runCLI(t, t.TempDir(), env, store, "apps", "list", "--json")
+	if listed, _ := r.JSON["businesses"].([]any); r.Code != 0 || len(listed) != 2 {
+		t.Fatalf("apps list with two orgs lists both: %+v", r)
+	}
+	r = runCLI(t, t.TempDir(), env, store, "apps", "info", "crm", "--json")
 	e, _ := r.JSON["error"].(map[string]any)
 	if r.Code == 0 || e["code"] != "INVALID_REQUEST" || !strings.Contains(e["message"].(string), "acme, sober") {
-		t.Fatalf("apps list with two orgs: %+v", r)
+		t.Fatalf("apps info with two orgs: %+v", r)
 	}
 }
