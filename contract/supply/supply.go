@@ -291,11 +291,13 @@ type Problem struct {
 	Published time.Time `json:"published,omitzero"`
 	Ready     time.Time `json:"ready,omitzero"`
 	Reason    string    `json:"reason,omitempty"`
+	Settle    string    `json:"settle,omitempty"`
 }
 
 type Age struct {
 	Published time.Time
 	Err       string
+	Releases  []Release
 }
 
 func Needs(added []Package, allow map[string]string) []Package {
@@ -308,10 +310,8 @@ func Needs(added []Package, allow map[string]string) []Package {
 	return out
 }
 
-func Decide(added []Package, ages map[string]Age, allow map[string]string, now time.Time, days int) []Problem {
-	if days <= 0 {
-		days = DefaultDays
-	}
+func Decide(added []Package, ages map[string]Age, allow map[string]string, now time.Time, asked int) []Problem {
+	days := waitDays(asked)
 	wait := time.Duration(days) * 24 * time.Hour
 	out := []Problem{}
 	for _, p := range added {
@@ -335,7 +335,8 @@ func Decide(added []Package, ages map[string]Age, allow map[string]string, now t
 			out = append(out, Problem{Code: CodeAgeUnknown, Package: p, Reason: why})
 		case now.Sub(a.Published) < wait:
 			out = append(out, Problem{Code: CodeTooNew, Package: p, Published: a.Published, Ready: a.Published.Add(wait),
-				Reason: fmt.Sprintf("published %s, under %d days ago", a.Published.UTC().Format(time.RFC3339), days)})
+				Reason: fmt.Sprintf("published %s, under %d days ago", a.Published.UTC().Format(time.RFC3339), days),
+				Settle: SettleOn(p.Version, a.Releases, now.Add(-wait))})
 		}
 	}
 	return out
@@ -368,24 +369,46 @@ func Worst(problems []Problem) Problem {
 
 func AgeKey(p Package) string { return p.Ecosystem + " " + p.Key() }
 
-func Message(problems []Problem, days int) string {
+func waitDays(days int) int {
 	if days <= 0 {
-		days = DefaultDays
+		return DefaultDays
 	}
+	return days
+}
+
+func Message(problems []Problem, asked int) string {
 	if len(problems) == 0 {
 		return ""
 	}
-	var b strings.Builder
-	for _, p := range problems {
-		fmt.Fprintf(&b, "%s: %s %s in %s: %s.", p.Code, p.Package.Ecosystem, p.Package.Key(), p.Package.Lockfile, p.Reason)
-		if !p.Ready.IsZero() {
-			fmt.Fprintf(&b, " It can land from %s.", p.Ready.UTC().Format(time.RFC3339))
+	days := waitDays(asked)
+	lines := slices.Collect(func(yield func(string) bool) {
+		for _, p := range problems {
+			if !yield(problemLine(p)) {
+				return
+			}
 		}
-		b.WriteString("\n")
-	}
-	fmt.Fprintf(&b, "Fix: pick a version published at least %d days ago (npm: npm install NAME@VERSION; "+
-		"Go: go get MODULE@VERSION; uv: uv add NAME==VERSION), from the registry, and commit the lockfile. "+
+	})
+	return strings.Join(lines, "") + fmt.Sprintf("Fix: run `whisk packages settle`, which moves each back to the newest version published at least %d days ago "+
+		"that its dependents allow, and commit the lockfile (Go: go get MODULE@VERSION by hand). "+
 		"Only when a newer version fixes a hole the code is open to and cannot wait, add a file under %s/ "+
 		"with the line `NAME@VERSION why it cannot wait`; it lets that version past the wait alone.\n", days, AllowDir)
-	return b.String()
+}
+
+func problemLine(p Problem) string {
+	return p.Code + ": " + p.Package.Ecosystem + " " + p.Package.Key() + " in " + p.Package.Lockfile + ": " + p.Reason + "." +
+		settleNote(p.Settle) + readyNote(p.Ready) + "\n"
+}
+
+func settleNote(v string) string {
+	if v == "" {
+		return ""
+	}
+	return " " + v + " is old enough."
+}
+
+func readyNote(t time.Time) string {
+	if t.IsZero() {
+		return ""
+	}
+	return " It can land from " + t.UTC().Format(time.RFC3339) + "."
 }

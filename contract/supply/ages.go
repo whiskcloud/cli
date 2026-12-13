@@ -147,9 +147,10 @@ func AgesOf(known map[string]time.Time, answers []Answer) map[string]Age {
 		out[k] = Age{Published: t}
 	}
 	for _, a := range answers {
+		releases := ReleasesIn(a)
 		for _, v := range a.Ask.Versions {
 			t, err := publishedIn(a, v)
-			out[AgeKey(Package{Ecosystem: a.Ask.Ecosystem, Name: a.Ask.Name, Version: v})] = ageOf(t, err)
+			out[AgeKey(Package{Ecosystem: a.Ask.Ecosystem, Name: a.Ask.Name, Version: v})] = withReleases(ageOf(t, err), releases)
 		}
 	}
 	return out
@@ -163,6 +164,10 @@ func Learned(ages map[string]Age) map[string]time.Time {
 		}
 	}
 	return out
+}
+
+func withReleases(a Age, releases []Release) Age {
+	return Age{Published: a.Published, Err: a.Err, Releases: releases}
 }
 
 func ageOf(t time.Time, err error) Age {

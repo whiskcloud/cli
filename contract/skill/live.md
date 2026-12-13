@@ -127,6 +127,14 @@ by request; the human sees everything with `whisk open analytics`. Visits are ke
 that it counts visits with Whisk's analytics, without cookies, and for how long. Do not add another analytics
 tool unless the human names one.
 
+**New package versions wait a week.** A deploy refuses a package version published under 7 days
+ago (`PACKAGE_TOO_NEW`), since a poisoned release is usually found and pulled within that time.
+Install as usual, then run `whisk packages settle`: it moves every version under a week old in
+package-lock.json, uv.lock and Cargo.lock back to the newest of its series that is old enough, with
+the package manager itself, and leaves the lockfiles to commit. To pin a version in a manifest,
+`whisk packages ready cargo chrono` (or `npm`, `pypi`) lists the newest of each series that is old
+enough. Never pick versions by hand from publish dates.
+
 **Known vulnerabilities in packages (Business plan).** Whisk checks the live app's packages after
 every production deploy and daily: the image (base image packages and everything installed in it)
 and every lockfile in the commit. `whisk status` says how many findings need fixing now; `whisk

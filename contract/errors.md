@@ -2764,12 +2764,12 @@ name is right, nothing needs doing.
 
 Status: - · Surface: deploy, cli
 
-When: a package version the deploy adds was published under 7 days ago. New releases wait a week, since a poisoned release is usually found and pulled within that time. `details.package` names it and `details.ready` says when it can deploy.
+When: a package version the deploy adds was published under 7 days ago. New releases wait a week, since a poisoned release is usually found and pulled within that time. `details.package` names it, `details.settle` the newest version of its series old enough to deploy, and `details.ready` when it can deploy itself.
 
-Fix: Pick a version published at least 7 days ago and commit the lockfile. Only when a newer version fixes a security hole that cannot wait, add a file under .whisk/new-packages/ with the line `NAME@VERSION why it cannot wait`.
+Fix: Run `whisk packages settle` to move each back to the newest version published at least 7 days ago, then commit the lockfile. Only when a newer version fixes a security hole that cannot wait, add a file under .whisk/new-packages/ with the line `NAME@VERSION why it cannot wait`.
 
 ```json
-{"error":{"code":"PACKAGE_TOO_NEW","message":"npm vite@8.4.0 in package-lock.json was published 2026-11-26T10:59:36Z, under 7 days ago.","fix":"Pick a version published at least 7 days ago and commit the lockfile. Only when a newer version fixes a security hole that cannot wait, add a file under .whisk/new-packages/ with the line `NAME@VERSION why it cannot wait`.","details":{"package":{"ecosystem":"npm","name":"vite","version":"8.4.0","lockfile":"package-lock.json"},"published":"2026-11-26T10:59:36Z","ready":"2026-12-03T10:59:36Z"},"docs":"https://skill.whisk.run/errors/PACKAGE_TOO_NEW"}}
+{"error":{"code":"PACKAGE_TOO_NEW","message":"npm vite@8.4.0 in package-lock.json was published 2026-11-26T10:59:36Z, under 7 days ago.","fix":"Run `whisk packages settle` to move each back to the newest version published at least 7 days ago, then commit the lockfile. Only when a newer version fixes a security hole that cannot wait, add a file under .whisk/new-packages/ with the line `NAME@VERSION why it cannot wait`.","details":{"package":{"ecosystem":"npm","name":"vite","version":"8.4.0","lockfile":"package-lock.json"},"published":"2026-11-26T10:59:36Z","ready":"2026-12-03T10:59:36Z","settle":"8.3.2"},"docs":"https://skill.whisk.run/errors/PACKAGE_TOO_NEW"}}
 ```
 
 ## SCAN_FIX_FAILED

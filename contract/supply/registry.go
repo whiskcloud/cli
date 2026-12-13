@@ -81,3 +81,12 @@ func (c *Cache) learn(found map[string]time.Time) {
 	defer c.mu.Unlock()
 	c.seen = admitted(c.seen, found, c.max)
 }
+
+func FetchReleases(ctx context.Context, o Options, ecosystem, name string) ([]Release, error) {
+	client := clientOr(o.Client, runhttp.Client(60*time.Second))
+	body, err := fetch(ctx, client, ReleasesURL(ecosystem, name, RegistriesOf(o)))
+	if err != nil {
+		return nil, err
+	}
+	return ReleasesOf(ecosystem, body), nil
+}

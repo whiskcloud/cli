@@ -1700,6 +1700,20 @@
       "usage": "the commit holding the change (default the working tree)"
      }
     ]
+   },
+   {
+    "usage": "whisk packages ready REGISTRY NAME",
+    "short": "The newest versions of a package published a week ago or more, one per series"
+   },
+   {
+    "usage": "whisk packages settle",
+    "short": "Move every package version under a week old back to the newest one published a week ago or more",
+    "flags": [
+     {
+      "name": "--base string",
+      "usage": "the commit to measure from (default HEAD)"
+     }
+    ]
    }
   ]
  },
