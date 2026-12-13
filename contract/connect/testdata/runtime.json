@@ -1,0 +1,804 @@
+{
+  "env": {
+    "secrets": {
+      "KEY": "s3cret",
+      "USER": "ann"
+    },
+    "request": {
+      "method": "POST",
+      "url": "https://api.example.com/v1/items?b=2&a=1",
+      "host": "api.example.com",
+      "path": "/v1/items",
+      "query": "b=2&a=1",
+      "body": "{\"x\":1}"
+    },
+    "token": "tok",
+    "now_ms": 1767323045678,
+    "nonce": "n0nce",
+    "uuid": "u-u-i-d"
+  },
+  "templates": [
+    {
+      "src": "Bearer {secret.KEY}",
+      "ctx": "call",
+      "out": "Bearer s3cret"
+    },
+    {
+      "src": "{basic(secret.USER, secret.KEY)}",
+      "ctx": "call",
+      "out": "Basic YW5uOnMzY3JldA=="
+    },
+    {
+      "src": "{hex(hmac_sha256(secret.KEY, concat(request.method, '\\n', request.path, '\\n', time.unix)))}",
+      "ctx": "call",
+      "out": "a2ea6a18eda0f96b23c9d4328c305d972c12504132eeafb715ed0cdfed3bf907"
+    },
+    {
+      "src": "{base64(sha256(request.body))}",
+      "ctx": "call",
+      "out": "UEG/H3E98gR4Q1PoL2pKU1kxy2Tx9LSlrq/8tyCRiyI="
+    },
+    {
+      "src": "{base64url(sha256(request.body))}",
+      "ctx": "call",
+      "out": "UEG_H3E98gR4Q1PoL2pKU1kxy2Tx9LSlrq_8tyCRiyI"
+    },
+    {
+      "src": "{time.rfc3339}|{time.http}|{time.amz}|{time.date}|{time.unix_ms}",
+      "ctx": "call",
+      "out": "2026-01-02T03:04:05Z|Fri, 02 Jan 2026 03:04:05 GMT|20260102T030405Z|20260102|1767323045678"
+    },
+    {
+      "src": "{urlencode('a b/c?d&e=é')}",
+      "ctx": "call",
+      "out": "a%20b%2Fc%3Fd%26e%3D%C3%A9"
+    },
+    {
+      "src": "{upper('abc')}{lower('ÀBC')}[{trim('  x  ')}]",
+      "ctx": "call",
+      "out": "ABCàbc[x]"
+    },
+    {
+      "src": "{sort_query(request.query)}",
+      "ctx": "call",
+      "out": "a=1&b=2"
+    },
+    {
+      "src": "{add(time.unix, 60)} {add(' 2', -3)}",
+      "ctx": "call",
+      "error": "in {add(' 2', -3)}: add: takes whole numbers"
+    },
+    {
+      "src": "{json('iss', secret.USER, 'n', 5, 'o', json('a', '<&>'))}",
+      "ctx": "call",
+      "out": "{\"iss\":\"ann\",\"n\":5,\"o\":{\"a\":\"\\u003c\\u0026\\u003e\"}}"
+    },
+    {
+      "src": "{jwt('HS256', secret.KEY, json('iss', secret.USER, 'exp', add(time.unix, 300)), 'kid-1')} gitleaks:allow",
+      "ctx": "call",
+      "out": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCIsImtpZCI6ImtpZC0xIn0.eyJpc3MiOiJhbm4iLCJleHAiOjE3NjczMjMzNDV9.9k5wcscC2AU4eN6zV_536y__fzNHazhCA9kc4t7afLo gitleaks:allow"
+    },
+    {
+      "src": "{base64_decode('aGVsbG8')}{base64_decode('aGk=')}{hex_decode(' 6869 ')}",
+      "ctx": "call",
+      "out": "hellohihi"
+    },
+    {
+      "src": "{{literal}} {token} {nonce} {uuid}",
+      "ctx": "call",
+      "out": "{literal} tok n0nce u-u-i-d"
+    },
+    {
+      "src": "{ concat ( 'a' , 'b' ) }",
+      "ctx": "call",
+      "out": "ab"
+    },
+    {
+      "src": "{'it\\'s'}",
+      "ctx": "call",
+      "out": "it's"
+    },
+    {
+      "src": "{secret.MISSING}",
+      "ctx": "call",
+      "error": "MISSING has no value"
+    },
+    {
+      "src": "{request.body",
+      "ctx": "call",
+      "error": "unclosed { at 0"
+    },
+    {
+      "src": "a } b",
+      "ctx": "call",
+      "error": "unmatched } at 2; write }} for a literal brace"
+    },
+    {
+      "src": "{nope}",
+      "ctx": "call",
+      "error": "in {nope}: nope: unknown reference; use secret, request, time, nonce, uuid or token"
+    },
+    {
+      "src": "{secret.lower}",
+      "ctx": "call",
+      "error": "in {secret.lower}: secret.lower: write secret.NAME with NAME in upper snake case"
+    },
+    {
+      "src": "{frob(1)}",
+      "ctx": "call",
+      "error": "in {frob(1)}: unknown function frob; one of add, base64, base64_decode, base64url, basic, concat, hex, hex_decode, hmac_sha1, hmac_sha256, hmac_sha512, json, jwt, lower, sha1, sha256, sha512, sign, sort_query, trim, upper, urlencode"
+    },
+    {
+      "src": "{add('x', 1)}",
+      "ctx": "call",
+      "error": "in {add('x', 1)}: add: takes whole numbers"
+    },
+    {
+      "src": "{add(1)}",
+      "ctx": "call",
+      "error": "in {add(1)}: add takes 2 arguments"
+    },
+    {
+      "src": "{json('a')}",
+      "ctx": "call",
+      "error": "in {json('a')}: json: takes name, value pairs"
+    },
+    {
+      "src": "{jwt('HS256', 'k', json('a', 1))}",
+      "ctx": "call",
+      "error": "jwt: its claims need exp, at most 3600 seconds after time.unix"
+    },
+    {
+      "src": "{jwt('XX', 'k', json())}",
+      "ctx": "call",
+      "error": "in {jwt('XX', 'k', json())}: jwt: XX is not one of ES256, EdDSA, HS256, HS384, HS512, PS256, RS256, RS384, RS512"
+    },
+    {
+      "src": "{jwt(secret.KEY, 'k', json())}",
+      "ctx": "call",
+      "error": "in {jwt(secret.KEY, 'k', json())}: jwt: the algorithm is a quoted name, for example 'RS256'"
+    },
+    {
+      "src": "{jwt('HS256', 'k', json('exp', add(time.unix, 99999)))}",
+      "ctx": "call",
+      "error": "jwt: exp must be after time.unix and at most 3600 seconds after it"
+    },
+    {
+      "src": "{jwt('HS256', 'k', json('exp', add(time.unix, 60), 'p', request.path))}",
+      "ctx": "call",
+      "error": "in {jwt('HS256', 'k', json('exp', add(time.unix, 60), 'p', request.path))}: jwt: its claims and key id are the recipe's own; they may read secrets, the time, nonce and uuid, never the request the app sends"
+    },
+    {
+      "src": "{request.method}",
+      "ctx": "step",
+      "error": "in {request.method}: request.method: the request is not available while a token is fetched"
+    },
+    {
+      "src": "{token}",
+      "ctx": "step",
+      "error": "in {token}: token: token needs a token step under auth.token or a sign-in under auth.sign_in, and is not available inside either"
+    },
+    {
+      "src": "{time.week}",
+      "ctx": "call",
+      "error": "in {time.week}: time.week: one of time.unix, time.unix_ms, time.rfc3339, time.http, time.amz, time.date"
+    },
+    {
+      "src": "{nonce.x}",
+      "ctx": "call",
+      "error": "in {nonce.x}: nonce.x: takes no field"
+    },
+    {
+      "src": "{'a\\nb'}",
+      "ctx": "call",
+      "error": "a rendered value contains a line break"
+    },
+    {
+      "src": "{hex_decode('zz')}",
+      "ctx": "call",
+      "error": "hex_decode: encoding/hex: invalid byte: U+007A 'z'"
+    },
+    {
+      "src": "{hex_decode('abc')}",
+      "ctx": "call",
+      "error": "hex_decode: encoding/hex: odd length hex string"
+    },
+    {
+      "src": "{base64_decode('a')}",
+      "ctx": "call",
+      "error": "base64_decode: illegal base64 data at input byte 0"
+    },
+    {
+      "src": "{'unclosed}",
+      "ctx": "call",
+      "error": "unclosed { at 0"
+    },
+    {
+      "src": "{concat('a' 'b')}",
+      "ctx": "call",
+      "error": "in {concat('a' 'b')}: expected , or ) in concat("
+    },
+    {
+      "src": "{concat('a',}",
+      "ctx": "call",
+      "error": "in {concat('a',}: empty expression"
+    },
+    {
+      "src": "{12x}",
+      "ctx": "call",
+      "error": "in {12x}: unexpected \"x\""
+    },
+    {
+      "src": "{-}",
+      "ctx": "call",
+      "error": "in {-}: bad number \"-\""
+    },
+    {
+      "src": "{}",
+      "ctx": "call",
+      "error": "in {}: empty expression"
+    },
+    {
+      "src": "{@}",
+      "ctx": "call",
+      "error": "in {@}: unexpected \"@\""
+    }
+  ],
+  "place": [
+    {
+      "body": {
+        "/params/key": "{secret.KEY}"
+      },
+      "in": "{\"params\":{\"n\":1.50,\"key\":\"x\"},\"b\":[1,2],\"h\":\"<a&b>\\u2028\"}",
+      "out": "{\"b\":[1,2],\"h\":\"<a&b>\\u2028\",\"params\":{\"key\":\"s3cret\",\"n\":1.50}}"
+    },
+    {
+      "body": {
+        "/list/1": "{secret.USER}",
+        "/params/key": "{secret.KEY}"
+      },
+      "in": "{\"list\":[\"a\",\"b\"],\"params\":{\"key\":0}}",
+      "out": "{\"list\":[\"a\",\"ann\"],\"params\":{\"key\":\"s3cret\"}}"
+    },
+    {
+      "body": {
+        "/missing": "{secret.KEY}"
+      },
+      "in": "{\"a\":1}",
+      "error": "the body has no value at /missing for the broker to replace"
+    },
+    {
+      "body": {
+        "/a": "{secret.KEY}"
+      },
+      "in": "{\"a\":1,\"a\":2}",
+      "out": "{\"a\":\"s3cret\"}"
+    },
+    {
+      "body": {
+        "/a": "{secret.NOPE}"
+      },
+      "in": "{\"a\":1}",
+      "error": "NOPE has no value"
+    },
+    {
+      "body": {
+        "/a~1b": "{token}"
+      },
+      "in": "{\"a/b\":\"x\"}",
+      "error": "in {token}: token: token needs a token step under auth.token or a sign-in under auth.sign_in, and is not available inside either"
+    },
+    {
+      "body": {
+        "/a": "{secret.KEY}"
+      },
+      "in": "not json",
+      "error": "the body is not a JSON document"
+    },
+    {
+      "body": {
+        "/a": "{secret.KEY}"
+      },
+      "in": "{\"a\":1} {}",
+      "error": "the body is not a JSON document"
+    }
+  ],
+  "match": [
+    {
+      "method": "GET",
+      "path": "/v1/items/3",
+      "body": "",
+      "op": "Read items"
+    },
+    {
+      "method": "HEAD",
+      "path": "/v1/items/3",
+      "body": "",
+      "op": "Read items"
+    },
+    {
+      "method": "DELETE",
+      "path": "/v1/items/3",
+      "body": "",
+      "op": ""
+    },
+    {
+      "method": "POST",
+      "path": "/v1/items",
+      "body": "{\"kind\":\"widget\",\"n\":[\"q\"]}",
+      "op": "Make widgets"
+    },
+    {
+      "method": "POST",
+      "path": "/v1/items",
+      "body": "{\"kind\":\"other\"}",
+      "op": ""
+    },
+    {
+      "method": "POST",
+      "path": "/v1/items",
+      "body": "{\"kind\":\"widget\",\"kind\":\"other\"}",
+      "op": ""
+    },
+    {
+      "method": "POST",
+      "path": "/v1/items",
+      "body": "not json",
+      "op": ""
+    },
+    {
+      "method": "GET",
+      "path": "/v1/items/a%2fb",
+      "body": "",
+      "op": ""
+    },
+    {
+      "method": "GET",
+      "path": "/v1/./items/3",
+      "body": "",
+      "op": ""
+    },
+    {
+      "method": "GET",
+      "path": "/v1/items",
+      "body": "",
+      "op": "Read items"
+    },
+    {
+      "method": "PUT",
+      "path": "/v1/things/x/y.json",
+      "body": "{}",
+      "op": "Put things"
+    },
+    {
+      "method": "PUT",
+      "path": "/v1/things/x/y.xml",
+      "body": "{}",
+      "op": ""
+    }
+  ],
+  "operations": [
+    {
+      "name": "Read items",
+      "method": "GET",
+      "path": "/v1/items/**"
+    },
+    {
+      "name": "Make widgets",
+      "method": "POST",
+      "path": "/v1/items",
+      "body": {
+        "/kind": "widget"
+      }
+    },
+    {
+      "name": "Put things",
+      "method": "*",
+      "path": "/v1/things/*/*.json"
+    }
+  ],
+  "scan": [
+    {
+      "pointers": [
+        "/model",
+        "/messages/0/role"
+      ],
+      "body": "{\"model\":\"m1\",\"messages\":[{\"role\":\"user\",\"x\":[1,{\"a\":null}]}],\"t\":true}",
+      "found": {
+        "/messages/0/role": "user",
+        "/model": "m1"
+      }
+    },
+    {
+      "pointers": [
+        "/model"
+      ],
+      "body": "{\"model\":\"a\",\"model\":\"b\"}",
+      "error": "the body can be read two ways at /model"
+    },
+    {
+      "pointers": [
+        "/model"
+      ],
+      "body": "{\"model\":\"\\ud800\"}",
+      "error": "the body can be read two ways at /model"
+    },
+    {
+      "pointers": [
+        "/model"
+      ],
+      "body": "{\"other\":\"\\ud800\",\"model\":\"\\u00e9\\ud83d\\ude00\"}",
+      "found": {
+        "/model": "é😀"
+      }
+    },
+    {
+      "pointers": [
+        "/model"
+      ],
+      "body": "{\"m\\ud800\":1}",
+      "error": "the body can be read two ways at "
+    },
+    {
+      "pointers": [
+        "/model"
+      ],
+      "body": "{\"model\":\"a\"} x",
+      "error": "the body is not a JSON document"
+    },
+    {
+      "pointers": [
+        "/model"
+      ],
+      "body": "{\"model\":\"a\"",
+      "error": "the body is not a JSON document"
+    },
+    {
+      "pointers": [
+        "/model"
+      ],
+      "body": "{\"model\":01}",
+      "error": "the body is not a JSON document"
+    },
+    {
+      "pointers": [
+        "/model"
+      ],
+      "body": "{\"model\":-1.5e+3,\"n\":[true,false,null]}"
+    },
+    {
+      "pointers": [
+        "/a/b"
+      ],
+      "body": "{\"a\":{\"b\":\"x\\\"y\\\\z\\/\\n\"}}",
+      "found": {
+        "/a/b": "x\"y\\z/\n"
+      }
+    },
+    {
+      "pointers": [
+        "/a"
+      ],
+      "body": "[\"a\"]"
+    },
+    {
+      "pointers": [
+        "/0"
+      ],
+      "body": "[\"first\",\"second\"]",
+      "found": {
+        "/0": "first"
+      }
+    },
+    {
+      "pointers": [
+        "/model"
+      ],
+      "body": "  ",
+      "error": "the body is not a JSON document"
+    },
+    {
+      "pointers": [
+        "/model"
+      ],
+      "body": "{\"model\":\"café\"}",
+      "found": {
+        "/model": "café"
+      }
+    }
+  ],
+  "tokens": [
+    {
+      "step": {
+        "url": "",
+        "field": "access_token",
+        "expires_field": "expires_in",
+        "lifetime": 300
+      },
+      "body": "{\"access_token\":\"t1\",\"expires_in\":3600}",
+      "token": "t1",
+      "life": 3600
+    },
+    {
+      "step": {
+        "url": "",
+        "field": "access_token",
+        "expires_field": "expires_in",
+        "lifetime": 300
+      },
+      "body": "{\"access_token\":\"t1\",\"expires_in\":\"120\"}",
+      "token": "t1",
+      "life": 120
+    },
+    {
+      "step": {
+        "url": "",
+        "field": "data.token",
+        "expires_field": "data.ttl",
+        "lifetime": 300
+      },
+      "body": "{\"data\":{\"token\":\"t2\",\"ttl\":59.9}}",
+      "token": "t2",
+      "life": 59
+    },
+    {
+      "step": {
+        "url": "",
+        "field": "access_token",
+        "expires_field": "expires_in",
+        "lifetime": 300
+      },
+      "body": "{\"access_token\":\"t1\",\"expires_in\":0}",
+      "token": "t1",
+      "life": 300
+    },
+    {
+      "step": {
+        "url": "",
+        "field": "access_token",
+        "expires_field": "expires_in",
+        "lifetime": 300
+      },
+      "body": "{\"access_token\":\"t1\",\"expires_in\":9999999}",
+      "token": "t1",
+      "life": 86400
+    },
+    {
+      "step": {
+        "url": "",
+        "field": "access_token",
+        "expires_field": "expires_in",
+        "lifetime": 300
+      },
+      "body": "{\"token\":\"t1\"}",
+      "error": "the token answer has no token at the named field"
+    },
+    {
+      "step": {
+        "url": "",
+        "field": "access_token",
+        "expires_field": "expires_in",
+        "lifetime": 300
+      },
+      "body": "{\"access_token\":\"\"}",
+      "error": "the token answer has no token at the named field"
+    },
+    {
+      "step": {
+        "url": "",
+        "field": "access_token",
+        "expires_field": "expires_in",
+        "lifetime": 300
+      },
+      "body": "nope",
+      "error": "the token answer is not JSON"
+    }
+  ],
+  "upstream": [
+    {
+      "base": "https://api.example.com/v1/",
+      "path": "/items/a%20b",
+      "query": "x=1",
+      "placed": [],
+      "url": "https://api.example.com/v1/items/a%20b?x=1"
+    },
+    {
+      "base": "https://api.example.com/v1",
+      "path": "/a b",
+      "query": "",
+      "placed": [],
+      "url": "https://api.example.com/v1/a%20b"
+    },
+    {
+      "base": "https://api.example.com:8443",
+      "path": "/q",
+      "query": "b=2&a=1",
+      "placed": [
+        [
+          "key",
+          "v w"
+        ]
+      ],
+      "url": "https://api.example.com:8443/q?a=1&b=2&key=v+w"
+    },
+    {
+      "base": "https://api.example.com",
+      "path": "/q",
+      "query": "key=old&z=1",
+      "placed": [
+        [
+          "key",
+          "new"
+        ]
+      ],
+      "url": "https://api.example.com/q?key=new&z=1"
+    },
+    {
+      "base": "https://api.example.com",
+      "path": "/x/%E2%9C%93/(y)",
+      "query": "",
+      "placed": [],
+      "url": "https://api.example.com/x/%E2%9C%93/(y)"
+    }
+  ],
+  "render_token": [
+    {
+      "step": {
+        "url": "https://auth.example.com/token",
+        "method": "POST",
+        "headers": {
+          "x-app": "{secret.USER}"
+        },
+        "form": {
+          "client_secret": "{secret.KEY}",
+          "grant_type": "client_credentials"
+        }
+      },
+      "method": "POST",
+      "url": "https://auth.example.com/token",
+      "headers": {
+        "Accept": "application/json",
+        "Content-Type": "application/x-www-form-urlencoded",
+        "X-App": "ann"
+      },
+      "body": "client_secret=s3cret&grant_type=client_credentials"
+    },
+    {
+      "step": {
+        "url": "https://auth.example.com/token",
+        "method": "POST",
+        "headers": {
+          "accept": "text/plain"
+        },
+        "json": {
+          "pass": "<{secret.KEY}>",
+          "user": "{secret.USER}"
+        }
+      },
+      "method": "POST",
+      "url": "https://auth.example.com/token",
+      "headers": {
+        "Accept": "text/plain",
+        "Content-Type": "application/json"
+      },
+      "body": "{\"pass\":\"\\u003cs3cret\\u003e\",\"user\":\"ann\"}"
+    },
+    {
+      "step": {
+        "url": "https://auth.example.com/token",
+        "method": "GET",
+        "headers": {
+          "Authorization": "{basic(secret.USER, secret.KEY)}"
+        }
+      },
+      "method": "GET",
+      "url": "https://auth.example.com/token",
+      "headers": {
+        "Accept": "application/json",
+        "Authorization": "Basic YW5uOnMzY3JldA=="
+      },
+      "body": ""
+    }
+  ],
+  "meter": [
+    {
+      "content_type": "application/json",
+      "chunks": [
+        "{\"id\":\"x\",\"usage\":{\"prompt_tok",
+        "ens\":12,\"completion_tokens\":30}}"
+      ],
+      "values": {
+        "0": 12,
+        "1": 30
+      },
+      "micros": 486,
+      "found": true
+    },
+    {
+      "content_type": "application/json; charset=utf-8",
+      "chunks": [
+        "{\"usage\":{\"output_tokens\":\"7\",\"completion_tokens\":5}}"
+      ],
+      "values": {
+        "1": 5
+      },
+      "micros": 75,
+      "found": true
+    },
+    {
+      "content_type": "text/event-stream",
+      "chunks": [
+        "data: {\"usage\":{\"prompt_tokens\":3}}\n\nda",
+        "ta: {\"usage\":{\"completion_tokens\":9}}\r\n",
+        "data: [DONE]\n",
+        "data: {\"usage\":{\"prompt_tokens\":4}}"
+      ],
+      "values": {
+        "0": 4,
+        "1": 9
+      },
+      "micros": 147,
+      "found": true
+    },
+    {
+      "content_type": "application/json",
+      "chunks": [
+        "[{\"usage\":{\"prompt_tokens\":1}},{\"usage\":{\"prompt_tokens\":2}}]"
+      ],
+      "values": {
+        "0": 2
+      },
+      "micros": 6,
+      "found": true
+    },
+    {
+      "content_type": "application/json",
+      "chunks": [
+        "{\"usage\":{\"prompt_tokens\":5}} {\"usage\":{\"prompt_tokens\":6}}"
+      ],
+      "values": {
+        "0": 6
+      },
+      "micros": 18,
+      "found": true
+    },
+    {
+      "content_type": "application/json",
+      "chunks": [
+        "{\"usage\":{\"prompt_tokens\":5},\"broken\":"
+      ],
+      "values": {},
+      "micros": 0,
+      "found": false
+    },
+    {
+      "content_type": "application/json",
+      "chunks": [
+        "{\"usage\":{\"prompt_tokens\":-5,\"completion_tokens\":1e3}}"
+      ],
+      "values": {
+        "0": -5,
+        "1": 1000
+      },
+      "micros": 15000,
+      "found": true
+    }
+  ],
+  "ai": {
+    "cost": [
+      {
+        "at": [
+          "/usage/prompt_tokens"
+        ],
+        "usd_per_million": 3
+      },
+      {
+        "at": [
+          "/usage/completion_tokens",
+          "/usage/output_tokens"
+        ],
+        "usd_per_million": 15
+      }
+    ]
+  }
+}
