@@ -11,16 +11,16 @@ func TestScore(t *testing.T) {
 		app   App
 		want  int
 	}{
-		{"the hark app", App{Slug: "hark", Name: "Hark"}, Exact},
-		{"Hark", App{Slug: "hark-audio", Name: "Hark audiobooks"}, Contains},
+		{"the booking app", App{Slug: "booking", Name: "Booking"}, Exact},
+		{"Booking", App{Slug: "booking-audio", Name: "Booking audiobooks"}, Contains},
 		{"job tracker", App{Slug: "job-tracker", Name: "Jobs"}, Exact},
 		{"tracker for jobs", App{Slug: "jobs", Name: "Tracker for jobs"}, Exact},
 		{"jobs board", App{Slug: "listings", Name: "Board of open jobs"}, AllWords},
-		{"harkk", App{Slug: "hark", Name: "Hark"}, Contains},
+		{"bookingk", App{Slug: "booking", Name: "Booking"}, Contains},
 		{"invocies", App{Slug: "invoices", Name: "Invoices"}, Misspelt},
-		{"crm", App{Slug: "hark", Name: "Hark"}, 0},
+		{"crm", App{Slug: "booking", Name: "Booking"}, 0},
 		{"app", App{Slug: "app", Name: "App"}, Exact},
-		{"", App{Slug: "hark", Name: "Hark"}, 0},
+		{"", App{Slug: "booking", Name: "Booking"}, 0},
 		{"ab", App{Slug: "xy", Name: "Xy"}, 0},
 	}
 	for _, c := range cases {
@@ -31,13 +31,13 @@ func TestScore(t *testing.T) {
 }
 
 func TestFind(t *testing.T) {
-	apps := []App{{Org: "b", Slug: "hark-old", Name: "Old"}, {Org: "a", Slug: "crm", Name: "CRM"}, {Org: "a", Slug: "hark", Name: "Hark"}, {Org: "a", Slug: "hark-old", Name: "Old"}}
-	got := Find("hark", apps)
+	apps := []App{{Org: "b", Slug: "booking-old", Name: "Old"}, {Org: "a", Slug: "crm", Name: "CRM"}, {Org: "a", Slug: "booking", Name: "Booking"}, {Org: "a", Slug: "booking-old", Name: "Old"}}
+	got := Find("booking", apps)
 	slugs := []string{}
 	for _, m := range got {
 		slugs = append(slugs, m.App.Org+"/"+m.App.Slug)
 	}
-	if want := []string{"a/hark", "a/hark-old", "b/hark-old"}; !slices.Equal(slugs, want) {
+	if want := []string{"a/booking", "a/booking-old", "b/booking-old"}; !slices.Equal(slugs, want) {
 		t.Errorf("Find = %v, want %v", slugs, want)
 	}
 }

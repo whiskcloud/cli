@@ -17,7 +17,7 @@ func TestAppsInEveryBusiness(t *testing.T) {
 		org := r.PathValue("org")
 		_ = json.NewEncoder(w).Encode(map[string]any{"items": []map[string]any{
 			{"slug": org + "-crm", "name": "CRM", "hostname": "crm." + org + ".whisk.page"},
-			{"slug": "hark", "name": "Hark", "hostname": "hark." + org + ".whisk.page"},
+			{"slug": "booking", "name": "Booking", "hostname": "booking." + org + ".whisk.page"},
 		}})
 	})
 	srv := httptest.NewServer(mux)
@@ -29,8 +29,8 @@ func TestAppsInEveryBusiness(t *testing.T) {
 		code int
 		want []string
 	}{
-		{[]string{"apps", "list"}, 0, []string{"acme-crm", "beta-crm", "hark.beta.whisk.page"}},
-		{[]string{"apps", "find", "the", "hark", "app"}, 0, []string{"acme/hark", "beta/hark", "whisk clone beta/hark"}},
+		{[]string{"apps", "list"}, 0, []string{"acme-crm", "beta-crm", "booking.beta.whisk.page"}},
+		{[]string{"apps", "find", "the", "booking", "app"}, 0, []string{"acme/booking", "beta/booking", "whisk clone beta/booking"}},
 		{[]string{"apps", "find", "payroll"}, 1, []string{"NOT_FOUND"}},
 	}
 	for _, c := range cases {
