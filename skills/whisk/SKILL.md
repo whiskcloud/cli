@@ -181,7 +181,7 @@ whisk login --agent "<your name>"
                          The token works only from this computer: use it through whisk,
                          never copy it elsewhere
 whisk init --template ts|py|go|next|astro|shop writes whisk.yaml, .whisk/app.json, and
-                         the template; next and astro are Next.js and Astro; shop is a whole online shop (on Whisk's commerce engine) for a business selling
+                         the template; shop is a whole online shop (on Whisk's commerce engine) for a business selling
                          to the public, and runs only as a Promoted app
 whisk doctor             checks the repository; exit 3 means fix the listed problems
 whisk deploy -m "…"      commits, pushes, builds, migrates, health-checks, switches traffic
@@ -252,7 +252,7 @@ network or Whisk's side, retry with backoff and do not change the code; 6 deploy
 app, read the log excerpt.
 
 Start from a template unless the human already has code: `whisk init --template ts` (Hono,
-Drizzle), `--template py` (FastAPI, SQLAlchemy, Alembic), `--template go` (chi, pgx, goose). Each is
+Drizzle, Solid), `--template py` (FastAPI, SQLAlchemy, Alembic), `--template go` (chi, pgx, goose). Each is
 a plain starter (a notes page, a health route, one event function; a few hundred lines, the Go
 one about 900) that passes doctor with zero warnings, deploys with nothing for a person to set,
 and shows the conventions below working. `whisk init --template` works in a folder holding only
@@ -314,8 +314,7 @@ above; leave its `enableOpenTelemetrySetup` off.
 
 Next.js: put the same code in `instrumentation.node.ts` (without the `SIGTERM` line, and without
 the HTTP instrumentation, since Next.js traces each request itself) and add `instrumentation.ts`
-at the project root, or in `src/`. A new app can start from `whisk init --template next` or
-`--template astro`, which have both wired.
+at the project root, or in `src/`. The `next` and `astro` templates have both wired.
 
 ```ts
 export async function register() {
@@ -488,6 +487,9 @@ whisk deploy -m "Show the same-day cutoff on every order" \
   -m "Orders remember whether they ship the same day"
 ```
 
+**Screens are Solid.** New apps write pages in Solid, like the TypeScript template's
+`web/app.tsx`; existing code keeps its own.
+
 **Design plainly.** Every colour, border, badge and animation on a page shows the person where
 they are, what state something is in or what to do next; anything else comes out.
 
@@ -495,7 +497,7 @@ they are, what state something is in or what to do next; anything else comes out
   framework, database field, queue or server state ("processed locally", "in the queue", "synced
   to Postgres").
 - Show a badge only for a state that is unusual or changing: Error, Paused, Syncing 3 items. A
-  state that is always true, such as Active, Live, Verified or Online, gets no badge. Animate only
+  state that is always true, such as Active or Live, gets no badge. Animate only
   something in progress.
 - A button says what it does. No sentence beside it that repeats it, and no disabled button
   labelled with an instruction ("Select items to import"): label it with its action and say

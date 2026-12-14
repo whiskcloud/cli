@@ -4,13 +4,13 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "build": "tsc -p tsconfig.json --noEmit && node build.mjs",
+    "build": "npm run typecheck && node build.mjs",
     "start": "node --enable-source-maps dist/index.js",
     "dev": "tsx src/index.ts",
     "migrate": "node dist/migrate.js",
     "migrate:dev": "tsx src/migrate.ts",
     "generate": "drizzle-kit generate",
-    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p web/tsconfig.json",
     "test": "tsx --test test/*.test.ts"
   },
   "engines": {
@@ -30,12 +30,14 @@
     "hono": "^4.13.7",
     "inngest": "^4.20.0",
     "pino": "^10.3.1",
-    "postgres": "^3.4.9"
+    "postgres": "^3.4.9",
+    "solid-js": "^1.9.20"
   },
   "devDependencies": {
     "@types/node": "^26.4.1",
     "drizzle-kit": "^0.31.10",
     "esbuild": "^0.28.2",
+    "esbuild-plugin-solid": "^0.6.0",
     "tsx": "^4.23.13",
     "typescript": "^7.0.2"
   },

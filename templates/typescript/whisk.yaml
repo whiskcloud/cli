@@ -2,7 +2,7 @@ whisk: 1
 name: whisk-typescript
 
 routes:
-  public: ["/", "/health"]
+  public: ["/", "/app.js", "/health"]
 
 health:
   path: /health

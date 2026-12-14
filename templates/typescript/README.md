@@ -4,13 +4,15 @@ A starting point for a business app on Whisk: Hono on Node, Drizzle on Postgres,
 for background work, pino for logs. It follows every convention in the agent skill
 (https://whisk.run/skill) and deploys with nothing for a person to set up.
 
-What is here: a home page that greets whoever is signed in, `/health`, a `notes` table with its
+What is here: a home page in Solid (`web/app.tsx`) that greets whoever is signed in and lists,
+adds and deletes their notes, `/health`, a `notes` table with its
 migration, `GET`/`POST /notes` (any signed-in person) and `DELETE /notes/:id` (owners and admins),
 and one function, `note-added`, which runs on the queue after each new note and counts its words,
 with its graph in `workflows/`. Replace the notes with the app's own data; keep the rest.
 
 ```
 src/index.ts       routes, request logging, shutdown
+web/app.tsx        the page, in Solid, bundled to dist/public/app.js by build.mjs
 src/whisk.ts       identity, logging, tracing, the Inngest client, and the approval, enqueue and
                    webhook delivery helpers (copy this into any app)
 src/functions.ts   note-added (event note.added)
@@ -31,7 +33,7 @@ whisk dev --as you@example.com --roles owner -- npm run dev
 
 These lines work the same in PowerShell, Command Prompt and a Unix shell. `whisk dev` runs the
 migration (`node dist/migrate.js`, which the build makes) before it starts the app. Open
-http://127.0.0.1:3000, then http://127.0.0.1:3000/notes. Secrets for local runs, once the app
+http://127.0.0.1:3000. Secrets for local runs, once the app
 declares any, go in `.whisk/dev/secrets.env` as `NAME=value` lines; the folder is git-ignored.
 
 ## Test it

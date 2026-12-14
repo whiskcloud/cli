@@ -4,6 +4,7 @@ COPY package.json package-lock.json ./
 RUN --mount=type=cache,target=/root/.npm npm ci
 COPY tsconfig.json build.mjs ./
 COPY src ./src
+COPY web ./web
 RUN npm run build
 
 FROM gcr.io/distroless/nodejs24-debian13:nonroot

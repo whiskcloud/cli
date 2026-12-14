@@ -1,9 +1,10 @@
 import { serve as nodeServe } from "@hono/node-server";
+import { serveStatic } from "@hono/node-server/serve-static";
 import { httpInstrumentationMiddleware } from "@hono/otel";
 import * as Sentry from "@sentry/node";
 import { desc, eq } from "drizzle-orm";
 import { Hono } from "hono";
-import { html } from "hono/html";
+import { html, raw } from "hono/html";
 import { serve as inngestServe } from "inngest/hono";
 import { dbFor, notes, sql } from "./db.js";
 import { functions } from "./functions.js";
@@ -25,14 +26,17 @@ app.use("*", async (c, next) => {
 
 const who = (c: { req: { header: (n: string) => string | undefined } }) => identity((n) => c.req.header(n));
 
+const scriptJSON = (value: unknown) => raw(JSON.stringify(value).replace(/</g, "\\u003c"));
+
 app.get("/", (c) => {
   const id = who(c);
-  const greeting = id.audience === "anonymous" ? "You are not signed in." : `Signed in as ${id.name || id.email}.`;
-  return c.html(html`<!doctype html><title>${appName}</title><script defer src="/.whisk/analytics.js"></script>
-<main style="font-family:system-ui;max-width:40rem;margin:4rem auto">
-<h1>${appName}</h1><p>${greeting}</p>
-<p><a href="/notes">Notes</a> · <a href="/.whisk/login?return=/">Sign in</a> · <a href="/.whisk/logout?return=/">Sign out</a></p></main>`);
+  const me = { appName, name: id.name || id.email || "", signedIn: id.audience !== "anonymous" };
+  return c.html(html`<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>${appName}</title><script defer src="/.whisk/analytics.js"></script>
+<script id="whisk-me" type="application/json">${scriptJSON(me)}</script>
+<div id="app"></div><script type="module" src="/app.js"></script>`);
 });
+app.get("/app.js", serveStatic({ path: "dist/public/app.js" }));
 app.get("/health", async (c) => {
   try {
     await sql`select 1`;
