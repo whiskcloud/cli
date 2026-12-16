@@ -51,8 +51,7 @@ points the remote "whisk" at the app's repository, pushes
 with the token as the credential (never written to .git/config), and streams the deploy's phases
 until it is live or failed. With --json every event is one JSON line, then one summary object.
 
---build <id> deploys that build as it is, with no push and no doctor: the security fix Whisk
-built when the live code's base image had a fix out (SECURITY_FIX_READY), or any earlier build.`,
+--build <id> deploys that build as it is, with no push and no doctor: any earlier build.`,
 		Args: cobra.NoArgs,
 		RunE: run,
 	}
