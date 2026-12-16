@@ -15,6 +15,8 @@ import (
 	// nosemgrep: go.lang.security.audit.crypto.math_random.math-random-used
 	mathrand "math/rand/v2"
 	"net/http"
+
+	"github.com/samber/lo"
 	"net/url"
 	"runtime"
 	"strings"
@@ -163,31 +165,24 @@ func (c *Client) do(ctx context.Context, method, path string, in any, out any) (
 	}
 }
 
-func (c *Client) once(ctx context.Context, method, path string, body []byte, hasBody bool, key string) (int, string, []byte, error) {
-	req, err := http.NewRequestWithContext(ctx, method, c.Base+"/v1"+path, bytes.NewReader(body))
-	if err != nil {
-		return 0, "", nil, err
+const maxAnswer = 64 << 20
+
+func requestHeaders(agent string, hasBody bool, key string) http.Header {
+	return http.Header{
+		"Accept":          {"application/json"},
+		"User-Agent":      {agent},
+		"Content-Type":    lo.Ternary(hasBody, []string{"application/json"}, nil),
+		"Idempotency-Key": lo.Ternary(key != "", []string{key}, nil),
 	}
-	req.Header.Set("Accept", "application/json")
-	req.Header.Set("User-Agent", c.UserAgent)
-	if hasBody {
-		req.Header.Set("Content-Type", "application/json")
+}
+
+func tooLarge(method, path string, status, size int) error {
+	if size <= maxAnswer {
+		return nil
 	}
-	c.authorize(req, body)
-	if key != "" {
-		req.Header.Set("Idempotency-Key", key)
-	}
-	resp, err := c.HTTP.Do(req)
-	if err != nil {
-		return 0, "", nil, &Unavailable{Err: err}
-	}
-	defer resp.Body.Close()
-	c.noteCLIVersion(resp)
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
-	if err != nil {
-		return resp.StatusCode, resp.Header.Get("Retry-After"), raw, &Unavailable{Err: err}
-	}
-	return resp.StatusCode, resp.Header.Get("Retry-After"), raw, nil
+	return &Error{Status: status, Code: "PLATFORM_UNAVAILABLE",
+		Message: fmt.Sprintf("%s %s answered more than %d MB, more than whisk reads, so it was cut off.", method, path, maxAnswer>>20),
+		Fix:     "Ask for less: a narrower window or filter, or a smaller --limit."}
 }
 
 func decodeBody(method, path string, status int, raw []byte, out any) error {
