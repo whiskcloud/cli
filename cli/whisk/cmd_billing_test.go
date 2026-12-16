@@ -68,7 +68,7 @@ func TestPlanLine(t *testing.T) {
 		t.Errorf("planLine = %q", got)
 	}
 	free := billingFrom(t, `{"plan":{"name":"Free"},"period":"2026-09"}`)
-	if got := planLine(free); got != "Plan: Free, one app free forever. Usage for 2026-09:" {
+	if got := planLine(free); got != "Plan: Free. Usage for 2026-09:" {
 		t.Errorf("planLine = %q", got)
 	}
 }

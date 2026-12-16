@@ -59,7 +59,7 @@ func planLine(b api.Billing) string {
 		price, per = b.Plan.AnnualUSD, "year"
 	}
 	if price == 0 {
-		return fmt.Sprintf("Plan: %s, one app free forever. Usage for %s:", b.Plan.Name, b.Period)
+		return fmt.Sprintf("Plan: %s. Usage for %s:", b.Plan.Name, b.Period)
 	}
 	return fmt.Sprintf("Plan: %s, $%d a %s. Usage for %s:", b.Plan.Name, price, per, b.Period)
 }
