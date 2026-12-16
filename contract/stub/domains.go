@@ -8,6 +8,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/whisk-run/contract/names"
+
 	"github.com/whisk-run/contract/apitypes"
 	werrors "github.com/whisk-run/contract/errors"
 )
@@ -21,23 +23,6 @@ func newDomains() *domains { return &domains{items: []apitypes.Domain{}} }
 
 func stubVerifies(hostname string) bool {
 	return strings.HasSuffix(hostname, ".test") || strings.HasSuffix(hostname, ".example")
-}
-
-func validHostname(h string) bool {
-	if len(h) == 0 || len(h) > 253 || !strings.Contains(h, ".") || !strings.ContainsAny(h[strings.LastIndex(h, ".")+1:], "abcdefghijklmnopqrstuvwxyz") {
-		return false
-	}
-	for _, label := range strings.Split(h, ".") {
-		if len(label) == 0 || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
-			return false
-		}
-		for _, r := range label {
-			if !(r >= 'a' && r <= 'z' || r >= '0' && r <= '9' || r == '-') {
-				return false
-			}
-		}
-	}
-	return true
 }
 
 func domainTargetOf(name string) string {
@@ -61,7 +46,7 @@ func domainAction(method, rest string) (string, string) {
 
 func domainHost(raw string) (string, *werrors.Body) {
 	host := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(raw), "."))
-	if !validHostname(host) {
+	if !names.Hostname(host) {
 		b := werrors.New("INVALID_REQUEST", "That is not a hostname.", "Pass a hostname like app.acme.com: letters, digits and hyphens, with a non-ASCII name in its xn-- form.", nil)
 		return host, &b
 	}

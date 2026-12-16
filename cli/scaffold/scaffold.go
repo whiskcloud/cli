@@ -14,20 +14,18 @@ import (
 
 	"github.com/whisk-run/cli/internal/hostfiles"
 	"github.com/whisk-run/cli/internal/stack"
+	"github.com/whisk-run/contract/names"
 )
 
 var (
-	reSlug    = regexp.MustCompile(`^[a-z0-9]+(-[a-z0-9]+)*$`)
 	reNotSlug = regexp.MustCompile(`[^a-z0-9]+`)
 )
 
-const MaxSlug = 40
-
-func validSlug(s string) bool { return len(s) >= 3 && len(s) <= MaxSlug && reSlug.MatchString(s) }
+const MaxSlug = names.AppSlugMax
 
 func Slug(name string) (string, error) {
 	s := shorten(strings.Trim(reNotSlug.ReplaceAllString(strings.ToLower(strings.TrimSpace(name)), "-"), "-"))
-	if !validSlug(s) {
+	if !names.AppSlug(s) {
 		return "", fmt.Errorf("%q does not make a valid app slug (3 to 40 of a-z, 0-9 and single hyphens)", name)
 	}
 	return s, nil
@@ -41,7 +39,7 @@ func shorten(s string) string {
 }
 
 func CheckSlug(s string) error {
-	if !validSlug(s) {
+	if !names.AppSlug(s) {
 		return fmt.Errorf("%q is not a valid app slug: 3 to 40 characters of a-z, 0-9 and single hyphens, starting and ending with a letter or digit", s)
 	}
 	return nil
@@ -198,8 +196,8 @@ func gitignoreHead(existing string) string {
 	return existing + "\n\n# whisk\n"
 }
 
-func codeNames(names []string) []string {
-	return kept(names, func(n string) bool { return !Ignorable(n) })
+func codeNames(all []string) []string {
+	return kept(all, func(n string) bool { return !Ignorable(n) })
 }
 
 var agentFiles = map[string]bool{"CLAUDE.md": true, "AGENTS.md": true, "GEMINI.md": true, "CLAUDE.local.md": true}
@@ -241,7 +239,7 @@ func kept[T any](xs []T, keep func(T) bool) []T {
 	})
 }
 
-func names(entries []os.DirEntry) []string {
+func entryNames(entries []os.DirEntry) []string {
 	return slices.Collect(func(yield func(string) bool) {
 		for _, e := range entries {
 			if !yield(e.Name()) {

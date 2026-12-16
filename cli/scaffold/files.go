@@ -16,7 +16,7 @@ func CodeFiles(dir string) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	return codeNames(names(entries)), nil
+	return codeNames(entryNames(entries)), nil
 }
 
 func IsEmptyDir(dir string) (bool, error) {
