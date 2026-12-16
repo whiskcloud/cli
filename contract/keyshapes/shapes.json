@@ -1,0 +1,66 @@
+[
+  {
+    "name": "stripe_key",
+    "pattern": "\\b[rs]k_live_[0-9A-Za-z]{16,}"
+  },
+  {
+    "name": "stripe_test_key",
+    "pattern": "\\b[rs]k_test_[0-9A-Za-z]{16,}"
+  },
+  {
+    "name": "stripe_webhook_secret",
+    "pattern": "\\bwhsec_[0-9A-Za-z+/=]{24,}"
+  },
+  {
+    "name": "github_token",
+    "pattern": "\\b(?:gh[pousr]_[0-9A-Za-z]{30,}|github_pat_[0-9A-Za-z_]{30,})"
+  },
+  {
+    "name": "aws_access_key",
+    "pattern": "\\b(?:AKIA|ASIA)[0-9A-Z]{16}\\b"
+  },
+  {
+    "name": "slack_token",
+    "pattern": "\\bxox[abeposr]-[0-9A-Za-z-]{10,}"
+  },
+  {
+    "name": "anthropic_key",
+    "pattern": "\\bsk-ant-[0-9A-Za-z_-]{20,}"
+  },
+  {
+    "name": "openai_key",
+    "pattern": "\\bsk-(?:proj-|svcacct-|admin-)?[0-9A-Za-z_-]{32,}"
+  },
+  {
+    "name": "google_api_key",
+    "pattern": "\\bAIza[0-9A-Za-z_-]{35}"
+  },
+  {
+    "name": "sendgrid_key",
+    "pattern": "\\bSG\\.[0-9A-Za-z_-]{16,}\\.[0-9A-Za-z_-]{16,}"
+  },
+  {
+    "name": "resend_key",
+    "pattern": "\\bre_[0-9A-Za-z]{8,}_[0-9A-Za-z]{16,}"
+  },
+  {
+    "name": "whisk_token",
+    "pattern": "\\bwhsk_[a-z]+(?:_[a-z]+)*_[0-9A-Za-z_-]{8,}"
+  },
+  {
+    "name": "jwt",
+    "pattern": "\\beyJ[0-9A-Za-z_-]{8,}\\.[0-9A-Za-z_-]{8,}\\.[0-9A-Za-z_-]{8,}"
+  },
+  {
+    "name": "private_key",
+    "pattern": "-----BEGIN [A-Z ]*PRIVATE KEY-----[\\s\\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)"
+  },
+  {
+    "name": "bearer",
+    "pattern": "(?i)(?P<keep>\\b(?:bearer|basic)\\s+)[0-9A-Za-z._~+/=-]{12,}"
+  },
+  {
+    "name": "url_password",
+    "pattern": "(?P<keep>\\b[a-zA-Z][a-zA-Z0-9+.-]*://[^\\s:/@]*:)[^\\s@]+(?P<after>@)"
+  }
+]

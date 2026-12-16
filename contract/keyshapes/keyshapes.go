@@ -1,25 +1,30 @@
 package keyshapes
 
-import "regexp"
+import (
+	_ "embed"
+	"encoding/json"
+	"regexp"
+)
 
 type Shape struct {
-	Name    string
-	Pattern string
+	Name    string `json:"name"`
+	Pattern string `json:"pattern"`
 }
 
-var Shapes = []Shape{
-	{"stripe_key", `\b[rs]k_live_[0-9A-Za-z]{16,}`},
-	{"stripe_webhook_secret", `\bwhsec_[0-9A-Za-z+/=]{24,}`},
-	{"github_token", `\b(?:gh[pousr]_[0-9A-Za-z]{36,}|github_pat_[0-9A-Za-z_]{40,})`},
-	{"aws_access_key", `\b(?:AKIA|ASIA)[0-9A-Z]{16}\b`},
-	{"slack_token", `\bxox[abposr]-[0-9A-Za-z-]{10,}`},
-	{"anthropic_key", `\bsk-ant-[0-9A-Za-z_-]{20,}`},
-	{"openai_key", `\bsk-(?:proj-|svcacct-|admin-)?[0-9A-Za-z_-]{32,}`},
-	{"google_api_key", `\bAIza[0-9A-Za-z_-]{35}`},
-	{"sendgrid_key", `\bSG\.[0-9A-Za-z_-]{16,}\.[0-9A-Za-z_-]{16,}`},
-}
+//go:embed shapes.json
+var listed []byte
+
+var Shapes = func() []Shape {
+	var out []Shape
+	if err := json.Unmarshal(listed, &out); err != nil {
+		panic("keyshapes: shapes.json: " + err.Error())
+	}
+	return out
+}()
 
 func Mask(name string) string { return "[REDACTED:" + name + "]" }
+
+func Template(name string) string { return "${keep}" + Mask(name) + "${after}" }
 
 var compiled = func() []*regexp.Regexp {
 	out := make([]*regexp.Regexp, len(Shapes))
@@ -30,14 +35,20 @@ var compiled = func() []*regexp.Regexp {
 }()
 
 func Text(v string) string {
-	return maskFrom(v, 0)
+	out, _ := Count(v)
+	return out
 }
 
-func maskFrom(v string, i int) string {
+func Count(v string) (string, int) {
+	return countFrom(v, 0, 0)
+}
+
+func countFrom(v string, i, n int) (string, int) {
 	if i >= len(compiled) {
-		return v
+		return v, n
 	}
-	return maskFrom(compiled[i].ReplaceAllLiteralString(v, Mask(Shapes[i].Name)), i+1)
+	found := len(compiled[i].FindAllStringIndex(v, -1))
+	return countFrom(compiled[i].ReplaceAllString(v, Template(Shapes[i].Name)), i+1, n+found)
 }
 
 func Is(name, v string) bool {
