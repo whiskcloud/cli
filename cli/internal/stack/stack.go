@@ -3,10 +3,10 @@ package stack
 import (
 	"encoding/json"
 	"maps"
-	"path"
 	"slices"
 	"strings"
 
+	"github.com/whisk-run/contract/sourcepath"
 	"golang.org/x/mod/modfile"
 	"golang.org/x/mod/module"
 )
@@ -270,42 +270,11 @@ func goFramework(requires []*modfile.Require, err error) string {
 	return "net/http"
 }
 
-func LangOf(p string) Lang {
-	switch strings.ToLower(path.Ext(p)) {
-	case ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts":
-		return JS
-	case ".py":
-		return PY
-	case ".go":
-		return GO
-	}
-	return ""
-}
+func LangOf(p string) Lang { return Lang(sourcepath.Lang(p)) }
 
-func IsTest(p string) bool {
-	base := path.Base(p)
-	switch {
-	case strings.HasSuffix(base, "_test.go"), strings.HasPrefix(base, "test_"),
-		strings.Contains(base, ".test."), strings.Contains(base, ".spec."):
-		return true
-	}
-	for _, seg := range strings.Split(path.Dir(p), "/") {
-		if seg == "test" || seg == "tests" || seg == "__tests__" || seg == "spec" || seg == "fuzz" {
-			return true
-		}
-	}
-	return false
-}
+func IsTest(p string) bool { return sourcepath.IsTest(p) }
 
-func IsVendored(p string) bool {
-	for _, seg := range strings.Split(path.Dir(p), "/") {
-		switch seg {
-		case "node_modules", ".venv", "venv", "vendor", "dist", "build", ".next", "__pycache__", ".whisk", ".git", "site-packages":
-			return true
-		}
-	}
-	return false
-}
+func IsVendored(p string) bool { return sourcepath.IsVendored(p) }
 
 func Names(langs []Lang) string {
 	return strings.Join(slices.Sorted(func(yield func(string) bool) {

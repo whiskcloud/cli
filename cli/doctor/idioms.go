@@ -6,8 +6,10 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/samber/lo"
 	"github.com/whisk-run/cli/internal/stack"
 	"github.com/whisk-run/contract/ownsignin"
+	"github.com/whisk-run/contract/sourcepath"
 )
 
 type hit struct {
@@ -291,20 +293,11 @@ func matchesAll(files []File, pats []*regexp.Regexp, group int) []hit {
 	return out
 }
 
-var pageExts = map[string]bool{
-	".html": true, ".htm": true, ".jinja": true, ".jinja2": true, ".j2": true, ".ejs": true,
-	".hbs": true, ".handlebars": true, ".njk": true, ".svelte": true, ".vue": true, ".astro": true,
-	".tmpl": true, ".gohtml": true, ".templ": true, ".erb": true, ".mustache": true,
-}
-
 func pageFiles(r Repo) []File {
-	out := r.AllCode()
-	for _, f := range r.Files {
-		if f.Content != nil && pageExts[strings.ToLower(path.Ext(f.Path))] && !stack.IsTest(f.Path) && !stack.IsVendored(f.Path) {
-			out = append(out, f)
-		}
-	}
-	return out
+	markup := lo.Filter(r.Files, func(f File, _ int) bool {
+		return f.Content != nil && sourcepath.Markup(f.Path) && sourcepath.Page(f.Path)
+	})
+	return slices.Concat(r.AllCode(), markup)
 }
 
 func passwordFields(r Repo) []hit {

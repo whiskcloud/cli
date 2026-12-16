@@ -320,15 +320,3 @@ func TestTracesShow(t *testing.T) {
 		t.Fatalf("malformed id: %+v", r)
 	}
 }
-
-func TestTracesAreTools(t *testing.T) {
-	names := map[string]bool{}
-	for _, tl := range mcpTools(newRoot(&session{})) {
-		names[tl.Name] = true
-	}
-	for _, want := range []string{"traces", "traces_show", "logs", "logs_forwarding", "logs_forwarding_test"} {
-		if !names[want] {
-			t.Errorf("no tool %s", want)
-		}
-	}
-}

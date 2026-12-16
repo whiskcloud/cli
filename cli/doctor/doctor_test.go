@@ -5,17 +5,14 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"path"
 	"path/filepath"
 	"sort"
 	"strings"
 	"testing"
 
 	"github.com/whisk-run/cli/internal/api"
-	"github.com/whisk-run/cli/internal/stack"
 	"github.com/whisk-run/contract/apitypes"
 	rules "github.com/whisk-run/contract/doctor"
-	"github.com/whisk-run/contract/ownsignin"
 )
 
 var passing = map[string]string{
@@ -744,17 +741,5 @@ func TestW041GlobAndCronStrings(t *testing.T) {
 `})
 	if rep := runDoctor(t, files, false); has(rep, "W041") {
 		t.Errorf("W041 fired on steps between a glob and a cron string: %+v", rep.Findings)
-	}
-}
-
-func TestOwnSigninPagesMatchDoctor(t *testing.T) {
-	paths := []string{"src/login.tsx", "app/views.py", "main.go", "templates/a.html", "views/a.erb", "src/a.svelte",
-		"README.md", "static/a.svg", "src/a.test.ts", "tests/test_a.py", "x/a_test.go", "spec/a.js", "fuzz/a.go",
-		"node_modules/a/a.js", "vendor/a.go", "dist/a.html", "build/a.html", ".next/a.js", "venv/a.py", "a.json"}
-	for _, p := range paths {
-		doctor := (stack.LangOf(p) != "" || pageExts[strings.ToLower(path.Ext(p))]) && !stack.IsTest(p) && !stack.IsVendored(p)
-		if got := ownsignin.Page(p); got != doctor {
-			t.Errorf("ownsignin.Page(%q) = %v, doctor reads it: %v", p, got, doctor)
-		}
 	}
 }

@@ -1,11 +1,10 @@
 package ownsignin
 
 import (
-	"path"
 	"regexp"
-	"strings"
 
 	"github.com/whisk-run/contract/routes"
+	"github.com/whisk-run/contract/sourcepath"
 )
 
 const (
@@ -34,32 +33,7 @@ func AsksPassword(content []byte) bool {
 	return false
 }
 
-var pageExts = map[string]bool{
-	".ts": true, ".tsx": true, ".js": true, ".jsx": true, ".mjs": true, ".cjs": true, ".mts": true, ".cts": true,
-	".py": true, ".go": true,
-	".html": true, ".htm": true, ".jinja": true, ".jinja2": true, ".j2": true, ".ejs": true,
-	".hbs": true, ".handlebars": true, ".njk": true, ".svelte": true, ".vue": true, ".astro": true,
-	".tmpl": true, ".gohtml": true, ".templ": true, ".erb": true, ".mustache": true,
-}
-
-func Page(p string) bool {
-	if !pageExts[strings.ToLower(path.Ext(p))] {
-		return false
-	}
-	base := path.Base(p)
-	if strings.HasSuffix(base, "_test.go") || strings.HasPrefix(base, "test_") ||
-		strings.Contains(base, ".test.") || strings.Contains(base, ".spec.") {
-		return false
-	}
-	for _, seg := range strings.Split(path.Dir(p), "/") {
-		switch seg {
-		case "test", "tests", "__tests__", "spec", "fuzz",
-			"node_modules", ".venv", "venv", "vendor", "dist", "build", ".next", "__pycache__", ".whisk", ".git", "site-packages":
-			return false
-		}
-	}
-	return true
-}
+func Page(p string) bool { return sourcepath.Page(p) }
 
 func Shop(commerce string) bool { return commerce == "medusa" }
 
