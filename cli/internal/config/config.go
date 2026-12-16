@@ -345,14 +345,7 @@ type Binding struct {
 
 const BindingPath = ".whisk/app.json"
 
-func LoadBinding(dir string) (Binding, bool, error) {
-	src, err := os.ReadFile(filepath.Join(dir, filepath.FromSlash(BindingPath)))
-	if errors.Is(err, os.ErrNotExist) {
-		return Binding{}, false, nil
-	}
-	if err != nil {
-		return Binding{}, false, err
-	}
+func ParseBinding(src []byte) (Binding, bool, error) {
 	var b Binding
 	if err := json.Unmarshal(src, &b); err != nil {
 		return Binding{}, false, fmt.Errorf("%s: %v", BindingPath, err)

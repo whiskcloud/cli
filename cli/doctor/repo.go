@@ -2,25 +2,21 @@ package doctor
 
 import (
 	"bytes"
-	"context"
-	"errors"
-	"io"
-	"io/fs"
-	"os"
-	"os/exec"
-	"path/filepath"
-	"sort"
+	"cmp"
+	"path"
+	"slices"
+	"strconv"
 	"strings"
 	"time"
 
 	gitignore "github.com/sabhiram/go-gitignore"
+	"github.com/samber/lo"
 	"gopkg.in/yaml.v3"
 
 	"github.com/whisk-run/cli/internal/config"
 	"github.com/whisk-run/cli/internal/stack"
 	"github.com/whisk-run/cli/internal/textenc"
 	"github.com/whisk-run/contract/manifest"
-	"github.com/whisk-run/contract/run"
 )
 
 type File struct {
@@ -51,165 +47,134 @@ type Repo struct {
 	Fork        *Fork
 	ForkErr     string
 	Undeployed  []string
+	Packed      Packed
 }
 
 const contentCap = 4 << 20
 
 const headSize = 16
 
-func Load(ctx context.Context, dir string) (Repo, error) {
-	abs, err := filepath.Abs(dir)
-	if err != nil {
-		return Repo{}, err
+func FileOf(p string, tracked bool, raw []byte) File {
+	f := File{Path: p, Tracked: tracked, Size: int64(len(raw))}
+	content := textenc.Decode(raw)
+	f.UTF16 = len(raw) >= 2 && (raw[0] == 0xFF && raw[1] == 0xFE || raw[0] == 0xFE && raw[1] == 0xFF)
+	if isBinary(content) {
+		f.Binary = true
+		f.Head = content[:min(len(content), headSize)]
+		return f
 	}
-	r := Repo{Dir: abs}
-	if _, err := os.Stat(filepath.Join(abs, ".git")); err == nil {
-		r.IsGit = true
-	}
-	if _, err := exec.LookPath("git"); err == nil {
-		r.GitOK = true
-	}
-	paths, tracked, err := listFiles(ctx, r)
-	if err != nil {
-		return r, err
-	}
-	for _, p := range paths {
-		f := File{Path: p, Tracked: tracked[p]}
-		info, err := os.Lstat(filepath.Join(abs, filepath.FromSlash(p)))
-		if err != nil || !info.Mode().IsRegular() {
-			continue
-		}
-		f.Size = info.Size()
-		if f.Size <= contentCap {
-			content, err := os.ReadFile(filepath.Join(abs, filepath.FromSlash(p)))
-			if err == nil {
-				decoded := textenc.Decode(content)
-				f.UTF16 = len(content) >= 2 && (content[0] == 0xFF && content[1] == 0xFE || content[0] == 0xFE && content[1] == 0xFF)
-				content = decoded
-				if isBinary(content) {
-					f.Binary = true
-					f.Head = content[:min(len(content), headSize)]
-				} else {
-					f.Content = content
-				}
-			}
-		}
-		r.Files = append(r.Files, f)
-	}
-	sort.Slice(r.Files, func(i, j int) bool { return r.Files[i].Path < r.Files[j].Path })
-	r.Stack = stack.Detect(paths, func(p string) []byte { return r.Read(p) })
-	if src := r.Read("whisk.yaml"); src != nil {
-		r.HasManifest = true
-		r.ManifestSrc = src
-		var node yaml.Node
-		if err := yaml.Unmarshal(src, &node); err == nil {
-			r.ManifestNode = &node
-		}
-		r.Manifest, r.ManifestErr = manifest.Parse(src)
-	}
-	r.Undeployed = undeployedFolders(r)
-	if b, ok, err := config.LoadBinding(abs); err == nil && ok {
-		r.Binding = &b
-	}
-	if r.IsGit && r.GitOK {
-		r.WhiskRemote, r.Fork, r.ForkErr = readRemote(ctx, abs)
-	}
-	return r, nil
+	f.Content = content
+	return f
 }
 
-func readRemote(ctx context.Context, dir string) (url string, fork *Fork, forkErr string) {
-	if out, err := gitOutput(ctx, dir, gitQuick, nil, "remote", "get-url", "whisk"); err == nil {
-		url = strings.TrimSpace(string(out))
-	} else {
-		url = ""
-	}
-	fork, err := ReadFork(ctx, dir)
-	if err != nil {
-		return url, nil, err.Error()
-	}
-	return url, fork, ""
+func sortedFiles(files []File) []File {
+	return slices.SortedFunc(slices.Values(files), func(a, b File) int { return strings.Compare(a.Path, b.Path) })
 }
 
-func listFiles(ctx context.Context, r Repo) ([]string, map[string]bool, error) {
-	tracked := map[string]bool{}
-	if r.IsGit && r.GitOK {
-		all, err := gitLines(ctx, r.Dir, "ls-files", "-co", "--exclude-standard", "-z")
-		if err != nil {
-			return nil, nil, err
-		}
-		t, err := gitLines(ctx, r.Dir, "ls-files", "-z")
-		if err != nil {
-			return nil, nil, err
-		}
-		for _, p := range t {
-			tracked[p] = true
-		}
-		return all, tracked, nil
-	}
-	var ign *gitignore.GitIgnore
-	if src, err := os.ReadFile(filepath.Join(r.Dir, ".gitignore")); err == nil {
-		ign = gitignore.CompileIgnoreLines(strings.Split(string(src), "\n")...)
-	}
-	var out []string
-	err := filepath.WalkDir(r.Dir, func(p string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return nil
-		}
-		rel, _ := filepath.Rel(r.Dir, p)
-		rel = filepath.ToSlash(rel)
-		if rel == "." {
-			return nil
-		}
-		if d.IsDir() {
-			if d.Name() == ".git" || (ign != nil && ign.MatchesPath(rel+"/")) {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-		if ign != nil && ign.MatchesPath(rel) {
-			return nil
-		}
-		out = append(out, rel)
-		tracked[rel] = true
-		return nil
+func pathsOf(files []File) []string {
+	return lo.Map(files, func(f File, _ int) string { return f.Path })
+}
+
+func contentOf(files []File, p string) []byte {
+	f, _ := lo.Find(files, func(f File) bool { return f.Path == p })
+	return f.Content
+}
+
+type listing struct {
+	Paths   []string
+	Tracked map[string]bool
+}
+
+func listingOf(all, tracked []string) listing {
+	return listing{Paths: all, Tracked: lo.SliceToMap(tracked, func(p string) (string, bool) { return p, true })}
+}
+
+func nulSplit(raw []byte) []string {
+	return lo.FilterMap(bytes.Split(raw, []byte{0}), func(p []byte, _ int) (string, bool) { return string(p), len(p) > 0 })
+}
+
+func packedBytes(raw []byte) int64 {
+	return 1024 * lo.SumBy(strings.Split(string(raw), "\n"), func(line string) int64 {
+		k, v, _ := strings.Cut(line, ":")
+		n, _ := strconv.ParseInt(strings.TrimSpace(v), 10, 64)
+		return lo.Ternary(k == "size" || k == "size-pack", n, 0)
 	})
-	return out, tracked, err
 }
 
-func gitLines(ctx context.Context, dir string, args ...string) ([]string, error) {
-	raw, err := gitOutput(ctx, dir, gitQuick, nil, args...)
-	if err != nil {
-		return nil, err
+func remoteURL(out []byte, err error) string {
+	return lo.Ternary(err == nil, strings.TrimSpace(string(out)), "")
+}
+
+type step int
+
+const (
+	skipEntry step = iota
+	keepFile
+	descend
+)
+
+func stepOf(ign *gitignore.GitIgnore, rel string, dir bool) step {
+	switch {
+	case hidden(ign, rel, dir):
+		return skipEntry
+	case dir:
+		return descend
 	}
-	var out []string
-	for _, p := range bytes.Split(raw, []byte{0}) {
-		if len(p) > 0 {
-			out = append(out, string(p))
+	return keepFile
+}
+
+func childOf(rel, name string) string {
+	return lo.Ternary(rel == ".", name, rel+"/"+name)
+}
+
+func fits(size int64) bool { return size <= contentCap }
+
+func largest(raw []byte, n int) []blob {
+	blobs := lo.FilterMap(strings.Split(string(raw), "\n"), func(line string, _ int) (blob, bool) {
+		fields := strings.SplitN(line, " ", 3)
+		if len(fields) < 3 || fields[0] != "blob" {
+			return blob{}, false
 		}
+		size, _ := strconv.ParseInt(fields[1], 10, 64)
+		return blob{Path: fields[2], Bytes: size}, true
+	})
+	sorted := slices.SortedStableFunc(slices.Values(blobs), func(a, b blob) int { return cmp.Compare(b.Bytes, a.Bytes) })
+	return sorted[:min(len(sorted), n)]
+}
+
+func ignoreRules(src []byte) *gitignore.GitIgnore {
+	if src == nil {
+		return nil
 	}
-	return out, nil
+	return gitignore.CompileIgnoreLines(strings.Split(string(src), "\n")...)
+}
+
+func hidden(ign *gitignore.GitIgnore, rel string, dir bool) bool {
+	if dir {
+		return path.Base(rel) == ".git" || (ign != nil && ign.MatchesPath(rel+"/"))
+	}
+	return ign != nil && ign.MatchesPath(rel)
+}
+
+func Visible(paths []string, gitignore []byte) []string {
+	ign := ignoreRules(gitignore)
+	return lo.Filter(paths, func(p string, _ int) bool {
+		return !hidden(ign, p, false) && !slices.ContainsFunc(folders(p), func(d string) bool { return hidden(ign, d, true) })
+	})
+}
+
+func folders(p string) []string {
+	parts := strings.Split(path.Dir(p), "/")
+	if parts[0] == "." {
+		return nil
+	}
+	return lo.Map(parts, func(_ string, i int) string { return strings.Join(parts[:i+1], "/") })
 }
 
 const (
 	gitQuick   = 2 * time.Minute
 	gitHistory = 10 * time.Minute
 )
-
-func gitOutput(ctx context.Context, dir string, timeout time.Duration, stdin io.Reader, args ...string) ([]byte, error) {
-	cmd := run.Command(ctx, timeout, "git", args...)
-	cmd.Dir = dir
-	cmd.Stdin = stdin
-	var out, stderr bytes.Buffer
-	cmd.Stdout, cmd.Stderr = &out, &stderr
-	if err := cmd.Run(); err != nil {
-		var ee *exec.ExitError
-		if errors.As(err, &ee) {
-			return nil, errors.New("git " + strings.Join(args, " ") + ": " + strings.TrimSpace(stderr.String()))
-		}
-		return nil, err
-	}
-	return out.Bytes(), nil
-}
 
 func isBinary(b []byte) bool {
 	head := b

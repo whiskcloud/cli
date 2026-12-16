@@ -4,13 +4,17 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"testing"
 
+	"github.com/samber/lo"
 	"github.com/whisk-run/cli/internal/api"
+	"github.com/whisk-run/cli/internal/config"
 	"github.com/whisk-run/contract/apitypes"
 	rules "github.com/whisk-run/contract/doctor"
 )
@@ -92,12 +96,30 @@ func writeAll(t *testing.T, files map[string]string) string {
 
 func runDoctor(t *testing.T, files map[string]string, fix bool) Report {
 	t.Helper()
-	dir := writeAll(t, files)
-	rep, err := Run(context.Background(), Options{Dir: dir, Fix: fix})
-	if err != nil {
-		t.Fatal(err)
+	if fix {
+		rep, err := Run(context.Background(), Options{Dir: writeAll(t, files), Fix: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return rep
 	}
-	return rep
+	return Check(repoOf(files), Context{})
+}
+
+func repoOf(files map[string]string) Repo {
+	paths := Visible(slices.Collect(maps.Keys(files)), bytesOf(files, ".gitignore"))
+	r := Repo{Dir: "/app", Files: lo.Map(paths, func(p string, _ int) File { return FileOf(p, true, []byte(files[p])) })}
+	if b, ok, err := config.ParseBinding(bytesOf(files, config.BindingPath)); err == nil && ok {
+		r.Binding = &b
+	}
+	return Derive(r)
+}
+
+func bytesOf(files map[string]string, p string) []byte {
+	if c, ok := files[p]; ok {
+		return []byte(c)
+	}
+	return nil
 }
 
 func has(rep Report, id string) bool {
@@ -187,10 +209,7 @@ func TestW062Commands(t *testing.T) {
 
 func TestW063PackageFindings(t *testing.T) {
 	lock := `{"lockfileVersion":3,"packages":{"":{},"node_modules/lodash":{"version":"4.17.15"},"node_modules/a/node_modules/axios":{"version":"1.11.0"}}}`
-	r, err := Load(context.Background(), writeAll(t, with(passing, map[string]string{"package-lock.json": lock})))
-	if err != nil {
-		t.Fatal(err)
-	}
+	r := repoOf(with(passing, map[string]string{"package-lock.json": lock}))
 	f := func(pkg, version, fixed, sev, where, path string) api.PackageFinding {
 		return api.PackageFinding{ID: "CVE-" + pkg + "-" + fixed, Package: pkg, Version: version, Fixed: fixed, Severity: apitypes.PackageSeverity(sev), Where: apitypes.PackageWhere(where), Path: path}
 	}
@@ -598,10 +617,7 @@ func TestW106(t *testing.T) {
 			if tc.pkg != "" {
 				files["package.json"] = tc.pkg
 			}
-			r, err := Load(context.Background(), writeAll(t, files))
-			if err != nil {
-				t.Fatal(err)
-			}
+			r := repoOf(files)
 			o := w106(r, Context{Validation: tc.v})
 			if tc.line == 0 {
 				if len(o.findings) != 0 {

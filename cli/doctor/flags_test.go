@@ -20,7 +20,7 @@ func TestW150(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			r := repoOf(t, with(passing, map[string]string{"whisk.yaml": passing["whisk.yaml"] + c.flags}))
+			r := repoOf(with(passing, map[string]string{"whisk.yaml": passing["whisk.yaml"] + c.flags}))
 			got := w150On(r, "2026-11-02").findings
 			if len(got) != len(c.want) {
 				t.Fatalf("findings %+v, want %v", got, c.want)
@@ -32,15 +32,6 @@ func TestW150(t *testing.T) {
 			}
 		})
 	}
-}
-
-func repoOf(t *testing.T, files map[string]string) Repo {
-	t.Helper()
-	r, err := Load(t.Context(), writeAll(t, files))
-	if err != nil {
-		t.Fatal(err)
-	}
-	return r
 }
 
 func TestW150RunsInDoctor(t *testing.T) {

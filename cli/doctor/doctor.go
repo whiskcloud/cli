@@ -7,9 +7,11 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 
+	"github.com/samber/lo"
 	"github.com/whisk-run/cli/internal/api"
 	rules "github.com/whisk-run/contract/doctor"
 )
@@ -37,76 +39,6 @@ type Report struct {
 
 func (r Report) OK() bool { return r.Errors == 0 }
 
-func Run(ctx context.Context, opts Options) (Report, error) {
-	repo, err := Load(ctx, opts.Dir)
-	if err != nil {
-		return Report{}, err
-	}
-	c := Context{Ctx: ctx}
-	var skipped []string
-	if opts.Validate != nil && repo.HasManifest && repo.ManifestErr == nil {
-		v, err := opts.Validate(ctx, repo.ManifestSrc)
-		if err != nil {
-			skipped = append(skipped, "validate: the platform could not be asked ("+err.Error()+"); plan checks skipped")
-		} else {
-			c.Validation = &v
-		}
-	}
-	if opts.Packages != nil {
-		p, err := opts.Packages(ctx)
-		if err != nil {
-			skipped = append(skipped, "packages: the platform could not be asked ("+err.Error()+"); package scan skipped")
-		} else {
-			c.Packages = &p
-		}
-		if err == nil && p.Included && opts.CheckLockfiles != nil {
-			if files := lockfiles(repo); len(files) > 0 {
-				check, err := opts.CheckLockfiles(ctx, files)
-				if err != nil {
-					skipped = append(skipped, "packages: the local lockfiles could not be checked ("+err.Error()+"); the live app's scan is used instead")
-				} else {
-					c.LockCheck = &check
-				}
-			}
-		}
-	}
-	if opts.BoundGitURL != nil && bindingTracked(repo) && repo.WhiskRemote != "" {
-		u, err := opts.BoundGitURL(ctx)
-		if err != nil {
-			skipped = append(skipped, "W006: the platform could not be asked for the bound app's repository ("+err.Error()+"); remote check skipped")
-		} else {
-			c.BoundGitURL = u
-		}
-	}
-	others, notes := askOtherApps(ctx, opts)
-	skipped = append(skipped, notes...)
-	report := Check(repo, c)
-	report.Skipped = append(skipped, report.Skipped...)
-	report.OtherApps = others
-	if !opts.Fix {
-		return report, nil
-	}
-	var fixed []string
-	for pass := 0; pass < 4; pass++ {
-		edits, notes := planFixes(repo, report.Findings)
-		fixed = appendNew(fixed, notes)
-		if len(edits) == 0 {
-			break
-		}
-		if err := applyEdits(repo.Dir, edits); err != nil {
-			return report, err
-		}
-		if repo, err = Load(ctx, opts.Dir); err != nil {
-			return report, err
-		}
-		report = Check(repo, c)
-		report.Skipped = append(skipped, report.Skipped...)
-		report.OtherApps = others
-	}
-	report.Fixed = fixed
-	return report, nil
-}
-
 func askOtherApps(ctx context.Context, opts Options) (*OtherApps, []string) {
 	if opts.OtherApps == nil {
 		return nil, nil
@@ -119,18 +51,16 @@ func askOtherApps(ctx context.Context, opts Options) (*OtherApps, []string) {
 	return SummariseOtherApps(apps, opts.Org, opts.App), notes
 }
 
+func withAnswers(r Report, skipped []string, others *OtherApps) Report {
+	return Report{Findings: r.Findings, Fixed: r.Fixed, Skipped: slices.Concat(skipped, r.Skipped), Errors: r.Errors, Warnings: r.Warnings, Plan: r.Plan, OtherApps: others}
+}
+
+func withFixed(r Report, fixed []string) Report {
+	return Report{Findings: r.Findings, Fixed: fixed, Skipped: r.Skipped, Errors: r.Errors, Warnings: r.Warnings, Plan: r.Plan, OtherApps: r.OtherApps}
+}
+
 func appendNew(list []string, more []string) []string {
-	seen := map[string]bool{}
-	for _, s := range list {
-		seen[s] = true
-	}
-	for _, s := range more {
-		if !seen[s] {
-			seen[s] = true
-			list = append(list, s)
-		}
-	}
-	return list
+	return lo.Uniq(slices.Concat(list, more))
 }
 
 func Check(r Repo, c Context) Report {

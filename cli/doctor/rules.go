@@ -2,7 +2,6 @@ package doctor
 
 import (
 	"bytes"
-	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -27,7 +26,6 @@ import (
 	"github.com/whisk-run/contract/manifest"
 	"github.com/whisk-run/contract/ownsignin"
 	"github.com/whisk-run/contract/routes"
-	"github.com/whisk-run/contract/run"
 )
 
 type Finding = rules.Finding
@@ -37,7 +35,6 @@ type Context struct {
 	Packages    *api.Packages
 	LockCheck   *api.PackageCheck
 	BoundGitURL string
-	Ctx         context.Context
 }
 
 const RepoWarnBytes = 500 << 20
@@ -876,19 +873,14 @@ func w070(r Repo, c Context) outcome {
 	if !r.GitOK {
 		return skip("W070", "git is not installed, so the packed size cannot be measured")
 	}
-	ctx := c.Ctx
-	if ctx == nil {
-		ctx = context.Background()
+	if r.Packed.Err != "" {
+		return skip("W070", r.Packed.Err)
 	}
-	size, err := repoSize(ctx, r.Dir)
-	if err != nil {
-		return skip("W070", err.Error())
-	}
-	if size <= RepoWarnBytes {
+	if r.Packed.Bytes <= RepoWarnBytes {
 		return outcome{}
 	}
-	msg := fmt.Sprintf("The repository is %s packed. It counts towards the storage allowance, and every build clones it, which slows each deploy.", human(size))
-	if blobs := largestBlobs(ctx, r.Dir, 5); len(blobs) > 0 {
+	msg := fmt.Sprintf("The repository is %s packed. It counts towards the storage allowance, and every build clones it, which slows each deploy.", human(r.Packed.Bytes))
+	if blobs := r.Packed.Largest; len(blobs) > 0 {
 		parts := make([]string, len(blobs))
 		for i, b := range blobs {
 			parts[i] = b.Path + " (" + human(b.Bytes) + ")"
@@ -912,55 +904,15 @@ func w080(r Repo, c Context) outcome {
 	return out
 }
 
-func repoSize(ctx context.Context, dir string) (int64, error) {
-	cmd := run.Command(ctx, gitQuick, "git", "count-objects", "-v")
-	cmd.Dir = dir
-	raw, err := cmd.Output()
-	if err != nil {
-		return 0, fmt.Errorf("git count-objects: %v", err)
-	}
-	var kib int64
-	for _, line := range strings.Split(string(raw), "\n") {
-		k, v, ok := strings.Cut(line, ":")
-		if !ok {
-			continue
-		}
-		if k == "size" || k == "size-pack" {
-			n, _ := strconv.ParseInt(strings.TrimSpace(v), 10, 64)
-			kib += n
-		}
-	}
-	return kib * 1024, nil
+type Packed struct {
+	Bytes   int64
+	Largest []blob
+	Err     string
 }
 
 type blob struct {
 	Path  string
 	Bytes int64
-}
-
-func largestBlobs(ctx context.Context, dir string, n int) []blob {
-	objects, err := gitOutput(ctx, dir, gitHistory, nil, "rev-list", "--objects", "--all")
-	if err != nil {
-		return nil
-	}
-	raw, err := gitOutput(ctx, dir, gitHistory, bytes.NewReader(objects), "cat-file", "--batch-check=%(objecttype) %(objectsize) %(rest)")
-	if err != nil {
-		return nil
-	}
-	var blobs []blob
-	for _, line := range strings.Split(string(raw), "\n") {
-		fields := strings.SplitN(line, " ", 3)
-		if len(fields) < 3 || fields[0] != "blob" {
-			continue
-		}
-		size, _ := strconv.ParseInt(fields[1], 10, 64)
-		blobs = append(blobs, blob{Path: fields[2], Bytes: size})
-	}
-	sort.Slice(blobs, func(i, j int) bool { return blobs[i].Bytes > blobs[j].Bytes })
-	if len(blobs) > n {
-		blobs = blobs[:n]
-	}
-	return blobs
 }
 
 func human(b int64) string {

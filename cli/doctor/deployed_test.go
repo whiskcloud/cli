@@ -49,7 +49,7 @@ func TestUndeployedFolders(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			r := repoOf(t, with(passing, c.files))
+			r := repoOf(with(passing, c.files))
 			if !slices.Equal(r.Undeployed, c.want) {
 				t.Errorf("undeployed = %v, want %v", r.Undeployed, c.want)
 			}
