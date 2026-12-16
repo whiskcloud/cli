@@ -1,101 +1,12 @@
 package whisk
 
 import (
-	"net/http"
-	"net/http/httptest"
-	"net/url"
-	"strings"
+	"reflect"
 	"testing"
 	"time"
 
 	"github.com/whisk-run/cli/internal/api"
 )
-
-func readingAPI(queries map[string]url.Values) *httptest.Server {
-	mux := http.NewServeMux()
-	mux.HandleFunc("GET /v1/orgs/acme/apps/crm/analytics", func(w http.ResponseWriter, r *http.Request) {
-		queries["analytics"] = r.URL.Query()
-		by := r.URL.Query().Get("by")
-		rows := []map[string]any{{"name": "/pricing", "count": 14}, {"name": "", "count": 2}}
-		if by == "day" {
-			rows = []map[string]any{{"name": "2026-11-05", "views": 30, "visitors": 9}, {"name": "2026-11-06"}}
-		}
-		if by == "event" {
-			rows = []map[string]any{}
-		}
-		writeJSON(w, 200, map[string]any{"period": "", "views": 32, "visitors": 9, "visits": 11, "bounce_rate": 0.5, "average_seconds": 61,
-			"filters": map[string]any{"source": r.URL.Query().Get("source")}, "by": by, "breakdown": rows,
-			"pages": []any{}, "sources": []any{}, "events": []any{}, "crawlers": []any{}})
-	})
-	mux.HandleFunc("GET /v1/orgs/acme/apps/crm/analytics/visitors", func(w http.ResponseWriter, r *http.Request) {
-		queries["visitors"] = r.URL.Query()
-		writeJSON(w, 200, map[string]any{"total": 51, "next_cursor": "2", "visitors": []map[string]any{{
-			"id": "11111111-1111-1111-1111-111111111111", "first_at": "2026-11-06T01:00:00Z", "last_at": "2026-11-06T02:00:00Z",
-			"visits": 2, "views": 5, "events": 1, "country": "US", "city": "Austin", "browser": "chrome", "os": "Windows 10", "device": "desktop"}}})
-	})
-	mux.HandleFunc("GET /v1/orgs/acme/apps/crm/analytics/visitors/{id}", func(w http.ResponseWriter, r *http.Request) {
-		queries["visitor"] = r.URL.Query()
-		writeJSON(w, 200, map[string]any{"id": r.PathValue("id"), "steps": []map[string]any{
-			{"at": "2026-11-06T01:00:00Z", "kind": "view", "path": "/", "source": "google.com", "visit": "v1"},
-			{"at": "2026-11-06T01:02:00Z", "kind": "event", "path": "/pricing", "event": "outbound-click", "visit": "v1"},
-			{"at": "2026-11-06T09:00:00Z", "kind": "view", "path": "/blog", "query": "?ref=x", "visit": "v2"},
-		}})
-	})
-	return httptest.NewServer(mux)
-}
-
-func TestAnalyticsReadings(t *testing.T) {
-	queries := map[string]url.Values{}
-	srv := readingAPI(queries)
-	defer srv.Close()
-	dir := boundDir(t, srv.URL)
-
-	r := runRemote(t, dir, srv.URL, nil, "analytics", "--source", "google.com", "--by", "entry", "--limit", "25")
-	q := queries["analytics"]
-	if r.Code != 0 || q.Get("source") != "google.com" || q.Get("by") != "entry" || q.Get("limit") != "25" || q.Get("period") != "7d" {
-		t.Fatalf("filtered breakdown: %+v %v", r, q)
-	}
-	for _, want := range []string{"ENTRY", "/pricing", "14", "(none)"} {
-		if !strings.Contains(r.Stdout, want) {
-			t.Errorf("breakdown lacks %q:\n%s", want, r.Stdout)
-		}
-	}
-
-	r = runRemote(t, dir, srv.URL, nil, "analytics", "--page", "/software/submit", "--by", "event")
-	if r.Code != 0 || !strings.Contains(r.Stdout, "32") || !strings.Contains(r.Stdout, "Analytics recorded no event for these visits.") || strings.Contains(r.Stdout, "No visits") {
-		t.Errorf("empty breakdown:\n%s", r.Stdout)
-	}
-
-	r = runRemote(t, dir, srv.URL, nil, "analytics", "--from", "2026-11-05", "--to", "2026-11-06", "--tz", "America/New_York", "--by", "day")
-	q = queries["analytics"]
-	if r.Code != 0 || q.Get("period") != "" || q.Get("from") != "2026-11-05" || q.Get("to") != "2026-11-06" || q.Get("tz") != "America/New_York" {
-		t.Fatalf("from and to: %+v %v", r, q)
-	}
-	if !strings.Contains(r.Stdout, "DAY") || !strings.Contains(r.Stdout, "2026-11-06") {
-		t.Errorf("days:\n%s", r.Stdout)
-	}
-
-	r = runRemote(t, dir, srv.URL, nil, "analytics", "visitors", "--page", "/pricing", "--cursor", "2")
-	q = queries["visitors"]
-	if r.Code != 0 || q.Get("page") != "/pricing" || q.Get("cursor") != "2" || q.Get("by") != "" {
-		t.Fatalf("visitors: %+v %v", r, q)
-	}
-	for _, want := range []string{"11111111-1111-1111-1111-111111111111", "Austin, US", "chrome Windows 10", "51 visitors in all", "--cursor 2"} {
-		if !strings.Contains(r.Stdout, want) {
-			t.Errorf("visitors lacks %q:\n%s", want, r.Stdout)
-		}
-	}
-
-	r = runRemote(t, dir, srv.URL, nil, "analytics", "visitor", "11111111-1111-1111-1111-111111111111", "--period", "30d")
-	if r.Code != 0 || queries["visitor"].Get("period") != "30d" {
-		t.Fatalf("visitor: %+v %v", r, queries["visitor"])
-	}
-	for _, want := range []string{"viewed", "sent outbound-click", "google.com", "/blog?ref=x"} {
-		if !strings.Contains(r.Stdout, want) {
-			t.Errorf("visitor lacks %q:\n%s", want, r.Stdout)
-		}
-	}
-}
 
 func TestStepRowsNumberVisits(t *testing.T) {
 	at := time.Date(2026, 11, 6, 1, 0, 0, 0, time.UTC)
@@ -112,5 +23,88 @@ func TestBreakdownTable(t *testing.T) {
 	}
 	if _, rows := breakdownTable("source", []api.AnalyticsRow{{Name: "", Count: 1}}); rows[0][0] != "(direct or own pages)" {
 		t.Errorf("no source is direct: %v", rows)
+	}
+}
+
+func TestAnalyticsBlocks(t *testing.T) {
+	crawlers := []api.AnalyticsCrawler{{Name: "Googlebot", Kind: "search", Requests: 7}}
+	cases := []struct {
+		name string
+		a    api.AppAnalytics
+		want []reportBlock
+	}{
+		{"no visits", api.AppAnalytics{}, []reportBlock{{Text: noVisits(api.AnalyticsFilters{})}}},
+		{"no visits for a filter", api.AppAnalytics{Filters: api.AnalyticsFilters{Source: "google.com"}}, []reportBlock{{Text: "No visits in that period match the filters."}}},
+		{"no visits still lists crawlers", api.AppAnalytics{Crawlers: crawlers}, []reportBlock{
+			{Text: noVisits(api.AnalyticsFilters{})},
+			{Gap: true, Header: []string{"CRAWLER", "KIND", "REQUESTS"}, Rows: [][]string{{"Googlebot", "search engine", "7"}}},
+		}},
+		{"default top lists", api.AppAnalytics{Views: 1240, Visitors: 310, Visits: 420, BounceRate: 0.255, AverageSeconds: 95,
+			Pages: []api.AnalyticsCount{{Name: "/pricing", Count: 380}}, Sources: []api.AnalyticsCount{{Name: "", Count: 90}}, Events: []api.AnalyticsCount{{Name: "", Count: 2}}}, []reportBlock{
+			{Header: []string{"VIEWS", "VISITORS", "VISITS", "BOUNCE RATE", "AVERAGE VISIT"}, Rows: [][]string{{"1240", "310", "420", "26%", "1m 35s"}}},
+			{Gap: true, Header: []string{"PAGE", "COUNT"}, Rows: [][]string{{"/pricing", "380"}}},
+			{Gap: true, Header: []string{"SOURCE", "COUNT"}, Rows: [][]string{{"(direct or own pages)", "90"}}},
+			{Gap: true, Header: []string{"EVENT", "COUNT"}, Rows: [][]string{{"(none)", "2"}}},
+		}},
+		{"by day", api.AppAnalytics{Views: 32, Visitors: 9, Visits: 11, BounceRate: 0.5, AverageSeconds: 61, By: "day", Crawlers: crawlers,
+			Breakdown: []api.AnalyticsRow{{Name: "2026-11-05", Views: 30, Visitors: 9}, {Name: "2026-11-06"}}}, []reportBlock{
+			{Header: []string{"VIEWS", "VISITORS", "VISITS", "BOUNCE RATE", "AVERAGE VISIT"}, Rows: [][]string{{"32", "9", "11", "50%", "1m 1s"}}},
+			{Gap: true, Header: []string{"DAY", "VIEWS", "VISITORS"}, Rows: [][]string{{"2026-11-05", "30", "9"}, {"2026-11-06", "0", "0"}}},
+		}},
+		{"by entry names a missing page", api.AppAnalytics{Views: 32, By: "entry", Breakdown: []api.AnalyticsRow{{Name: "/pricing", Count: 14}, {Count: 2}}}, []reportBlock{
+			{Header: []string{"VIEWS", "VISITORS", "VISITS", "BOUNCE RATE", "AVERAGE VISIT"}, Rows: [][]string{{"32", "0", "0", "0%", "0s"}}},
+			{Gap: true, Header: []string{"ENTRY", "COUNT"}, Rows: [][]string{{"/pricing", "14"}, {"(none)", "2"}}},
+		}},
+		{"empty breakdown", api.AppAnalytics{Views: 32, By: "event-property"}, []reportBlock{
+			{Header: []string{"VIEWS", "VISITORS", "VISITS", "BOUNCE RATE", "AVERAGE VISIT"}, Rows: [][]string{{"32", "0", "0", "0%", "0s"}}},
+			{Gap: true, Text: "Analytics recorded no event property for these visits."},
+		}},
+		{"breakdown with no views", api.AppAnalytics{By: "source", Breakdown: []api.AnalyticsRow{{Count: 1}}}, []reportBlock{
+			{Header: []string{"VIEWS", "VISITORS", "VISITS", "BOUNCE RATE", "AVERAGE VISIT"}, Rows: [][]string{{"0", "0", "0", "0%", "0s"}}},
+			{Gap: true, Header: []string{"SOURCE", "COUNT"}, Rows: [][]string{{"(direct or own pages)", "1"}}},
+		}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if got := analyticsBlocks(c.a); !reflect.DeepEqual(got, c.want) {
+				t.Errorf("blocks\n got %+v\nwant %+v", got, c.want)
+			}
+		})
+	}
+	n := normalizedAnalytics(api.AppAnalytics{By: "day", Views: 3})
+	if n.Pages == nil || n.Sources == nil || n.Events == nil || n.Crawlers == nil || n.Breakdown == nil || n.Views != 3 {
+		t.Errorf("normalized %+v", n)
+	}
+	if v := normalizedVisitors(api.AppVisitors{Total: 2}); v.Visitors == nil || v.Total != 2 {
+		t.Errorf("normalized visitors %+v", v)
+	}
+}
+
+func TestVisitorsBlocks(t *testing.T) {
+	last := time.Date(2026, 11, 6, 2, 0, 0, 0, time.UTC)
+	v := api.AppVisitors{Total: 51, NextCursor: "2", Visitors: []api.AnalyticsVisitor{
+		{ID: "11111111", LastAt: last, Visits: 2, Views: 5, Events: 1, Country: "US", City: "Austin", Browser: "chrome", OS: "Windows 10", Device: "desktop"},
+		{ID: "22222222"},
+	}}
+	got := visitorsBlocks(v, time.UTC)
+	wantRows := [][]string{
+		{"11111111", "2026-11-06 02:00", "2", "5", "1", "Austin, US", "chrome Windows 10", "desktop"},
+		{"22222222", "-", "0", "0", "0", "-", "-", "-"},
+	}
+	if len(got) != 2 || !reflect.DeepEqual(got[0].Rows, wantRows) || got[1].Text != "51 visitors in all. More with --cursor 2." {
+		t.Errorf("blocks %+v", got)
+	}
+	if got := visitorsFooter(5, ""); got != "5 visitors in all." {
+		t.Errorf("footer without a cursor: %q", got)
+	}
+	empty := visitorsBlocks(api.AppVisitors{Filters: api.AnalyticsFilters{Page: "/x"}}, time.UTC)
+	if len(empty) != 1 || empty[0].Text != "No visits in that period match the filters." {
+		t.Errorf("empty list: %+v", empty)
+	}
+	if got := place("US", ""); got != "US" {
+		t.Errorf("place without a city: %q", got)
+	}
+	if got := place("", "Austin"); got != "Austin" {
+		t.Errorf("place without a country: %q", got)
 	}
 }

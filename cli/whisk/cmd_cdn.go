@@ -2,14 +2,14 @@ package whisk
 
 import (
 	"fmt"
-	"io"
+	"slices"
 	"strings"
+	"time"
 
+	"github.com/samber/lo"
 	"github.com/spf13/cobra"
 
 	"github.com/whisk-run/cli/internal/api"
-	"github.com/whisk-run/cli/internal/output"
-	"github.com/whisk-run/contract/apitypes"
 	"github.com/whisk-run/contract/endpoints"
 )
 
@@ -92,73 +92,49 @@ func cdnTrafficText(c api.CDN) string {
 	return line
 }
 
-func printCDN(p output.Printer, w io.Writer, app string, c api.CDN, address string) {
-	fmt.Fprintf(w, "CDN for %s: %s\n", app, cdnStatusText(string(c.Status)))
-	if c.Since != nil {
-		fmt.Fprintf(w, "Since: %s\n", when(c.Since))
-	}
-	if c.Error != "" {
-		fmt.Fprintf(w, "Last problem, still being retried: %s\n", c.Error)
-	}
+func cdnNotice(c api.CDN) string {
 	switch {
 	case !c.Included:
-		fmt.Fprintln(w, "The CDN is included on the Team and Business plans; an owner upgrades under billing in the dashboard.")
+		return "The CDN is included on the Team and Business plans; an owner upgrades under billing in the dashboard."
 	case !c.Available:
-		fmt.Fprintln(w, "The CDN isn't set up on this platform yet. Visitors are served from Whisk's servers.")
+		return "The CDN isn't set up on this platform yet. Visitors are served from Whisk's servers."
 	case !c.On && c.Status == "off":
-		fmt.Fprintln(w, "Turn it on with whisk cdn on. It helps public pages, websites and downloads.")
+		return "Turn it on with whisk cdn on. It helps public pages, websites and downloads."
 	}
-	if len(c.Hostnames) > 0 {
-		rows := make([][]string, len(c.Hostnames))
-		for i, h := range c.Hostnames {
-			rows[i] = []string{h.Hostname, cdnHostnameText(h)}
-		}
-		p.Table(w, []string{"HOSTNAME", "ON THE CDN"}, rows)
-	}
-	if line := cdnBareText(c.Hostnames, address); line != "" {
-		fmt.Fprintln(w, line)
-	}
-	fmt.Fprintln(w, cdnTrafficText(c))
+	return ""
 }
 
-func cdnCmd(s *session) *cobra.Command {
-	statusRun := func(cmd *cobra.Command, args []string) error {
-		client, org, app, err := s.appClient()
-		if err != nil {
-			return err
-		}
-		c, err := api.Call(s.ctx, client, endpoints.AppCDN, org, app)
-		if err != nil {
-			return wrap(err)
-		}
-		address := cdnAddress(s, client, org, app, c)
-		s.printer.Result(map[string]any{"org": org, "app": app, "cdn": c}, func(w io.Writer) { printCDN(s.printer, w, app, c, address) })
-		return nil
+func cdnSinceLine(since *time.Time, loc *time.Location) string {
+	if since == nil {
+		return ""
 	}
-	set := func(on bool) func(cmd *cobra.Command, args []string) error {
-		return func(cmd *cobra.Command, args []string) error {
-			client, org, app, err := s.appClient()
-			if err != nil {
-				return err
-			}
-			c, err := api.Send(s.ctx, client, endpoints.SetAppCDN, apitypes.AppCDNRequest{On: on}, org, app)
-			if err != nil {
-				return wrap(err)
-			}
-			address := cdnAddress(s, client, org, app, c)
-			s.printer.Result(map[string]any{"org": org, "app": app, "cdn": c}, func(w io.Writer) {
-				if on {
-					fmt.Fprintf(w, "Turning the CDN on for %s. Certificates come first, then visitors move over within fifteen minutes; nothing changes in your DNS.\n", app)
-				} else {
-					fmt.Fprintf(w, "Turning the CDN off for %s. Visitors move back to Whisk's servers within fifteen minutes.\n", app)
-				}
-				printCDN(s.printer, w, app, c, address)
-			})
-			return nil
-		}
-	}
+	return "Since: " + whenIn(*since, loc)
+}
 
-	cdn := &cobra.Command{
+func cdnBlocks(app string, c api.CDN, address string, loc *time.Location) []reportBlock {
+	lines := lo.Compact([]string{
+		fmt.Sprintf("CDN for %s: %s", app, cdnStatusText(string(c.Status))),
+		cdnSinceLine(c.Since, loc),
+		lo.Ternary(c.Error != "", "Last problem, still being retried: "+c.Error, ""),
+		cdnNotice(c),
+	})
+	hostnames := lo.Ternary(len(c.Hostnames) > 0, []reportBlock{{Header: []string{"HOSTNAME", "ON THE CDN"}, Rows: lo.Map(c.Hostnames, func(h api.CDNHostname, _ int) []string { return []string{h.Hostname, cdnHostnameText(h)} })}}, nil)
+	bare := lo.Compact([]string{cdnBareText(c.Hostnames, address)})
+	return slices.Concat(
+		lo.Map(lines, func(l string, _ int) reportBlock { return reportBlock{Text: l} }),
+		hostnames,
+		lo.Map(slices.Concat(bare, []string{cdnTrafficText(c)}), func(l string, _ int) reportBlock { return reportBlock{Text: l} }))
+}
+
+func cdnTurningText(on bool, app string) string {
+	if on {
+		return fmt.Sprintf("Turning the CDN on for %s. Certificates come first, then visitors move over within fifteen minutes; nothing changes in your DNS.", app)
+	}
+	return fmt.Sprintf("Turning the CDN off for %s. Visitors move back to Whisk's servers within fifteen minutes.", app)
+}
+
+func cdnCommand(run func(*cobra.Command, []string) error) *cobra.Command {
+	return &cobra.Command{
 		Use:     "cdn",
 		Aliases: []string{"cache"},
 		Short:   "Serve the app from near its visitors (Team and Business)",
@@ -170,26 +146,10 @@ responses that set a cookie are never cached.
 
 With no subcommand, whisk cdn prints the CDN's status.`,
 		Args: cobra.NoArgs,
-		RunE: statusRun,
+		RunE: run,
 	}
-	status := &cobra.Command{
-		Use:   "status",
-		Short: "Whether the CDN is on, each hostname's route, and this month's traffic",
-		Args:  cobra.NoArgs,
-		RunE:  statusRun,
-	}
-	on := &cobra.Command{
-		Use:   "on",
-		Short: "Serve the app through the CDN",
-		Args:  cobra.NoArgs,
-		RunE:  set(true),
-	}
-	off := &cobra.Command{
-		Use:   "off",
-		Short: "Serve the app from Whisk's servers again",
-		Args:  cobra.NoArgs,
-		RunE:  set(false),
-	}
-	cdn.AddCommand(status, on, off, cdnPurgeCmd(s))
-	return cdn
+}
+
+func cdnSubcommand(use, short string, run func(*cobra.Command, []string) error) *cobra.Command {
+	return &cobra.Command{Use: use, Short: short, Args: cobra.NoArgs, RunE: run}
 }

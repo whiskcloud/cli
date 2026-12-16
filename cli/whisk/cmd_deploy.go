@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/samber/lo"
 	"github.com/spf13/cobra"
 
 	"github.com/whisk-run/cli/doctor"
@@ -474,22 +475,14 @@ func previewNote(environment string) string {
 	return fmt.Sprintf("This is a preview of branch %s; production is unchanged. To put it live, merge %s into main and run whisk deploy from main.", branch, branch)
 }
 
-func (s *session) checkBoundRemote(org, app, gitURL string) error {
-	if s.orgFlag != "" || s.appFlag != "" {
+func bindingVerdict(flagsGiven bool, remoteURL, shownRemote string, remoteOK bool, gitURL, ref string) *output.Error {
+	if flagsGiven || !remoteOK || !gitcmd.RemoteDisagrees(remoteURL, gitURL) {
 		return nil
 	}
-	cur, err := s.gitRun(nil, "remote", "get-url", "whisk")
-	if err != nil {
-		return err
-	}
-	if !cur.OK() || !gitcmd.RemoteDisagrees(cur.Out(), gitURL) {
-		return nil
-	}
-	ref := org + "/" + app
 	return output.New("INVALID_REQUEST",
-		fmt.Sprintf("This directory is bound to %s in .whisk/app.json, but its git remote whisk points at %s, which is not that app's repository.", ref, gitcmd.Redact(cur.Out())),
+		fmt.Sprintf("This directory is bound to %s in .whisk/app.json, but its git remote whisk points at %s, which is not that app's repository.", ref, shownRemote),
 		fmt.Sprintf("If %s is the app this code belongs to, run whisk use %s to confirm it (that points the remote at it) and deploy again; otherwise run whisk use <org>/<app> with the right app. A .whisk/app.json that came with the repository is not trusted on its own.", ref, ref),
-		map[string]any{"reason": "binding_mismatch", "bound": ref, "remote": gitcmd.Redact(cur.Out()), "git_url": gitURL})
+		map[string]any{"reason": "binding_mismatch", "bound": ref, "remote": shownRemote, "git_url": gitURL})
 }
 
 func (s *session) ensureRemote(gitURL string) error {
@@ -596,23 +589,23 @@ func pushFailed(res gitcmd.Result, outcome gitcmd.PushOutcome, summary string, t
 }
 
 func withRequestID(err error, id string) error {
+	var e *output.Error
 	if id == "" {
 		return err
 	}
-	var e *output.Error
 	if !errors.As(err, &e) {
 		return fmt.Errorf("%w (request %s)", err, id)
 	}
-	if e.Details == nil {
-		e.Details = map[string]any{}
+	return &output.Error{Code: e.Code, Message: endedSentence(e.Message) + " Request ID: " + id + ".", Fix: e.Fix, Docs: e.Docs,
+		Details: lo.Assign(e.Details, map[string]any{"request_id": id}), Status: e.Status, Exit: e.Exit}
+}
+
+func endedSentence(message string) string {
+	msg := strings.TrimSpace(message)
+	if strings.HasSuffix(msg, ".") {
+		return msg
 	}
-	e.Details["request_id"] = id
-	msg := strings.TrimSpace(e.Message)
-	if !strings.HasSuffix(msg, ".") {
-		msg += "."
-	}
-	e.Message = msg + " Request ID: " + id + "."
-	return e
+	return msg + "."
 }
 
 func pushTrace() (string, func()) {
@@ -695,66 +688,6 @@ func hookError(d *werrors.Detail) *output.Error {
 		e.Exit = output.ExitValidation
 	}
 	return e
-}
-
-func (s *session) locateDeploy(client *api.Client, org, app string, sb gitcmd.Sideband, outcome gitcmd.PushOutcome, sha, environment string) (api.Deploy, error) {
-	if sb.DeployID != "" {
-		d, err := api.Call(s.ctx, client, endpoints.GetDeploy, org, app, sb.DeployID)
-		if err == nil {
-			return d, nil
-		}
-		if api.IsCode(err, "NOT_FOUND") {
-			return api.Deploy{ID: sb.DeployID, CommitSHA: sha, Environment: environment}, nil
-		}
-		return d, wrap(err)
-	}
-	if sb.Error != nil {
-		return api.Deploy{}, hookError(sb.Error)
-	}
-	find := func() (api.Deploy, bool, error) {
-		deploys, err := client.ListDeploys(s.ctx, org, app, 20)
-		if err != nil {
-			return api.Deploy{}, false, wrap(err)
-		}
-		d, ok := latestForCommit(deploys, sha, environment)
-		return d, ok, nil
-	}
-	if outcome == gitcmd.PushUpToDate {
-		d, ok, err := find()
-		if err != nil {
-			return d, err
-		}
-		if ok && d.Status == status.DeployLive {
-			s.printer.Progress("Nothing new to push; %s is deploy %s (%s).", short(sha), d.ID, d.Status)
-			return d, nil
-		}
-		if ok && !api.Terminal(d.Status) {
-			if waited, stuck := stalled(d, s.now()); stuck {
-				return d, deployInProgress(d, waited, "", nil)
-			}
-			s.printer.Progress("Nothing new to push; %s is deploy %s (%s for %s); following it.", short(sha), d.ID, d.Status, spanWords(s.now().Sub(phaseSince(d))))
-			return d, nil
-		}
-		s.printer.Progress("Nothing new to push; deploying %s again.", short(sha))
-		d, err = api.Send(s.ctx, client, endpoints.CreateDeploy, api.CreateDeployRequest{CommitSHA: sha, Environment: environment}, org, app)
-		return d, wrap(err)
-	}
-	deadline := time.Now().Add(30 * time.Second)
-	for {
-		d, ok, err := find()
-		if err != nil {
-			return d, err
-		}
-		if ok {
-			return d, nil
-		}
-		if time.Now().After(deadline) {
-			return api.Deploy{}, output.New("PLATFORM_UNAVAILABLE", fmt.Sprintf("The push succeeded but no deploy for %s appeared within 30 seconds.", short(sha)), "Run whisk deploys list to see whether it started; if it did not, run whisk deploy again.", map[string]any{"commit_sha": sha, "environment": environment})
-		}
-		if err := s.sleep(time.Second); err != nil {
-			return api.Deploy{}, err
-		}
-	}
 }
 
 func latestForCommit(deploys []api.Deploy, sha, environment string) (api.Deploy, bool) {
@@ -971,98 +904,6 @@ func (s *session) deploySuperseded(ev api.DeployEvent, environment string) error
 		fmt.Fprintln(w, "Follow it with: whisk deploys")
 	})
 	return nil
-}
-
-func (s *session) deployBlocked(client *api.Client, org, app string, ev api.DeployEvent) error {
-	if e := s.blockedOnPromotion(client, org, app, ev); e != nil {
-		return e
-	}
-	grants, unset := blockedDetail(ev.Error)
-	if len(ev.Unset) > 0 {
-		unset = ev.Unset
-	}
-	if len(grants) == 0 {
-		grants = s.grantsNeeded(client, org, app, ev.DeployID)
-	}
-	if len(grants) > 0 {
-		e := grantsNeededBlock(ev.DeployID, grants, unset, allowPage(s.dashboard(), org, app, ev.DeployID))
-		if slices.ContainsFunc(grants, func(g api.GrantNeeded) bool { return g.Kind == apitypes.GrantData }) {
-			withRehearsal(e, s.rehearsalOf(client, org, app, ev.DeployID))
-		}
-		return e
-	}
-	if len(unset) == 0 {
-		if a, err := api.Call(s.ctx, client, endpoints.GetApp, org, app); err == nil {
-			unset = a.UnsetSecrets
-		} else {
-			s.printer.Progress("Could not list the unset secrets: %v", err)
-		}
-	}
-	e := needsHumanSecrets(unset, secretsURL(s.dashboard(), org, app))
-	if page := keysPage(ev.Error, secretsURL(s.dashboard(), org, app), unset); page != e.Details["url"] {
-		e.Fix = "Ask an owner or admin to open " + page + " and paste the values there. The deploy goes on by itself once they are added."
-		e.Details["url"] = page
-	}
-	e.Message = fmt.Sprintf("Deploy %s is blocked until %d secret(s) have a value: %s.", ev.DeployID, len(unset), strings.Join(unset, ", "))
-	e.Details["deploy_id"] = ev.DeployID
-	return e
-}
-
-func (s *session) blockedOnPromotion(client *api.Client, org, app string, ev api.DeployEvent) *output.Error {
-	code, message, fix, details := "", "", "", map[string]any{}
-	if ev.Error != nil {
-		code, message, fix, details = ev.Error.Code, ev.Error.Message, ev.Error.Fix, ev.Error.Details
-	} else if d, err := api.Call(s.ctx, client, endpoints.GetDeploy, org, app, ev.DeployID); err == nil && d.Error != nil {
-		code, message, fix, details = d.Error.Code, d.Error.Message, d.Error.Fix, d.Error.Details
-	}
-	if code != "PROMOTED_APP_REQUIRED" {
-		return nil
-	}
-	out := map[string]any{"deploy_id": ev.DeployID, "blocked_on": code}
-	for k, v := range details {
-		out[k] = v
-	}
-	return &output.Error{
-		Exit:    output.ExitNeedsHuman,
-		Code:    "NEEDS_HUMAN",
-		Message: fmt.Sprintf("Deploy %s is blocked: %s", ev.DeployID, message),
-		Fix:     fix,
-		Docs:    "https://skill.whisk.run/errors/PROMOTED_APP_REQUIRED",
-		Details: out,
-	}
-}
-
-func (s *session) grantsNeeded(client *api.Client, org, app, id string) []api.GrantNeeded {
-	d, err := api.Call(s.ctx, client, endpoints.GetDeploy, org, app, id)
-	if err != nil {
-		s.printer.Progress("Could not read what the deploy waits on: %v", err)
-		return nil
-	}
-	return d.GrantsNeeded
-}
-
-func (s *session) rehearsalOf(client *api.Client, org, app, id string) *apitypes.Rehearsal {
-	d, err := api.Call(s.ctx, client, endpoints.GetDeploy, org, app, id)
-	if err != nil {
-		s.printer.Progress("Could not read the deploy's rehearsal: %v", err)
-		return nil
-	}
-	return d.Rehearsal
-}
-
-func withRehearsal(e *output.Error, r *apitypes.Rehearsal) {
-	if r == nil {
-		return
-	}
-	e.Details["rehearsal"] = r
-	if r.Copy == "" {
-		return
-	}
-	e.Fix += " To look first, read the data as the update left it with whisk db query --database " + r.Copy
-	if r.KeptUntil != nil {
-		e.Fix += " until " + when(r.KeptUntil)
-	}
-	e.Fix += "."
 }
 
 func rehearsalLines(r *apitypes.Rehearsal) []string {
@@ -1551,4 +1392,78 @@ live picks up an engine fix or a base image's fixes without a change of its own.
 	}
 	rebuild.Flags().StringVar(&rebuildEnv, "env", "", "production or preview:<branch> (default production)")
 	return rebuild
+}
+
+func promotionBlock(deployID string, d *werrors.Detail) *output.Error {
+	if d == nil || d.Code != "PROMOTED_APP_REQUIRED" {
+		return nil
+	}
+	return &output.Error{
+		Exit:    output.ExitNeedsHuman,
+		Code:    "NEEDS_HUMAN",
+		Message: fmt.Sprintf("Deploy %s is blocked: %s", deployID, d.Message),
+		Fix:     d.Fix,
+		Docs:    "https://skill.whisk.run/errors/PROMOTED_APP_REQUIRED",
+		Details: lo.Assign(map[string]any{"deploy_id": deployID, "blocked_on": d.Code}, d.Details),
+	}
+}
+
+func blockedSets(ev api.DeployEvent) ([]api.GrantNeeded, []string) {
+	grants, unset := blockedDetail(ev.Error)
+	return grants, lo.Ternary(len(ev.Unset) > 0, ev.Unset, unset)
+}
+
+func needsGrantFetch(grants []api.GrantNeeded) bool {
+	return len(grants) == 0
+}
+
+func mergedGrants(fromError, fetched []api.GrantNeeded) []api.GrantNeeded {
+	return lo.Ternary(len(fromError) == 0, fetched, fromError)
+}
+
+func needsAppUnset(grants []api.GrantNeeded, unset []string) bool {
+	return len(grants) == 0 && len(unset) == 0
+}
+
+func hasDataGrant(grants []api.GrantNeeded) bool {
+	return slices.ContainsFunc(grants, func(g api.GrantNeeded) bool { return g.Kind == apitypes.GrantData })
+}
+
+func secretsBlock(ev api.DeployEvent, unset []string, secretsPage string) *output.Error {
+	page := keysPage(ev.Error, secretsPage, unset)
+	base := needsHumanSecrets(unset, secretsPage)
+	changed := page != base.Details["url"]
+	fix := lo.Ternary(changed, "Ask an owner or admin to open "+page+" and paste the values there. The deploy goes on by itself once they are added.", base.Fix)
+	return &output.Error{
+		Exit:    base.Exit,
+		Code:    base.Code,
+		Message: fmt.Sprintf("Deploy %s is blocked until %d secret(s) have a value: %s.", ev.DeployID, len(unset), strings.Join(unset, ", ")),
+		Fix:     fix,
+		Docs:    base.Docs,
+		Details: lo.Assign(base.Details, map[string]any{"url": lo.Ternary(changed, any(page), base.Details["url"]), "deploy_id": ev.DeployID}),
+	}
+}
+
+func deployBlockVerdict(ev api.DeployEvent, fetched []api.GrantNeeded, appUnset []string, rehearsal *apitypes.Rehearsal, dashboard, org, app string, loc *time.Location) *output.Error {
+	fromError, unset := blockedSets(ev)
+	grants := mergedGrants(fromError, fetched)
+	if len(grants) > 0 {
+		return grantsBlock(ev.DeployID, grants, unset, allowPage(dashboard, org, app, ev.DeployID), rehearsal, loc)
+	}
+	return secretsBlock(ev, lo.Ternary(len(unset) == 0, appUnset, unset), secretsURL(dashboard, org, app))
+}
+
+func rehearsedError(e *output.Error, r *apitypes.Rehearsal, loc *time.Location) *output.Error {
+	if r == nil {
+		return e
+	}
+	until := lo.Ternary(r.KeptUntil != nil, " until "+whenIn(valueOf(r.KeptUntil), loc), "")
+	fix := lo.Ternary(r.Copy != "", e.Fix+" To look first, read the data as the update left it with whisk db query --database "+r.Copy+until+".", e.Fix)
+	return &output.Error{Exit: e.Exit, Code: e.Code, Message: e.Message, Fix: fix, Docs: e.Docs, Status: e.Status,
+		Details: lo.Assign(e.Details, map[string]any{"rehearsal": r})}
+}
+
+func grantsBlock(deployID string, grants []api.GrantNeeded, unset []string, page string, rehearsal *apitypes.Rehearsal, loc *time.Location) *output.Error {
+	e := grantsNeededBlock(deployID, grants, slices.Clone(unset), page)
+	return lo.Ternary(hasDataGrant(grants), rehearsedError(e, rehearsal, loc), e)
 }

@@ -1,106 +1,57 @@
 package whisk
 
 import (
-	"context"
 	"fmt"
 	"io"
+	"slices"
 	"strings"
 	"time"
 
-	"github.com/spf13/cobra"
+	"github.com/samber/lo"
 
 	"github.com/whisk-run/cli/internal/api"
 	"github.com/whisk-run/cli/internal/output"
 	"github.com/whisk-run/contract/apitypes"
-	"github.com/whisk-run/contract/endpoints"
 )
 
-func scanCmd(s *session) *cobra.Command {
-	var now, all, fix bool
-	c := &cobra.Command{
-		Use:   "scan",
-		Short: "Known vulnerabilities in the live app's packages and the versions that fix them (Business plan)",
-		Args:  cobra.NoArgs,
-		RunE: func(cmd *cobra.Command, args []string) error {
-			if all && now {
-				return output.New("INVALID_REQUEST", "--all and --now cannot be used together.",
-					"Run whisk scan --now in one app's directory, or whisk scan --all to list every app's findings.", nil)
-			}
-			if all && fix {
-				return output.New("INVALID_REQUEST", "--all and --fix cannot be used together.",
-					"Run whisk scan --fix in one app's directory, the repository its code comes from.", nil)
-			}
-			if all {
-				return scanAll(s)
-			}
-			org, app, err := s.target()
-			if err != nil {
-				return err
-			}
-			client, _, err := s.client()
-			if err != nil {
-				return wrap(err)
-			}
-			if now {
-				queued, err := api.Call(s.ctx, client, endpoints.ScanPackages, org, app)
-				if err != nil {
-					return wrap(err)
-				}
-				s.printer.Progress("scan: checking %s's packages (%s)", app, queued.ID)
-				done, err := followScan(s.ctx, client, org, app, queued.ID, scanEvery, 10*time.Minute)
-				if err != nil {
-					return wrap(err)
-				}
-				if done.Status != "done" {
-					return output.New("PLATFORM_UNAVAILABLE", "The package check "+done.ID+" ended "+string(done.Status)+": "+orDash(done.Error),
-						"Run whisk scan --now again later; whisk scan shows the newest check that finished.", map[string]any{"id": done.ID, "status": done.Status})
-				}
-			}
-			p, err := api.Call(s.ctx, client, endpoints.GetPackages, org, app)
-			if err != nil {
-				return wrap(err)
-			}
-			if fix {
-				return scanFixApp(s, org, app, p)
-			}
-			result := map[string]any{"org": org, "app": app, "included": p.Included, "scan": p.Scan, "pending": p.Pending}
-			if !p.Included {
-				result["note"] = scanNotIncluded
-			}
-			s.printer.Result(result, func(w io.Writer) { printPackages(s.printer, w, app, p) })
-			return nil
-		},
-	}
-	c.Flags().BoolVar(&now, "now", false, "check the live build again now and wait for the result")
-	c.Flags().BoolVar(&fix, "fix", false, "move each serious finding in the app's own lockfiles to the version that fixes it, here, for you to commit and deploy")
-	c.Flags().BoolVar(&all, "all", false, "list the packages to upgrade in every app you can deploy, in every business")
-	return c
-}
+type scanFlags struct{ now, all, fix bool }
 
 var scanEvery = 3 * time.Second
 
 const scanNotIncluded = "Package scanning is included in the Business plan."
 
-func followScan(ctx context.Context, client *api.Client, org, app, id string, every, limit time.Duration) (api.PackageScan, error) {
-	ctx, cancel := context.WithTimeout(ctx, limit)
-	defer cancel()
-	for {
-		p, err := api.Call(ctx, client, endpoints.GetPackageScan, org, app, id)
-		if err != nil {
-			return p, err
-		}
-		switch p.Status {
-		case "done", "failed", "skipped":
-			return p, nil
-		case apitypes.ScanQueued, apitypes.ScanRunning:
-		}
-		select {
-		case <-ctx.Done():
-			return p, output.New("PLATFORM_UNAVAILABLE", "The package check "+id+" has not finished.",
-				"Run whisk scan in a few minutes for its result.", map[string]any{"id": id, "status": p.Status})
-		case <-time.After(every):
-		}
+func scanFlagsRefusal(f scanFlags) *output.Error {
+	switch {
+	case f.all && f.now:
+		return output.New("INVALID_REQUEST", "--all and --now cannot be used together.",
+			"Run whisk scan --now in one app's directory, or whisk scan --all to list every app's findings.", nil)
+	case f.all && f.fix:
+		return output.New("INVALID_REQUEST", "--all and --fix cannot be used together.",
+			"Run whisk scan --fix in one app's directory, the repository its code comes from.", nil)
 	}
+	return nil
+}
+
+func scanTerminal(status apitypes.ScanStatus) bool {
+	return slices.Contains([]apitypes.ScanStatus{"done", "failed", "skipped"}, status)
+}
+
+func scanTimeout(id string, status apitypes.ScanStatus) *output.Error {
+	return output.New("PLATFORM_UNAVAILABLE", "The package check "+id+" has not finished.",
+		"Run whisk scan in a few minutes for its result.", map[string]any{"id": id, "status": status})
+}
+
+func scanOutcome(done api.PackageScan) *output.Error {
+	if done.Status == "done" {
+		return nil
+	}
+	return output.New("PLATFORM_UNAVAILABLE", "The package check "+done.ID+" ended "+string(done.Status)+": "+orDash(done.Error),
+		"Run whisk scan --now again later; whisk scan shows the newest check that finished.", map[string]any{"id": done.ID, "status": done.Status})
+}
+
+func scanResult(org, app string, p api.Packages) map[string]any {
+	base := map[string]any{"org": org, "app": app, "included": p.Included, "scan": p.Scan, "pending": p.Pending}
+	return lo.Assign(base, lo.Ternary(p.Included, map[string]any{}, map[string]any{"note": scanNotIncluded}))
 }
 
 func scanSummary(c api.PackageCounts) string {
@@ -153,35 +104,42 @@ func findingRows(fs []api.PackageFinding) [][]string {
 
 var findingHeader = []string{"SEVERITY", "PACKAGE", "INSTALLED", "FIXED IN", "ID", "FOUND IN"}
 
-func printPackages(p output.Printer, w io.Writer, app string, pk api.Packages) {
+func renderPackages(loc *time.Location, app string, pk api.Packages) []tabledText {
 	if !pk.Included {
-		fmt.Fprintln(w, scanNotIncluded)
-		return
+		return []tabledText{{Before: scanNotIncluded + "\n"}}
 	}
-	if pk.Pending != nil {
-		fmt.Fprintf(w, "A check is %s (%s).\n", pk.Pending.Status, pk.Pending.ID)
-	}
+	pending := lo.Ternary(pk.Pending != nil, fmt.Sprintf("A check is %s (%s).\n", pendingStatus(pk.Pending), pendingID(pk.Pending)), "")
 	if pk.Scan == nil {
-		fmt.Fprintf(w, "No check of %s has finished yet. It runs after each production deploy and daily.\n", app)
-		return
+		return []tabledText{{Before: pending + fmt.Sprintf("No check of %s has finished yet. It runs after each production deploy and daily.\n", app)}}
 	}
 	sc := pk.Scan
-	fmt.Fprintf(w, "%s: %s. Checked %s on %s.\n", app, scanSummary(sc.Counts), at(sc.FinishedAt), short(sc.CommitSHA))
+	head := pending + fmt.Sprintf("%s: %s. Checked %s on %s.\n", app, scanSummary(sc.Counts), inZone(loc, &sc.FinishedAt), short(sc.CommitSHA))
 	called, notCalled := splitByReach(sc.Findings)
-	if len(called) > 0 {
-		p.Table(w, findingHeader, findingRows(called))
-		if sc.Counts.Total() > len(called) {
-			fmt.Fprintf(w, "The %d most serious of %d are shown.\n", len(called), sc.Counts.Total())
-		}
-		fmt.Fprintln(w, "Update each package to its FIXED IN version or newer (a base image package by moving to a newer base image), deploy, then run whisk scan --now.")
+	first := lo.Ternary(len(called) > 0, tabledText{
+		Before: head, Header: findingHeader, Rows: findingRows(called),
+		After: lo.Ternary(sc.Counts.Total() > len(called), fmt.Sprintf("The %d most serious of %d are shown.\n", len(called), sc.Counts.Total()), "") +
+			"Update each package to its FIXED IN version or newer (a base image package by moving to a newer base image), deploy, then run whisk scan --now.\n",
+	}, tabledText{Before: head})
+	apart := lo.Ternary(len(notCalled) > 0, []tabledText{{
+		Before: "\nNot called by your code: call analysis found no call to the vulnerable part, so these need no action now. Update them when convenient.\n",
+		Header: findingHeader, Rows: findingRows(notCalled),
+		After: lo.Ternary(sc.Counts.NotCalled > len(notCalled), fmt.Sprintf("%d of %d are shown.\n", len(notCalled), sc.Counts.NotCalled), ""),
+	}}, []tabledText{})
+	return slices.Concat([]tabledText{first}, apart)
+}
+
+func pendingStatus(s *api.PackageScan) apitypes.ScanStatus {
+	if s == nil {
+		return ""
 	}
-	if len(notCalled) > 0 {
-		fmt.Fprintln(w, "\nNot called by your code: call analysis found no call to the vulnerable part, so these need no action now. Update them when convenient.")
-		p.Table(w, findingHeader, findingRows(notCalled))
-		if sc.Counts.NotCalled > len(notCalled) {
-			fmt.Fprintf(w, "%d of %d are shown.\n", len(notCalled), sc.Counts.NotCalled)
-		}
+	return s.Status
+}
+
+func pendingID(s *api.PackageScan) string {
+	if s == nil {
+		return ""
 	}
+	return s.ID
 }
 
 func packagesLine(pk api.Packages) string {

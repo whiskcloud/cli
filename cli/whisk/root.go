@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"runtime"
+	"slices"
 	"strings"
 	"time"
 
@@ -421,4 +422,14 @@ func (s *session) orgClient() (client *api.Client, org string, err error) {
 	}
 	client, _, err = s.client()
 	return client, org, err
+}
+
+func aliasLookups(root *cobra.Command) {
+	for _, c := range root.Commands() {
+		subs := c.Commands()
+		for _, sub := range subs {
+			sub.Aliases = slices.Concat(sub.Aliases, lookupAliasesFor(sub.Name(), siblingNames(subs)))
+		}
+		aliasLookups(c)
+	}
 }

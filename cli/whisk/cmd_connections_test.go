@@ -1,13 +1,9 @@
 package whisk
 
 import (
-	"encoding/json"
 	"errors"
-	"net/http"
-	"net/http/httptest"
 	"reflect"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
@@ -301,125 +297,86 @@ func TestGrantCodesExit(t *testing.T) {
 	}
 }
 
-func connectionsAPI(t *testing.T) (*httptest.Server, func() []string) {
-	var mu sync.Mutex
-	var calls []string
-	record := func(r *http.Request, body string) {
-		mu.Lock()
-		calls = append(calls, r.Method+" "+r.URL.Path+" "+body)
-		mu.Unlock()
+func TestDeployBlockVerdict(t *testing.T) {
+	const dash = "https://dash.example"
+	erpNew := api.GrantNeeded{Kind: "connection", Name: "erp", Environment: "production", NewOperations: []connect.Operation{{Name: "Create sales orders", Method: "POST", Path: "/orders"}}}
+	erpRecipe := api.GrantNeeded{Kind: "connection", Name: "erp", Environment: "production", RecipeChanged: true}
+	grantErr := &werrors.Detail{Code: "GRANT_NEEDED", Details: map[string]any{"grants": []any{map[string]any{"kind": "connection", "name": "erp", "environment": "production",
+		"new_operations": []any{map[string]any{"name": "Create sales orders", "method": "POST", "path": "/orders"}}}}, "unset_secrets": []any{"ERP_KEY"}}}
+	rehearsal := &apitypes.Rehearsal{Copy: "crm_rehearsal"}
+	dataGrant := api.GrantNeeded{Kind: apitypes.GrantData, Name: "contacts", Change: "Drops a column."}
+	page := func(id string) string { return allowPage(dash, "acme", "crm", id) }
+	cases := []struct {
+		name      string
+		ev        api.DeployEvent
+		fetched   []api.GrantNeeded
+		appUnset  []string
+		rehearsal *apitypes.Rehearsal
+		code      string
+		message   string
+		fix       string
+		url       string
+		hasReh    bool
+	}{
+		{"grants in the error", api.DeployEvent{DeployID: "d-err", Error: grantErr}, nil, nil, nil, "GRANT_NEEDED",
+			"erp (production) with new operations POST /orders (Create sales orders)", "They paste ERP_KEY on the same page.", page("d-err"), false},
+		{"grants only on the deploy record", api.DeployEvent{DeployID: "d-rec"}, []api.GrantNeeded{erpRecipe}, nil, nil, "GRANT_NEEDED",
+			"erp (production) with a new address or recipe", "", page("d-rec"), false},
+		{"the error's grants beat the fetched ones", api.DeployEvent{DeployID: "d-err", Error: grantErr}, []api.GrantNeeded{erpRecipe}, nil, nil, "GRANT_NEEDED",
+			"new operations POST /orders", "", page("d-err"), false},
+		{"event unset overrides the error's", api.DeployEvent{DeployID: "d-err", Error: grantErr, Unset: []string{"OTHER_KEY"}}, nil, nil, nil, "GRANT_NEEDED",
+			"", "They paste OTHER_KEY on the same page.", page("d-err"), false},
+		{"a data grant carries the rehearsal", api.DeployEvent{DeployID: "d-data"}, []api.GrantNeeded{dataGrant}, nil, rehearsal, "GRANT_NEEDED",
+			"", "whisk db query --database crm_rehearsal.", page("d-data"), true},
+		{"a rehearsal is left out without a data grant", api.DeployEvent{DeployID: "d-rec"}, []api.GrantNeeded{erpNew}, nil, rehearsal, "GRANT_NEEDED",
+			"", "", page("d-rec"), false},
+		{"secrets from the event", api.DeployEvent{DeployID: "d-sec", Unset: []string{"XERO_KEY", "ERP_ID"}}, nil, []string{"IGNORED"}, nil, "NEEDS_HUMAN",
+			"Deploy d-sec is blocked until 2 secret(s) have a value: XERO_KEY, ERP_ID.", "", "", false},
+		{"nothing named falls back to the app's unset secrets", api.DeployEvent{DeployID: "d-sec"}, nil, []string{"XERO_KEY"}, nil, "NEEDS_HUMAN",
+			"Deploy d-sec is blocked until 1 secret(s) have a value: XERO_KEY.", "", "", false},
+		{"secret page named by the error", api.DeployEvent{DeployID: "d-sec", Error: &werrors.Detail{Code: "SECRET_UNSET", Details: map[string]any{"url": dash + "/o/acme/apps/crm/deploys?approve=d-sec"}}}, nil, []string{"XERO_KEY"}, nil, "NEEDS_HUMAN",
+			"XERO_KEY", "Ask an owner or admin to open " + dash + "/o/acme/apps/crm/deploys?approve=d-sec and paste the values there.", dash + "/o/acme/apps/crm/deploys?approve=d-sec", false},
 	}
-	granted := time.Date(2026, 10, 1, 9, 0, 0, 0, time.UTC)
-	erp := api.Connection{Name: "erp", Hash: "h1", Waiting: true, Unset: []string{},
-		Summary: connect.Describe(connect.Connection{URL: "https://api.example-erp.com/v2", Auth: connect.Auth{Headers: map[string]string{
-			"api-auth-id": "{secret.ERP_ID}", "api-auth-signature": "{base64(hmac_sha256(secret.ERP_KEY, request.query))}",
-		}}, Operations: []connect.Operation{{Name: "Read stock levels", Method: "GET", Path: "/stock/**"}, {Name: "Create sales orders", Method: "POST", Path: "/orders"}}}),
-		Grants: []api.ConnectionGrant{{ID: "g1", Environment: "production", Hash: "h0", State: "active", LimitPerMinute: 60, LimitPerDay: 10000, GrantedBy: "Ana", GrantedAt: granted, CallsToday: 12,
-			Missing: []connect.Operation{{Name: "Create sales orders", Method: "POST", Path: "/orders"}}}}}
-	open := api.Connection{Name: "open", Hash: "h2", Unset: []string{}, Grants: []api.ConnectionGrant{},
-		Summary: connect.Describe(connect.Connection{URL: "https://api.example-open.com", Operations: []connect.Operation{{Name: "Read", Method: "GET", Path: "/**"}}})}
-	grantErr := map[string]any{"code": "GRANT_NEEDED", "message": "The connection erp needs a person to grant it.", "fix": "Ask an owner.",
-		"details": map[string]any{"grants": []map[string]any{{"kind": "connection", "name": "erp", "environment": "production", "recipe_changed": false,
-			"new_operations": []map[string]any{{"name": "Create sales orders", "method": "POST", "path": "/orders"}}}}, "unset_secrets": []string{"ERP_KEY"}, "url": "x"}}
-	deploy := func(id string, extra map[string]any) map[string]any {
-		d := map[string]any{"id": id, "app_id": "a1", "environment": "production", "commit_sha": "abc1234abc", "status": "blocked",
-			"phases": []map[string]any{{"phase": "blocked", "at": "2026-10-08T10:00:00Z"}}, "created_at": "2026-10-08T10:00:00Z", "grants_needed": []any{}}
-		for k, v := range extra {
-			d[k] = v
-		}
-		return d
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			e := deployBlockVerdict(c.ev, c.fetched, c.appUnset, c.rehearsal, dash, "acme", "crm", time.UTC)
+			if e == nil || e.Code != c.code || !strings.Contains(e.Message, c.message) || !strings.Contains(e.Fix, c.fix) || e.Details["deploy_id"] != c.ev.DeployID {
+				t.Fatalf("verdict %+v", e)
+			}
+			if c.url != "" && e.Details["url"] != c.url {
+				t.Errorf("url %v, want %s", e.Details["url"], c.url)
+			}
+			if _, has := e.Details["rehearsal"]; has != c.hasReh {
+				t.Errorf("rehearsal in details: %v", has)
+			}
+		})
 	}
-	deploys := map[string]map[string]any{
-		"d-err": deploy("d-err", map[string]any{"error": grantErr}),
-		"d-rec": deploy("d-rec", map[string]any{"grants_needed": []map[string]any{{"kind": "connection", "name": "erp", "environment": "production", "recipe_changed": true, "new_operations": []any{}}}}),
-		"d-sec": deploy("d-sec", nil),
+	for _, c := range []struct {
+		name string
+		ev   api.DeployEvent
+		sec  []string
+	}{
+		{"error unset only", api.DeployEvent{DeployID: "x", Error: &werrors.Detail{Code: "GRANT_NEEDED", Details: map[string]any{"unset_secrets": []any{"A"}}}}, []string{"A"}},
+		{"event unset", api.DeployEvent{DeployID: "x", Unset: []string{"B"}}, []string{"B"}},
+		{"nothing", api.DeployEvent{DeployID: "x"}, nil},
+	} {
+		if _, unset := blockedSets(c.ev); !reflect.DeepEqual(unset, c.sec) {
+			t.Errorf("%s: blockedSets unset %v, want %v", c.name, unset, c.sec)
+		}
 	}
-	mux := http.NewServeMux()
-	mux.HandleFunc("GET /v1/orgs/acme/apps/crm/connections", func(w http.ResponseWriter, r *http.Request) {
-		record(r, "")
-		writeJSON(w, 200, map[string]any{"items": []api.Connection{erp, open}, "next_cursor": ""})
-	})
-	mux.HandleFunc("POST /v1/orgs/acme/apps/crm/connections/{name}/pause", func(w http.ResponseWriter, r *http.Request) {
-		var body map[string]any
-		_ = json.NewDecoder(r.Body).Decode(&body)
-		b, _ := json.Marshal(body)
-		record(r, string(b))
-		changed := 0
-		if r.PathValue("name") == "erp" {
-			changed = 1
-		}
-		writeJSON(w, 200, api.ConnectionsChanged{Changed: changed})
-	})
-	mux.HandleFunc("PUT /v1/orgs/acme/apps/crm/connections/{name}/limits", func(w http.ResponseWriter, r *http.Request) {
-		var body apitypes.ConnectionLimitsRequest
-		_ = json.NewDecoder(r.Body).Decode(&body)
-		b, _ := json.Marshal(body)
-		record(r, string(b))
-		out := erp
-		g := out.Grants[0]
-		if body.LimitPerMinute != 0 {
-			g.LimitPerMinute = body.LimitPerMinute
-		}
-		if body.LimitPerDay != 0 {
-			g.LimitPerDay = body.LimitPerDay
-		}
-		out.Grants = []api.ConnectionGrant{g}
-		writeJSON(w, 200, out)
-	})
-	mux.HandleFunc("POST /v1/orgs/acme/connections/pause", func(w http.ResponseWriter, r *http.Request) {
-		record(r, "")
-		writeJSON(w, 200, api.ConnectionsChanged{Changed: 3})
-	})
-	mux.HandleFunc("POST /v1/orgs/acme/apps/crm/connections/{name}/grant", func(w http.ResponseWriter, r *http.Request) {
-		t.Errorf("the CLI must never grant")
-	})
-	mux.HandleFunc("POST /v1/orgs/acme/apps/crm/deploys", func(w http.ResponseWriter, r *http.Request) {
-		var body map[string]any
-		_ = json.NewDecoder(r.Body).Decode(&body)
-		writeJSON(w, 202, deploys[body["deploy_id"].(string)])
-	})
-	mux.HandleFunc("GET /v1/orgs/acme/apps/crm/deploys/{id}", func(w http.ResponseWriter, r *http.Request) {
-		record(r, "")
-		writeJSON(w, 200, deploys[r.PathValue("id")])
-	})
-	mux.HandleFunc("GET /v1/orgs/acme/apps/crm", func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, 200, map[string]any{"id": "a1", "slug": "crm", "unset_secrets": []string{"XERO_KEY"}, "created_at": "2026-09-07T00:00:00Z"})
-	})
-	srv := httptest.NewServer(mux)
-	return srv, func() []string {
-		mu.Lock()
-		defer mu.Unlock()
-		return append([]string(nil), calls...)
+	grants := []api.GrantNeeded{erpNew}
+	if needsGrantFetch(grants) || !needsGrantFetch(nil) || needsAppUnset(grants, nil) || needsAppUnset(nil, []string{"A"}) || !needsAppUnset(nil, nil) || hasDataGrant(grants) || !hasDataGrant([]api.GrantNeeded{dataGrant}) {
+		t.Error("the fetch predicates")
 	}
 }
 
-func TestDeployBlockedOnAGrant(t *testing.T) {
-	srv, _ := connectionsAPI(t)
-	defer srv.Close()
-	dir := boundDir(t, srv.URL)
-	page := func(id string) string { return srv.URL + "/o/acme/apps/crm/deploys?approve=" + id }
-
-	r := runRemote(t, dir, srv.URL, nil, "rollback", "d-err", "--json")
-	e, _ := r.JSON["error"].(map[string]any)
-	if r.Code != 2 || e["code"] != "GRANT_NEEDED" {
-		t.Fatalf("blocked by error: %+v", r)
+func TestPromotionBlock(t *testing.T) {
+	if promotionBlock("d1", nil) != nil || promotionBlock("d1", &werrors.Detail{Code: "GRANT_NEEDED"}) != nil {
+		t.Error("only a promotion refusal blocks")
 	}
-	d := e["details"].(map[string]any)
-	if d["url"] != page("d-err") || d["deploy_id"] != "d-err" || len(d["grants"].([]any)) != 1 || d["unset_secrets"].([]any)[0] != "ERP_KEY" ||
-		!strings.Contains(e["message"].(string), "erp (production) with new operations POST /orders (Create sales orders)") ||
-		!strings.Contains(e["fix"].(string), "They paste ERP_KEY on the same page.") {
-		t.Fatalf("blocked by error: %v", e)
-	}
-
-	r = runRemote(t, dir, srv.URL, nil, "rollback", "d-rec")
-	if r.Code != 2 || !strings.Contains(r.Stderr, "GRANT_NEEDED") || !strings.Contains(r.Stderr, "erp (production) with a new address or recipe") || !strings.Contains(r.Stderr, page("d-rec")) {
-		t.Fatalf("blocked by record: %+v", r)
-	}
-
-	r = runRemote(t, dir, srv.URL, nil, "rollback", "d-sec", "--json")
-	e, _ = r.JSON["error"].(map[string]any)
-	if r.Code != 2 || e["code"] != "NEEDS_HUMAN" || !strings.Contains(e["message"].(string), "XERO_KEY") {
-		t.Fatalf("blocked on secrets: %+v", r)
+	e := promotionBlock("d1", &werrors.Detail{Code: "PROMOTED_APP_REQUIRED", Message: "Promote it.", Fix: "Run whisk promote.", Details: map[string]any{"app": "crm"}})
+	if e == nil || e.Code != "NEEDS_HUMAN" || e.Message != "Deploy d1 is blocked: Promote it." || e.Fix != "Run whisk promote." || e.Details["app"] != "crm" || e.Details["blocked_on"] != "PROMOTED_APP_REQUIRED" || e.Details["deploy_id"] != "d1" {
+		t.Errorf("promotion block %+v", e)
 	}
 }
 

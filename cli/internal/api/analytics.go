@@ -4,6 +4,8 @@ import (
 	"context"
 	"strconv"
 
+	"github.com/samber/lo"
+
 	"github.com/whisk-run/contract/apitypes"
 	"github.com/whisk-run/contract/endpoints"
 )
@@ -40,20 +42,14 @@ func (q AnalyticsQuery) reading() AnalyticsQuery {
 	return q
 }
 
-func (q TrafficQuery) declared() endpoints.TrafficQuery {
+func (q TrafficQuery) declared(list bool) endpoints.TrafficQuery {
 	r := q.Reading.reading()
-	out := endpoints.TrafficQuery{Period: r.Period, From: r.From, To: r.To, Tz: r.TZ, By: q.By, Cached: q.Cached,
-		Status: q.Status, Limit: max(q.Limit, 0)}
-	filters := map[string]*string{"address": &out.Address, "agent": &out.Agent, "country": &out.Country,
-		"edge_cache": &out.EdgeCache, "host": &out.Host, "kind": &out.Kind, "method": &out.Method, "network": &out.Network,
-		"path": &out.Path, "query": &out.Query, "referer": &out.Referer, "source": &out.Source,
-		"user_agent": &out.UserAgent, "user_id": &out.UserId}
-	for k, v := range q.Filters {
-		if f := filters[k]; f != nil {
-			*f = v
-		}
-	}
-	return out
+	f := q.Filters
+	return endpoints.TrafficQuery{Period: r.Period, From: r.From, To: r.To, Tz: r.TZ, By: lo.Ternary(list, "", q.By), Cached: q.Cached,
+		Status: q.Status, Limit: max(q.Limit, 0),
+		Address: f["address"], Agent: f["agent"], Country: f["country"], EdgeCache: f["edge_cache"], Host: f["host"], Kind: f["kind"],
+		Method: f["method"], Network: f["network"], Path: f["path"], Query: f["query"], Referer: f["referer"], Source: f["source"],
+		UserAgent: f["user_agent"], UserId: f["user_id"]}
 }
 
 func (c *Client) Analytics(ctx context.Context, org, app string, q AnalyticsQuery) (AppAnalytics, error) {
@@ -109,14 +105,4 @@ type TrafficQuery struct {
 	Filters       map[string]string
 	Cached        string
 	Status, Limit int
-}
-
-func (c *Client) Traffic(ctx context.Context, org, app string, q TrafficQuery) (AppTraffic, error) {
-	return Send(ctx, c, endpoints.GetTraffic, q.declared(), org, app)
-}
-
-func (c *Client) TrafficRequests(ctx context.Context, org, app string, q TrafficQuery) (AppTrafficRequests, error) {
-	d := q.declared()
-	d.By = ""
-	return Send(ctx, c, endpoints.GetTrafficRequests, d, org, app)
 }

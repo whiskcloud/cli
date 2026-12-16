@@ -1,0 +1,113 @@
+//purity:shell
+
+package whisk
+
+import (
+	"context"
+	"io"
+	"time"
+
+	"github.com/spf13/cobra"
+	"github.com/spf13/pflag"
+
+	"github.com/whisk-run/cli/internal/api"
+	"github.com/whisk-run/contract/endpoints"
+)
+
+func scanFlagsOf(fs *pflag.FlagSet) scanFlags {
+	on := func(name string) bool { v, _ := fs.GetBool(name); return v }
+	return scanFlags{now: on("now"), all: on("all"), fix: on("fix")}
+}
+
+func withScanFlags(c *cobra.Command) *cobra.Command {
+	c.Flags().Bool("now", false, "check the live build again now and wait for the result")
+	c.Flags().Bool("fix", false, "move each serious finding in the app's own lockfiles to the version that fixes it, here, for you to commit and deploy")
+	c.Flags().Bool("all", false, "list the packages to upgrade in every app you can deploy, in every business")
+	return c
+}
+
+func scanCmd(s *session) *cobra.Command {
+	return withScanFlags(&cobra.Command{
+		Use:   "scan",
+		Short: "Known vulnerabilities in the live app's packages and the versions that fix them (Business plan)",
+		Args:  cobra.NoArgs,
+		RunE:  func(cmd *cobra.Command, args []string) error { return s.scan(scanFlagsOf(cmd.Flags())) },
+	})
+}
+
+func (s *session) scan(f scanFlags) error {
+	bad := scanFlagsRefusal(f)
+	if bad != nil {
+		return bad
+	}
+	if f.all {
+		return scanAll(s)
+	}
+	org, app, err := s.target()
+	if err != nil {
+		return err
+	}
+	client, _, err := s.client()
+	if err != nil {
+		return wrap(err)
+	}
+	if f.now {
+		if err := s.scanNow(client, org, app); err != nil {
+			return err
+		}
+	}
+	p, err := api.Call(s.ctx, client, endpoints.GetPackages, org, app)
+	if err != nil {
+		return wrap(err)
+	}
+	if f.fix {
+		return scanFixApp(s, org, app, p)
+	}
+	views := renderPackages(localZone(), app, p)
+	s.printer.Result(scanResult(org, app, p), func(w io.Writer) {
+		for _, v := range views {
+			s.printTabled(w, v)
+		}
+	})
+	return nil
+}
+
+func (s *session) scanNow(client *api.Client, org, app string) error {
+	queued, err := api.Call(s.ctx, client, endpoints.ScanPackages, org, app)
+	if err != nil {
+		return wrap(err)
+	}
+	s.printer.Progress("scan: checking %s's packages (%s)", app, queued.ID)
+	done, err := followScan(s.ctx, client, org, app, queued.ID, scanEvery, 10*time.Minute)
+	if err != nil {
+		return wrap(err)
+	}
+	bad := scanOutcome(done)
+	if bad != nil {
+		return bad
+	}
+	return nil
+}
+
+func followScan(ctx context.Context, client *api.Client, org, app, id string, every, limit time.Duration) (api.PackageScan, error) {
+	limited, cancel := context.WithTimeout(ctx, limit)
+	defer cancel()
+	return pollScan(limited, client, org, app, id, every)
+}
+
+func pollScan(ctx context.Context, client *api.Client, org, app, id string, every time.Duration) (api.PackageScan, error) {
+	p, err := api.Call(ctx, client, endpoints.GetPackageScan, org, app, id)
+	if err != nil {
+		return p, err
+	}
+	finished := scanTerminal(p.Status)
+	if finished {
+		return p, nil
+	}
+	select {
+	case <-ctx.Done():
+		return p, scanTimeout(id, p.Status)
+	case <-time.After(every):
+		return pollScan(ctx, client, org, app, id, every)
+	}
+}

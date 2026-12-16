@@ -1,11 +1,11 @@
 package whisk
 
 import (
-	"os"
-	"path/filepath"
+	"errors"
 	"strings"
 	"testing"
 
+	"github.com/whisk-run/cli/internal/output"
 	"github.com/whisk-run/contract/manifest"
 )
 
@@ -48,22 +48,15 @@ func TestAddWebhookEntry(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			path := filepath.Join(t.TempDir(), "whisk.yaml")
-			if err := os.WriteFile(path, []byte(c.manifest), 0o644); err != nil {
-				t.Fatal(err)
-			}
-			added, err := addWebhookEntry(path, "stripe", "stripe", "STRIPE_WEBHOOK_SECRET", "/hooks/stripe")
+			text, added, err := addWebhookEntryText(manifest.Parse, c.manifest, "stripe", "stripe", "STRIPE_WEBHOOK_SECRET", "/hooks/stripe")
 			if err != nil {
-				t.Fatalf("addWebhookEntry: %v", err)
+				t.Fatalf("addWebhookEntryText: %v", err)
 			}
 			if added != c.added {
 				t.Errorf("added secret = %v, want %v", added, c.added)
 			}
-			raw, err := os.ReadFile(path)
-			if err != nil {
-				t.Fatal(err)
-			}
-			m, err := manifest.Parse(raw)
+			raw := text
+			m, err := manifest.Parse([]byte(raw))
 			if err != nil {
 				t.Fatalf("the result does not parse: %v\n%s", err, raw)
 			}
@@ -91,17 +84,21 @@ func TestAddWebhookEntry(t *testing.T) {
 	}
 }
 
-func TestAddWebhookEntryRefusesBrokenManifest(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "whisk.yaml")
-	broken := "whisk: 1\nname: [unterminated\n"
-	if err := os.WriteFile(path, []byte(broken), 0o644); err != nil {
-		t.Fatal(err)
+func TestAddWebhookEntryTextRefusals(t *testing.T) {
+	good := "whisk: 1\nname: my-app\n\nroutes:\n  public: [\"/\"]\n"
+	for _, c := range []struct {
+		name, manifest, handler, message string
+	}{
+		{"an unparsable manifest", "whisk: 1\nname: [unterminated\n", "/hooks/stripe", "whisk.yaml does not parse, so it cannot be edited."},
+		{"an edit that would leave it invalid", good, "not a route", "The edit would leave whisk.yaml invalid, so nothing was written."},
+	} {
+		text, added, err := addWebhookEntryText(manifest.Parse, c.manifest, "stripe", "stripe", "S", c.handler)
+		var oe *output.Error
+		if !errors.As(err, &oe) || oe.Code != "MANIFEST_INVALID" || oe.Message != c.message || text != "" || added {
+			t.Errorf("%s: %q %v %v", c.name, text, added, err)
+		}
 	}
-	if _, err := addWebhookEntry(path, "stripe", "stripe", "S", "/hooks/stripe"); err == nil {
-		t.Fatal("expected a refusal")
-	}
-	raw, _ := os.ReadFile(path)
-	if string(raw) != broken {
-		t.Errorf("the file was changed:\n%s", raw)
+	if got := manifestMissing("/w/whisk.yaml"); got.Code != "MANIFEST_INVALID" || got.Message != "whisk.yaml was not found at /w/whisk.yaml." {
+		t.Errorf("%+v", got)
 	}
 }

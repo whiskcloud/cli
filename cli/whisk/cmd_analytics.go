@@ -4,9 +4,12 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
+	"time"
 
+	"github.com/samber/lo"
 	"github.com/spf13/cobra"
 
 	"github.com/whisk-run/cli/internal/api"
@@ -17,117 +20,6 @@ func readingFlags(c *cobra.Command, q *api.AnalyticsQuery) {
 	c.Flags().StringVar(&q.From, "from", "", "start at a date, 2026-11-01, or a time, 2026-11-01T09:00:00Z, in place of --period")
 	c.Flags().StringVar(&q.To, "to", "", "end with a date (its whole day) or a time; default now")
 	c.Flags().StringVar(&q.TZ, "tz", "", "the time zone dates and days are in, such as America/New_York (default UTC)")
-}
-
-func filterFlags(c *cobra.Command, q *api.AnalyticsQuery) {
-	c.Flags().StringVar(&q.Source, "source", "", "only visits from this site, such as google.com (a comma means any of)")
-	c.Flags().StringVar(&q.Page, "page", "", "only visits that viewed this page, such as /pricing")
-	c.Flags().StringVar(&q.Event, "event", "", "only visits that sent this event, such as signup")
-}
-
-func analyticsCmd(s *session) *cobra.Command {
-	var q api.AnalyticsQuery
-	c := &cobra.Command{
-		Use:   "analytics",
-		Short: "The app's visits: views, visitors, top pages, sources, events and crawlers",
-		Long: `Prints the app's visits over a period (--period 24h, 7d, 30d or 90d, or --from and --to): views,
-visitors, visits, the bounce rate and the average visit, then the top pages, where visitors came
-from and the events the app sent. A page is counted when it loads
-<script defer src="/.whisk/analytics.js">. Last come the crawlers that asked for the app's pages
-(search engines, AI assistants and crawlers, link previews and other bots), counted from Whisk's
-request log; whisk analytics crawlers shows each one's pages and journeys.
-
---source, --page and --event narrow every number to the visits that came from a site, viewed a
-page or sent an event. --by breaks the reading down instead of listing the top pages:
-  hour, day, month   views and visitors for each, every one in the period (--tz sets the zone)
-  page               views of each page
-  entry, exit        visits that started or ended on each page
-  source             visits from each site
-  event              times each event was sent
-  event-property     each property and value --event's events carried, such as target=https://…
-  country, browser, os, device
---limit sets how many rows a breakdown by name lists (default 10, at most 500).
-
-whisk analytics visitors lists the visitors themselves, and whisk analytics visitor <id> what one
-of them did. whisk open analytics opens the full analytics in the dashboard.`,
-		Example: `  whisk analytics --source google.com --by entry
-  whisk analytics --from 2026-11-01 --to 2026-11-07 --by day --tz America/New_York
-  whisk analytics --event outbound-click --by event-property --json`,
-		Args: cobra.NoArgs,
-		RunE: func(cmd *cobra.Command, args []string) error {
-			client, org, app, err := s.appClient()
-			if err != nil {
-				return err
-			}
-			a, err := client.Analytics(s.ctx, org, app, q)
-			if err != nil {
-				return wrap(err)
-			}
-			for _, l := range []*[]api.AnalyticsCount{&a.Pages, &a.Sources, &a.Events} {
-				if *l == nil {
-					*l = []api.AnalyticsCount{}
-				}
-			}
-			if a.Crawlers == nil {
-				a.Crawlers = []api.AnalyticsCrawler{}
-			}
-			if a.By != "" && a.Breakdown == nil {
-				a.Breakdown = []api.AnalyticsRow{}
-			}
-			s.printer.Result(map[string]any{"org": org, "app": app, "analytics": a}, func(w io.Writer) { printAnalytics(s, w, a) })
-			return nil
-		},
-	}
-	readingFlags(c, &q)
-	filterFlags(c, &q)
-	c.Flags().StringVar(&q.By, "by", "", "break the reading down by hour, day, month, page, entry, exit, source, event, event-property, country, browser, os or device")
-	c.Flags().IntVar(&q.Limit, "limit", 0, "how many rows a breakdown by name lists (default 10, at most 500)")
-	c.AddCommand(crawlersCmd(s), journeyCmd(s), visitorsCmd(s), visitorCmd(s), trafficCmd(s))
-	return c
-}
-
-func printAnalytics(s *session, w io.Writer, a api.AppAnalytics) {
-	if a.By == "" {
-		defer printCrawlers(s, w, a.Crawlers)
-	}
-	if a.Views == 0 && len(a.Breakdown) == 0 {
-		fmt.Fprintln(w, noVisits(a.Filters))
-		return
-	}
-	s.printer.Table(w, []string{"VIEWS", "VISITORS", "VISITS", "BOUNCE RATE", "AVERAGE VISIT"}, [][]string{{
-		strconv.Itoa(a.Views), strconv.Itoa(a.Visitors), strconv.Itoa(a.Visits),
-		strconv.Itoa(int(math.Round(a.BounceRate*100))) + "%", visitLength(a.AverageSeconds),
-	}})
-	if a.By != "" {
-		fmt.Fprintln(w)
-		if len(a.Breakdown) == 0 {
-			fmt.Fprintf(w, "Analytics recorded no %s for these visits.\n", strings.ReplaceAll(a.By, "-", " "))
-			return
-		}
-		head, rows := breakdownTable(a.By, a.Breakdown)
-		s.printer.Table(w, head, rows)
-		return
-	}
-	for _, part := range []struct {
-		head string
-		rows []api.AnalyticsCount
-	}{{"PAGE", a.Pages}, {"SOURCE", a.Sources}, {"EVENT", a.Events}} {
-		if len(part.rows) == 0 {
-			continue
-		}
-		fmt.Fprintln(w)
-		rows := make([][]string, len(part.rows))
-		for i, r := range part.rows {
-			name := r.Name
-			if name == "" && part.head == "SOURCE" {
-				name = unreferred
-			} else if name == "" {
-				name = "(none)"
-			}
-			rows[i] = []string{name, strconv.Itoa(r.Count)}
-		}
-		s.printer.Table(w, []string{part.head, "COUNT"}, rows)
-	}
 }
 
 const unreferred = "(direct or own pages)"
@@ -158,55 +50,6 @@ func breakdownTable(by string, rows []api.AnalyticsRow) ([]string, [][]string) {
 		out[i] = []string{name, strconv.Itoa(r.Count)}
 	}
 	return []string{strings.ToUpper(strings.ReplaceAll(by, "-", " ")), "COUNT"}, out
-}
-
-func visitorsCmd(s *session) *cobra.Command {
-	var q api.AnalyticsQuery
-	var cursor string
-	c := &cobra.Command{
-		Use:   "visitors",
-		Short: "The app's visitors one by one, latest first",
-		Long: `Lists the app's visitors over a period, latest first, 50 at a time: when each was first and last
-seen, their visits, page views and events, and where and on what they visited. A visitor is one
-browser on one device, told apart without cookies. --source, --page and --event narrow the list
-as they do for whisk analytics. whisk analytics visitor <id> shows what one of them did.`,
-		Args: cobra.NoArgs,
-		RunE: func(cmd *cobra.Command, args []string) error {
-			client, org, app, err := s.appClient()
-			if err != nil {
-				return err
-			}
-			v, err := client.Visitors(s.ctx, org, app, q, cursor)
-			if err != nil {
-				return wrap(err)
-			}
-			if v.Visitors == nil {
-				v.Visitors = []api.AnalyticsVisitor{}
-			}
-			s.printer.Result(map[string]any{"org": org, "app": app, "visitors": v}, func(w io.Writer) {
-				if len(v.Visitors) == 0 {
-					fmt.Fprintln(w, noVisits(v.Filters))
-					return
-				}
-				rows := make([][]string, len(v.Visitors))
-				for i, x := range v.Visitors {
-					rows[i] = []string{x.ID, at(x.LastAt), strconv.Itoa(x.Visits), strconv.Itoa(x.Views), strconv.Itoa(x.Events),
-						orDash(place(x.Country, x.City)), orDash(strings.TrimSpace(x.Browser + " " + x.OS)), orDash(x.Device)}
-				}
-				s.printer.Table(w, []string{"VISITOR", "LAST SEEN", "VISITS", "VIEWS", "EVENTS", "WHERE", "BROWSER", "DEVICE"}, rows)
-				fmt.Fprintf(w, "%d visitors in all.", v.Total)
-				if v.NextCursor != "" {
-					fmt.Fprintf(w, " More with --cursor %s.", v.NextCursor)
-				}
-				fmt.Fprintln(w)
-			})
-			return nil
-		},
-	}
-	readingFlags(c, &q)
-	filterFlags(c, &q)
-	c.Flags().StringVar(&cursor, "cursor", "", "the next page, as the last one named it")
-	return c
 }
 
 func place(country, city string) string {
@@ -279,18 +122,6 @@ var crawlerKinds = map[string]string{
 	"preview": "link preview", "seo": "SEO tool", "other": "other",
 }
 
-func printCrawlers(s *session, w io.Writer, crawlers []api.AnalyticsCrawler) {
-	if len(crawlers) == 0 {
-		return
-	}
-	fmt.Fprintln(w)
-	rows := make([][]string, len(crawlers))
-	for i, c := range crawlers {
-		rows[i] = []string{c.Name, crawlerKind(c.Kind), strconv.Itoa(c.Requests)}
-	}
-	s.printer.Table(w, []string{"CRAWLER", "KIND", "REQUESTS"}, rows)
-}
-
 func visitLength(seconds int) string {
 	if seconds < 60 {
 		return strconv.Itoa(max(seconds, 0)) + "s"
@@ -299,4 +130,152 @@ func visitLength(seconds int) string {
 		return strconv.Itoa(seconds/60) + "m"
 	}
 	return fmt.Sprintf("%dm %ds", seconds/60, seconds%60)
+}
+
+func analyticsCommand(run func(*cobra.Command, []string) error) *cobra.Command {
+	return &cobra.Command{
+		Use:   "analytics",
+		Short: "The app's visits: views, visitors, top pages, sources, events and crawlers",
+		Long: `Prints the app's visits over a period (--period 24h, 7d, 30d or 90d, or --from and --to): views,
+visitors, visits, the bounce rate and the average visit, then the top pages, where visitors came
+from and the events the app sent. A page is counted when it loads
+<script defer src="/.whisk/analytics.js">. Last come the crawlers that asked for the app's pages
+(search engines, AI assistants and crawlers, link previews and other bots), counted from Whisk's
+request log; whisk analytics crawlers shows each one's pages and journeys.
+
+--source, --page and --event narrow every number to the visits that came from a site, viewed a
+page or sent an event. --by breaks the reading down instead of listing the top pages:
+  hour, day, month   views and visitors for each, every one in the period (--tz sets the zone)
+  page               views of each page
+  entry, exit        visits that started or ended on each page
+  source             visits from each site
+  event              times each event was sent
+  event-property     each property and value --event's events carried, such as target=https://…
+  country, browser, os, device
+--limit sets how many rows a breakdown by name lists (default 10, at most 500).
+
+whisk analytics visitors lists the visitors themselves, and whisk analytics visitor <id> what one
+of them did. whisk open analytics opens the full analytics in the dashboard.`,
+		Example: `  whisk analytics --source google.com --by entry
+  whisk analytics --from 2026-11-01 --to 2026-11-07 --by day --tz America/New_York
+  whisk analytics --event outbound-click --by event-property --json`,
+		Args: cobra.NoArgs,
+		RunE: run,
+	}
+}
+
+func visitorsCommand(run func(*cobra.Command, []string) error) *cobra.Command {
+	return &cobra.Command{
+		Use:   "visitors",
+		Short: "The app's visitors one by one, latest first",
+		Long: `Lists the app's visitors over a period, latest first, 50 at a time: when each was first and last
+seen, their visits, page views and events, and where and on what they visited. A visitor is one
+browser on one device, told apart without cookies. --source, --page and --event narrow the list
+as they do for whisk analytics. whisk analytics visitor <id> shows what one of them did.`,
+		Args: cobra.NoArgs,
+		RunE: run,
+	}
+}
+
+type reportBlock struct {
+	Gap    bool
+	Text   string
+	Header []string
+	Rows   [][]string
+}
+
+func orEmpty[T any](list []T) []T {
+	return lo.Ternary(list == nil, []T{}, list)
+}
+
+func normalizedAnalytics(a api.AppAnalytics) api.AppAnalytics {
+	return api.AppAnalytics{
+		Opens: a.Opens, Period: a.Period, From: a.From, To: a.To, Filters: a.Filters,
+		Views: a.Views, Visitors: a.Visitors, Visits: a.Visits, BounceRate: a.BounceRate, AverageSeconds: a.AverageSeconds,
+		Pages: orEmpty(a.Pages), Sources: orEmpty(a.Sources), Events: orEmpty(a.Events), Crawlers: orEmpty(a.Crawlers),
+		Shares: a.Shares, AI: a.AI, KeptDays: a.KeptDays, By: a.By,
+		Breakdown: lo.Ternary(a.By != "" && a.Breakdown == nil, []api.AnalyticsRow{}, a.Breakdown),
+		TZ:        a.TZ, Compare: a.Compare, Previous: a.Previous,
+	}
+}
+
+func normalizedVisitors(v api.AppVisitors) api.AppVisitors {
+	return api.AppVisitors{Period: v.Period, From: v.From, To: v.To, Filters: v.Filters, Total: v.Total, Visitors: orEmpty(v.Visitors), NextCursor: v.NextCursor}
+}
+
+func countRows(rows []api.AnalyticsCount, head string) [][]string {
+	return lo.Map(rows, func(r api.AnalyticsCount, _ int) []string {
+		name := r.Name
+		switch {
+		case name == "" && head == "SOURCE":
+			name = unreferred
+		case name == "":
+			name = "(none)"
+		}
+		return []string{name, strconv.Itoa(r.Count)}
+	})
+}
+
+func crawlerRows(crawlers []api.AnalyticsCrawler) [][]string {
+	return lo.Map(crawlers, func(c api.AnalyticsCrawler, _ int) []string {
+		return []string{c.Name, crawlerKind(c.Kind), strconv.Itoa(c.Requests)}
+	})
+}
+
+func analyticsBlocks(a api.AppAnalytics) []reportBlock {
+	crawlers := lo.Ternary(a.By == "" && len(a.Crawlers) > 0, []reportBlock{{Gap: true, Header: []string{"CRAWLER", "KIND", "REQUESTS"}, Rows: crawlerRows(a.Crawlers)}}, nil)
+	if a.Views == 0 && len(a.Breakdown) == 0 {
+		return slices.Concat([]reportBlock{{Text: noVisits(a.Filters)}}, crawlers)
+	}
+	summary := reportBlock{Header: []string{"VIEWS", "VISITORS", "VISITS", "BOUNCE RATE", "AVERAGE VISIT"}, Rows: [][]string{{
+		strconv.Itoa(a.Views), strconv.Itoa(a.Visitors), strconv.Itoa(a.Visits),
+		strconv.Itoa(int(math.Round(a.BounceRate*100))) + "%", visitLength(a.AverageSeconds),
+	}}}
+	if a.By != "" {
+		return []reportBlock{summary, breakdownBlock(a)}
+	}
+	parts := []struct {
+		head string
+		rows []api.AnalyticsCount
+	}{{"PAGE", a.Pages}, {"SOURCE", a.Sources}, {"EVENT", a.Events}}
+	tables := lo.FilterMap(parts, func(p struct {
+		head string
+		rows []api.AnalyticsCount
+	}, _ int) (reportBlock, bool) {
+		return reportBlock{Gap: true, Header: []string{p.head, "COUNT"}, Rows: countRows(p.rows, p.head)}, len(p.rows) > 0
+	})
+	return slices.Concat([]reportBlock{summary}, tables, crawlers)
+}
+
+func breakdownBlock(a api.AppAnalytics) reportBlock {
+	if len(a.Breakdown) == 0 {
+		return reportBlock{Gap: true, Text: fmt.Sprintf("Analytics recorded no %s for these visits.", strings.ReplaceAll(a.By, "-", " "))}
+	}
+	head, rows := breakdownTable(a.By, a.Breakdown)
+	return reportBlock{Gap: true, Header: head, Rows: rows}
+}
+
+func whenIn(t time.Time, loc *time.Location) string {
+	return lo.Ternary(t.IsZero(), "-", t.In(loc).Format("2006-01-02 15:04"))
+}
+
+func visitorRows(vs []api.AnalyticsVisitor, loc *time.Location) [][]string {
+	return lo.Map(vs, func(x api.AnalyticsVisitor, _ int) []string {
+		return []string{x.ID, whenIn(x.LastAt, loc), strconv.Itoa(x.Visits), strconv.Itoa(x.Views), strconv.Itoa(x.Events),
+			orDash(place(x.Country, x.City)), orDash(strings.TrimSpace(x.Browser + " " + x.OS)), orDash(x.Device)}
+	})
+}
+
+func visitorsFooter(total int, next string) string {
+	return fmt.Sprintf("%d visitors in all.", total) + lo.Ternary(next != "", " More with --cursor "+next+".", "")
+}
+
+func visitorsBlocks(v api.AppVisitors, loc *time.Location) []reportBlock {
+	if len(v.Visitors) == 0 {
+		return []reportBlock{{Text: noVisits(v.Filters)}}
+	}
+	return []reportBlock{
+		{Header: []string{"VISITOR", "LAST SEEN", "VISITS", "VIEWS", "EVENTS", "WHERE", "BROWSER", "DEVICE"}, Rows: visitorRows(v.Visitors, loc)},
+		{Text: visitorsFooter(v.Total, v.NextCursor)},
+	}
 }

@@ -164,23 +164,17 @@ func updateLine(org string, u api.ForkUpdate) string {
 	return fmt.Sprintf("%s/%s already holds %s release %s, the newest.", org, a.Slug, f.Name, held(f))
 }
 
-func (s *session) forkUpdated(client *api.Client, org, app string, u api.ForkUpdate, noWait bool) error {
+func forkUpdateOutcome(org string, u api.ForkUpdate, noWait bool) (map[string]any, []string, bool) {
 	line := updateLine(org, u)
 	if u.Deploy == nil {
-		s.printer.Result(map[string]any{"org": org, "app": u.App, "updated": false}, func(w io.Writer) { fmt.Fprintln(w, line) })
-		return nil
+		return map[string]any{"org": org, "app": u.App, "updated": false}, []string{line}, false
 	}
 	d := *u.Deploy
 	if noWait {
-		s.printer.Result(map[string]any{"org": org, "app": u.App, "updated": u.Updated, "deploy_id": d.ID, "status": d.Status, "commit_sha": d.CommitSHA, "environment": d.Environment}, func(w io.Writer) {
-			fmt.Fprintln(w, line)
-			fmt.Fprintf(w, "Follow its deploy with: whisk deploys info %s\n", d.ID)
-		})
-		return nil
+		return map[string]any{"org": org, "app": u.App, "updated": u.Updated, "deploy_id": d.ID, "status": d.Status, "commit_sha": d.CommitSHA, "environment": d.Environment},
+			[]string{line, "Follow its deploy with: whisk deploys info " + d.ID}, false
 	}
-	s.printer.Progress("%s", line)
-	s.forkUpdate = map[string]any{"updated": u.Updated, "fork": u.App.Fork}
-	return s.waitForDeploy(client, org, app, d)
+	return map[string]any{"updated": u.Updated, "fork": u.App.Fork}, []string{line}, true
 }
 
 func addedLines(org, product string, a api.App) []string {

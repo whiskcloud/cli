@@ -6,15 +6,16 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
+	"github.com/samber/lo"
 	"github.com/spf13/cobra"
 
 	"github.com/whisk-run/cli/internal/api"
 	"github.com/whisk-run/cli/internal/output"
 	"github.com/whisk-run/cli/internal/textenc"
-	"github.com/whisk-run/contract/endpoints"
 )
 
 func functionsCmd(s *session) *cobra.Command {
@@ -88,163 +89,6 @@ func newestRuns(runs []api.Run, n uint) []api.Run {
 		return runs
 	}
 	return runs[:n]
-}
-
-func runsCmd(s *session) *cobra.Command {
-	runs := &cobra.Command{Use: "runs", Short: "Runs of the app's functions"}
-
-	var event, function, status, since string
-	var limit uint
-	list := &cobra.Command{
-		Use:   "list [<function>] [--status failed|running|parked] [--since 1h] [--event id]",
-		Short: "List the app's runs, newest first: all, one function's, or the runs one event started",
-		Example: `  whisk runs list nightly-margin          the latest runs of one function, cron ones included
-  whisk runs list --status failed --since 1d
-  whisk runs list --event 01J8Z…          what one sent event started`,
-		Args: cobra.MaximumNArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			if len(args) == 1 {
-				if function != "" && function != args[0] {
-					return output.New("INVALID_REQUEST", fmt.Sprintf("Two functions given: %s and --function %s.", args[0], function), "Name the function once, as whisk runs list <function>.", nil)
-				}
-				function = args[0]
-			}
-			client, org, app, err := s.appClient()
-			if err != nil {
-				return err
-			}
-			var list []api.Run
-			result := map[string]any{"org": org, "app": app}
-			if event != "" {
-				list, err = client.RunsOfEvent(s.ctx, org, app, event)
-				result["event"] = event
-				list = runsOfFunction(list, function)
-			} else {
-				f := api.RunFilter{Function: function, Status: status}
-				if since != "" {
-					if f.Since, err = parseSince(since, time.Now()); err != nil {
-						return sinceFlagError(since)
-					}
-				}
-				list, err = client.ListRuns(s.ctx, org, app, f)
-			}
-			if err != nil {
-				return wrap(err)
-			}
-			list = newestRuns(list, limit)
-			result["runs"] = list
-			s.printer.Result(result, func(w io.Writer) {
-				if len(list) == 0 {
-					if event != "" {
-						fmt.Fprintln(w, "No run started for that event. A function triggers on the event name it declares.")
-					} else {
-						fmt.Fprintln(w, "No runs match. A function runs when its event is sent or its cron fires.")
-					}
-					return
-				}
-				rows := make([][]string, len(list))
-				for i, r := range list {
-					rows[i] = []string{r.ID, r.Function, r.Status, when(r.StartedAt), strings.Join(r.Steps, " → "), runWhy(r)}
-				}
-				s.printer.Table(w, []string{"RUN", "FUNCTION", "STATUS", "STARTED", "STEPS", "WHY"}, rows)
-			})
-			return nil
-		},
-	}
-	list.Flags().StringVar(&event, "event", "", "only the runs this event started")
-	list.Flags().StringVar(&function, "function", "", "only runs of this function")
-	list.Flags().StringVar(&status, "status", "", "only runs in this status: running, failed, parked, completed, cancelled")
-	list.Flags().UintVar(&limit, "limit", 0, "at most this many runs, the newest; every match when left out")
-	list.Flags().StringVar(&since, "since", "", "only runs started in the last duration (30m, 6h, 30d) or since an RFC 3339 time; the last 7 days when left out")
-
-	replay := &cobra.Command{
-		Use:   "replay <id>",
-		Short: "Run a failed or parked run again; prints the new run",
-		Args:  cobra.ExactArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			client, org, app, err := s.appClient()
-			if err != nil {
-				return err
-			}
-			r, err := api.Call(s.ctx, client, endpoints.ReplayRun, org, app, args[0])
-			if err != nil {
-				return wrap(err)
-			}
-			s.printer.Result(map[string]any{"replayed": args[0], "run": r}, func(w io.Writer) {
-				fmt.Fprintf(w, "Replayed %s as %s (%s). Follow it with whisk runs show %s.\n", args[0], r.ID, r.Status, r.ID)
-			})
-			return nil
-		},
-	}
-
-	cancel := &cobra.Command{
-		Use:   "cancel <id>",
-		Short: "Stop a running or parked run",
-		Args:  cobra.ExactArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			client, org, app, err := s.appClient()
-			if err != nil {
-				return err
-			}
-			r, err := api.Call(s.ctx, client, endpoints.CancelRun, org, app, args[0])
-			if err != nil {
-				return wrap(err)
-			}
-			s.printer.Result(map[string]any{"run": r}, func(w io.Writer) {
-				fmt.Fprintf(w, "Cancelled %s (%s).\n", r.ID, r.Status)
-			})
-			return nil
-		},
-	}
-
-	show := &cobra.Command{
-		Use:   "show <id>",
-		Short: "Show one run: its steps, timing and output",
-		Args:  cobra.ExactArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			client, org, app, err := s.appClient()
-			if err != nil {
-				return err
-			}
-			r, err := api.Call(s.ctx, client, endpoints.GetRun, org, app, args[0])
-			if err != nil {
-				return wrap(err)
-			}
-			s.printer.Result(map[string]any{"run": r}, func(w io.Writer) {
-				fmt.Fprintf(w, "%s %s (%s)\n", r.ID, r.Function, r.Status)
-				if t := runTrigger(r); t != "" {
-					fmt.Fprintf(w, "started: %s\n", t)
-				}
-				fmt.Fprintf(w, "steps: %s\n", orNone(strings.Join(r.Steps, " → ")))
-				if r.StartedAt != nil && r.EndedAt != nil {
-					fmt.Fprintf(w, "took: %s\n", r.EndedAt.Sub(*r.StartedAt).Round(time.Millisecond))
-				}
-				if r.Error != nil {
-					side := "the app's side"
-					if api.Platform(r.Error) {
-						side = "Whisk's side, not your code"
-					}
-					fmt.Fprintf(w, "failed: %s (%s): %s\n", r.Error.Code, side, r.Error.Message)
-					fmt.Fprintf(w, "fix: %s\n", r.Error.Fix)
-				}
-				if r.RerunRunID != "" {
-					fmt.Fprintf(w, "Whisk ran it again as %s. Follow it with whisk runs show %s.\n", r.RerunRunID, r.RerunRunID)
-				}
-				if r.RerunOf != "" {
-					fmt.Fprintf(w, "Whisk started this run again after it interrupted %s.\n", r.RerunOf)
-				}
-				if r.Output != nil && r.Error == nil {
-					if raw, err := json.Marshal(r.Output); err == nil {
-						fmt.Fprintf(w, "output: %s\n", truncate(string(raw), 400))
-					}
-				}
-			})
-			return nil
-		},
-	}
-
-	runs.AddCommand(list, show, replay, cancel)
-	return runs
 }
 
 func runTrigger(r api.Run) string {
@@ -470,4 +314,84 @@ func truncate(s string, n int) string {
 		return s
 	}
 	return s[:n] + "…"
+}
+
+func runsFilter(args []string, functionFlag string) (string, *output.Error) {
+	if len(args) == 1 && functionFlag != "" && functionFlag != args[0] {
+		return "", output.New("INVALID_REQUEST", fmt.Sprintf("Two functions given: %s and --function %s.", args[0], functionFlag), "Name the function once, as whisk runs list <function>.", nil)
+	}
+	return lo.Ternary(len(args) == 1, firstOr(args, ""), functionFlag), nil
+}
+
+func firstOr(items []string, fallback string) string {
+	first, found := lo.First(items)
+	return lo.Ternary(found, first, fallback)
+}
+
+func runFilterOf(function, status, sinceRaw string, since time.Time, sinceErr error) (api.RunFilter, error) {
+	if sinceRaw != "" && sinceErr != nil {
+		return api.RunFilter{}, sinceFlagError(sinceRaw)
+	}
+	return api.RunFilter{Function: function, Status: status, Since: lo.Ternary(sinceRaw != "", since, time.Time{})}, nil
+}
+
+func runsResult(org, app, event string, runs []api.Run) map[string]any {
+	base := map[string]any{"org": org, "app": app, "runs": runs}
+	return lo.Ternary(event != "", lo.Assign(base, map[string]any{"event": event}), base)
+}
+
+func whenPtrIn(t *time.Time, loc *time.Location) string {
+	return lo.Ternary(t == nil, "-", whenIn(valueOf(t), loc))
+}
+
+func runsBlocks(runs []api.Run, event string, loc *time.Location) []reportBlock {
+	if len(runs) == 0 {
+		return []reportBlock{{Text: lo.Ternary(event != "", "No run started for that event. A function triggers on the event name it declares.", "No runs match. A function runs when its event is sent or its cron fires.")}}
+	}
+	return []reportBlock{{Header: []string{"RUN", "FUNCTION", "STATUS", "STARTED", "STEPS", "WHY"}, Rows: lo.Map(runs, func(r api.Run, _ int) []string {
+		return []string{r.ID, r.Function, r.Status, whenPtrIn(r.StartedAt, loc), strings.Join(r.Steps, " → "), runWhy(r)}
+	})}}
+}
+
+func runShowLines(r api.Run) []string {
+	side := lo.Ternary(api.Platform(r.Error), "Whisk's side, not your code", "the app's side")
+	failed := lo.Ternary(r.Error != nil, []string{
+		fmt.Sprintf("failed: %s (%s): %s", valueOf(r.Error).Code, side, valueOf(r.Error).Message),
+		fmt.Sprintf("fix: %s", valueOf(r.Error).Fix),
+	}, nil)
+	output, marshalErr := json.Marshal(r.Output)
+	return lo.Compact(slices.Concat(
+		[]string{fmt.Sprintf("%s %s (%s)", r.ID, r.Function, r.Status)},
+		[]string{lo.Ternary(runTrigger(r) != "", "started: "+runTrigger(r), "")},
+		[]string{"steps: " + orNone(strings.Join(r.Steps, " → "))},
+		[]string{lo.Ternary(r.StartedAt != nil && r.EndedAt != nil, "took: "+tookText(r), "")},
+		failed,
+		[]string{lo.Ternary(r.RerunRunID != "", fmt.Sprintf("Whisk ran it again as %s. Follow it with whisk runs show %s.", r.RerunRunID, r.RerunRunID), "")},
+		[]string{lo.Ternary(r.RerunOf != "", fmt.Sprintf("Whisk started this run again after it interrupted %s.", r.RerunOf), "")},
+		[]string{lo.Ternary(r.Output != nil && r.Error == nil && marshalErr == nil, "output: "+truncate(string(output), 400), "")},
+	))
+}
+
+func tookText(r api.Run) string {
+	return valueOf(r.EndedAt).Sub(valueOf(r.StartedAt)).Round(time.Millisecond).String()
+}
+
+func replayLine(id string, r api.Run) string {
+	return fmt.Sprintf("Replayed %s as %s (%s). Follow it with whisk runs show %s.", id, r.ID, r.Status, r.ID)
+}
+
+func cancelLine(r api.Run) string {
+	return fmt.Sprintf("Cancelled %s (%s).", r.ID, r.Status)
+}
+
+func runsListCommand(run func(*cobra.Command, []string) error) *cobra.Command {
+	return &cobra.Command{
+		Use:   "list [<function>] [--status failed|running|parked] [--since 1h] [--event id]",
+		Short: "List the app's runs, newest first: all, one function's, or the runs one event started",
+		Example: `  whisk runs list nightly-margin          the latest runs of one function, cron ones included
+  whisk runs list --status failed --since 1d
+  whisk runs list --event 01J8Z…          what one sent event started`,
+		Args: cobra.MaximumNArgs(1),
+		RunE: run,
+	}
 }

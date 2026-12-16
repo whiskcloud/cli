@@ -3,16 +3,14 @@ package whisk
 import (
 	"bytes"
 	"context"
-	"net/http"
-	"net/http/httptest"
+	"errors"
+	"fmt"
 	"reflect"
 	"strings"
 	"testing"
 
-	"github.com/whisk-run/cli/internal/config"
 	"github.com/whisk-run/cli/internal/gitcmd"
 	"github.com/whisk-run/cli/internal/output"
-	"github.com/whisk-run/contract/tokensig"
 )
 
 type helperGit struct {
@@ -111,35 +109,44 @@ func TestGitURLOf(t *testing.T) {
 	}
 }
 
-func TestGitCredentialStopsGitWhenThereIsNoSignIn(t *testing.T) {
-	run := func(store *memStore) (string, string) {
-		t.Helper()
-		var out, errb bytes.Buffer
-		e := Env{Stdin: strings.NewReader("protocol=https\nhost=git.whisk.run\n\n"), Stdout: &out, Stderr: &errb, Dir: t.TempDir(), ConfigDir: t.TempDir(), Store: store,
-			Getenv: func(string) string { return "" }}
-		if code := Run(context.Background(), []string{"git-credential", "get"}, e); code != 0 {
-			t.Fatalf("exit %d: %s", code, errb.String())
+func TestCredentialRefusal(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		err  error
+		want string
+	}{
+		{"no sign-in", errors.New("not signed in"), "whisk: AUTH_REQUIRED: not signed in\nwhisk: fix: Run whisk login, then run the git command again.\n"},
+		{"an expired token", &output.Error{Code: "TOKEN_EXPIRED", Message: "This token has expired.", Fix: "Run whisk login again."}, "whisk: TOKEN_EXPIRED: This token has expired.\nwhisk: fix: Run whisk login again.\n"},
+		{"newlines are collapsed onto one line", &output.Error{Code: "X", Message: "line one\n  line two\n", Fix: "fix one\nfix two"}, "whisk: X: line one line two\nwhisk: fix: fix one fix two\n"},
+		{"no fix", &output.Error{Code: "X", Message: "m"}, "whisk: X: m\n"},
+		{"a wrapped error", fmt.Errorf("wrapped: %w", &output.Error{Code: "X", Message: "m", Fix: "f"}), "whisk: X: m\nwhisk: fix: f\n"},
+	} {
+		got := credentialRefusal(c.err)
+		if got != c.want || strings.Contains(got, "whsk_old") {
+			t.Errorf("%s: %q, want %q", c.name, got, c.want)
 		}
-		return out.String(), errb.String()
 	}
-	out, errb := run(&memStore{m: map[string]config.Credential{}})
-	if out != "quit=1\n" || !strings.Contains(errb, "whisk: AUTH_REQUIRED: ") || !strings.Contains(errb, "whisk: fix: Run whisk login") {
-		t.Fatalf("no sign-in: %q %q", out, errb)
+	if gitLine("  a \n b\t c ") != "a b c" {
+		t.Error("gitLine")
 	}
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, 401, map[string]any{"error": map[string]any{"code": "TOKEN_EXPIRED", "message": "This token has expired.", "fix": "Run whisk login again."}})
-	}))
-	defer srv.Close()
-	_, key, err := tokensig.NewKey()
-	if err != nil {
-		t.Fatal(err)
+}
+
+func TestCredentialAnswer(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		req  map[string]string
+		want string
+	}{
+		{"https", map[string]string{"protocol": "https", "host": "git.whisk.run"}, "username=whisk\npassword=tok\n"},
+		{"no protocol named", map[string]string{"host": "git.whisk.run"}, "username=whisk\npassword=tok\n"},
+		{"ssh is not ours", map[string]string{"protocol": "ssh"}, ""},
+	} {
+		if got := credentialAnswer(c.req, "tok"); got != c.want {
+			t.Errorf("%s: %q", c.name, got)
+		}
 	}
-	expired := &memStore{m: map[string]config.Credential{"default": {Token: "whsk_old", API: srv.URL, PrivateKey: key}}}
-	out, errb = run(expired)
-	if out != "quit=1\n" || !strings.Contains(errb, "whisk: TOKEN_EXPIRED: ") || !strings.Contains(errb, "whisk: fix: ") {
-		t.Fatalf("expired: %q %q", out, errb)
-	}
-	if strings.Contains(out+errb, "whsk_old") {
-		t.Fatal("an expired token was handed out")
+	req := parseCredentialRequest(strings.NewReader("protocol=https\r\nhost=git.whisk.run\n\nignored=1\n"))
+	if !reflect.DeepEqual(req, map[string]string{"protocol": "https", "host": "git.whisk.run"}) {
+		t.Errorf("%v", req)
 	}
 }

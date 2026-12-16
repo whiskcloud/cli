@@ -12,10 +12,11 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/samber/lo"
 	"github.com/spf13/cobra"
 
 	"github.com/whisk-run/cli/internal/api"
-	"github.com/whisk-run/contract/endpoints"
+	"github.com/whisk-run/contract/apitypes"
 )
 
 func logsCmd(s *session) *cobra.Command {
@@ -84,72 +85,19 @@ arrives. --raw is for a person: each JSON line as the object the app wrote.`,
 	return c
 }
 
-func logForwardingCmd(s *session) *cobra.Command {
-	c := &cobra.Command{
-		Use:   "forwarding",
-		Short: "Where the org's logs are also sent, and how sending is going",
-		Long: `Lists the org's own log services that every line of every app is also sent to (any HTTPS
-endpoint, Datadog or an OpenTelemetry collector), with how sending is going. An owner adds and
-removes them in the dashboard; it is on the Business plan.`,
-		Args: cobra.NoArgs,
-		RunE: func(cmd *cobra.Command, args []string) error {
-			client, org, err := s.orgClient()
-			if err != nil {
-				return err
-			}
-			list, err := api.Call(s.ctx, client, endpoints.ListLogDestinations, org)
-			if err != nil {
-				return wrap(err)
-			}
-			page := s.dashboard() + "/o/" + org + "/settings#logs"
-			s.printer.Result(map[string]any{"org": org, "included": list.Included, "destinations": list.Items, "dashboard": page}, func(w io.Writer) {
-				printLogDestinations(s, w, list, page)
-			})
-			return nil
-		},
-	}
-	test := &cobra.Command{
-		Use:   "test <id>",
-		Short: "Send one destination a test line now",
-		Args:  cobra.ExactArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			client, org, err := s.orgClient()
-			if err != nil {
-				return err
-			}
-			if err := client.TestLogDestination(s.ctx, org, args[0]); err != nil {
-				return wrap(err)
-			}
-			s.printer.Result(map[string]any{"org": org, "id": args[0], "sent": true}, func(w io.Writer) {
-				fmt.Fprintln(w, "The destination took the test line.")
-			})
-			return nil
-		},
-	}
-	c.AddCommand(test)
-	return c
-}
-
-func printLogDestinations(s *session, w io.Writer, list api.LogDestinations, page string) {
-	if !list.Included {
-		fmt.Fprintf(w, "Forwarding logs is on the Business plan. An owner changes the plan at %s.\n", strings.Replace(page, "/settings#logs", "/billing", 1))
-		if len(list.Items) == 0 {
-			return
-		}
-	}
+func renderLogDestinations(loc *time.Location, list api.LogDestinations, page string) tabledText {
+	plan := lo.Ternary(!list.Included, fmt.Sprintf("Forwarding logs is on the Business plan. An owner changes the plan at %s.\n", strings.Replace(page, "/settings#logs", "/billing", 1)), "")
 	if len(list.Items) == 0 {
-		fmt.Fprintf(w, "Logs are not forwarded anywhere. An owner adds a destination at %s.\n", page)
-		return
+		return tabledText{Before: plan + lo.Ternary(list.Included, fmt.Sprintf("Logs are not forwarded anywhere. An owner adds a destination at %s.\n", page), "")}
 	}
-	rows := make([][]string, 0, len(list.Items))
-	for _, d := range list.Items {
-		last := "-"
-		if !d.LastSentAt.IsZero() {
-			last = d.LastSentAt.Local().Format("2006-01-02 15:04:05")
-		}
-		rows = append(rows, []string{d.ID, string(d.Kind), d.Where, string(d.Status), fmt.Sprint(d.LinesSent), last, orDash(d.LastError)})
+	return tabledText{
+		Before: plan,
+		Header: []string{"ID", "KIND", "WHERE", "STATUS", "LINES SENT", "LAST SENT", "LAST ERROR"},
+		Rows: lo.Map(list.Items, func(d apitypes.LogDestination, _ int) []string {
+			last := lo.Ternary(d.LastSentAt.IsZero(), "-", d.LastSentAt.In(loc).Format("2006-01-02 15:04:05"))
+			return []string{d.ID, string(d.Kind), d.Where, string(d.Status), fmt.Sprint(d.LinesSent), last, orDash(d.LastError)}
+		}),
 	}
-	s.printer.Table(w, []string{"ID", "KIND", "WHERE", "STATUS", "LINES SENT", "LAST SENT", "LAST ERROR"}, rows)
 }
 
 func formatLine(l api.LogLine, asJSON bool) string {

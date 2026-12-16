@@ -10,6 +10,7 @@ import (
 
 	"github.com/whisk-run/cli/internal/config"
 	"github.com/whisk-run/cli/internal/gitcmd"
+	"github.com/whisk-run/cli/internal/output"
 )
 
 type twoCopies struct {
@@ -134,55 +135,6 @@ func TestDeployBehindWithAConflictLeavesTheCopyAlone(t *testing.T) {
 	}
 }
 
-// slow: real git repositories and pushes
-func TestDeployBehindWithSharedCommitsDoesNotRebase(t *testing.T) {
-	srv := remoteAPI(t, &remoteState{})
-	defer srv.Close()
-	c := newTwoCopies(t, srv.URL)
-	writeCommit(t, c.other, "export.txt", "csv\n", "Add a CSV export")
-	gitIn(t, c.other, "push", "--quiet", "whisk", "main")
-	mine := writeCommit(t, c.mine, "app.txt", "jobs and invoices\n", "Show invoices beside jobs")
-	github := filepath.Join(t.TempDir(), "github.git")
-	gitIn(t, c.mine, "init", "--quiet", "--bare", github)
-	gitIn(t, c.mine, "remote", "add", "origin", github)
-	gitIn(t, c.mine, "push", "--quiet", "origin", "main")
-
-	r := runRemote(t, c.mine, srv.URL, gitcmd.Exec{}, "deploy", "--org", "acme", "--app", "crm", "--force", "--no-wait", "--json")
-	e, _ := r.JSON["error"].(map[string]any)
-	if r.Code != 3 || e == nil || e["code"] != "PUSH_BEHIND" {
-		t.Fatalf("shared commits should be PUSH_BEHIND: %+v", r)
-	}
-	if d := e["details"].(map[string]any); d["reason"] != "shared" {
-		t.Errorf("details: %v", d)
-	}
-	if !strings.Contains(e["fix"].(string), "git merge whisk/main") {
-		t.Errorf("fix: %s", e["fix"])
-	}
-	if got := gitIn(t, c.mine, "rev-parse", "HEAD"); got != mine {
-		t.Errorf("this copy's HEAD moved to %s", got)
-	}
-}
-
-// slow: real git repositories and pushes
-func TestDeployBehindOnABranchNotCheckedOut(t *testing.T) {
-	srv := remoteAPI(t, &remoteState{})
-	defer srv.Close()
-	c := newTwoCopies(t, srv.URL)
-	writeCommit(t, c.other, "export.txt", "csv\n", "Add a CSV export")
-	gitIn(t, c.other, "push", "--quiet", "whisk", "main")
-	writeCommit(t, c.mine, "app.txt", "jobs and invoices\n", "Show invoices beside jobs")
-	gitIn(t, c.mine, "switch", "--quiet", "-c", "try-colours")
-
-	r := runRemote(t, c.mine, srv.URL, gitcmd.Exec{}, "deploy", "--org", "acme", "--app", "crm", "--force", "--no-wait", "--json", "--branch", "main")
-	e, _ := r.JSON["error"].(map[string]any)
-	if r.Code != 3 || e == nil || e["code"] != "PUSH_BEHIND" || e["details"].(map[string]any)["reason"] != "not_checked_out" {
-		t.Fatalf("want PUSH_BEHIND not_checked_out: %+v", r)
-	}
-	if !strings.Contains(e["fix"].(string), "git switch main") {
-		t.Errorf("fix: %s", e["fix"])
-	}
-}
-
 func TestPushBehindWords(t *testing.T) {
 	for _, tc := range []struct {
 		b       behind
@@ -201,6 +153,15 @@ func TestPushBehindWords(t *testing.T) {
 		{behind{Branch: "try-colours", Reason: "rebase_failed", Remote: "3f9c2a1b7d0e", Behind: 1},
 			"Someone else pushed to try-colours on Whisk since this copy last pulled: it is at 3f9c2a1, with 1 commit(s) this copy does not have. Rebasing onto them stopped before it finished, so nothing here was changed.",
 			"Run git rebase whisk/try-colours and follow what git says, run the tests, then run whisk deploy again. Never force-push: it deletes the other person's work."},
+		{behind{Branch: "main", Reason: "shared", Remote: "3f9c2a1b7d0e", Behind: 1, Ahead: 1},
+			"Someone else pushed to main on Whisk since this copy last pulled: it is at 3f9c2a1, with 1 commit(s) this copy does not have. This copy's commits are already on another remote, so whisk deploy did not rebase them.",
+			"Run git merge whisk/main, resolve any conflicts so both changes still do what they were meant to, run the tests, then run whisk deploy again. Never force-push: it deletes the other person's work."},
+		{behind{Branch: "main", Src: "main", Reason: "not_checked_out", Remote: "3f9c2a1b7d0e", Behind: 1},
+			"Someone else pushed to main on Whisk since this copy last pulled: it is at 3f9c2a1, with 1 commit(s) this copy does not have. whisk deploy brings only the checked-out branch up to date, and main is not checked out.",
+			"Run git switch main, then whisk deploy again; it brings the branch up to date itself. Never force-push: it deletes the other person's work."},
+		{behind{Branch: "main", Reason: "conflict", Remote: "3f9c2a1b7d0e", Behind: 1, Ahead: 1, Conflicts: []string{"app.txt"}},
+			"Someone else pushed to main on Whisk since this copy last pulled: it is at 3f9c2a1, with 1 commit(s) this copy does not have. Rebasing this copy's 1 commit(s) onto them conflicts in app.txt, so nothing here was changed.",
+			"Run git rebase whisk/main, resolve the conflicts in app.txt so both changes still do what they were meant to, git add them and run git rebase --continue, run the tests, then run whisk deploy again. Never force-push: it deletes the other person's work."},
 	} {
 		e := pushBehind(tc.b)
 		if e.Code != "PUSH_BEHIND" || e.Message != tc.message || e.Fix != tc.fix {
@@ -229,5 +190,107 @@ func TestParseLeftRight(t *testing.T) {
 	}
 	if _, _, ok := parseLeftRight("fatal: bad revision"); ok {
 		t.Error("parseLeftRight accepted git's error")
+	}
+}
+
+func TestCatchUpBlock(t *testing.T) {
+	for _, c := range []struct {
+		name   string
+		f      catchUpFacts
+		reason string
+		stop   bool
+	}{
+		{"unshared commits cover every commit ahead", catchUpFacts{Current: "main", Src: "main", Ahead: 1, Unshared: 1, UnsharedOK: true}, "", false},
+		{"nothing of its own to rebase", catchUpFacts{Current: "main", Src: "main", Ahead: 0, Unshared: 0, UnsharedOK: true}, "", false},
+		{"a commit already on another remote", catchUpFacts{Current: "main", Src: "main", Ahead: 2, Unshared: 1, UnsharedOK: true}, "shared", true},
+		{"git could not say what is shared", catchUpFacts{Current: "main", Src: "main", Ahead: 1, Unshared: 1}, "shared", true},
+		{"a branch that is not checked out", catchUpFacts{Current: "try-colours", Src: "main", Ahead: 1, Unshared: 1, UnsharedOK: true}, "not_checked_out", true},
+		{"a detached head", catchUpFacts{Current: "", Src: "main", Ahead: 1, Unshared: 1, UnsharedOK: true}, "not_checked_out", true},
+		{"not checked out beats shared", catchUpFacts{Current: "other", Src: "main", Ahead: 2, Unshared: 0}, "not_checked_out", true},
+	} {
+		reason, stop := catchUpBlock(c.f)
+		if reason != c.reason || stop != c.stop {
+			t.Errorf("%s: %q %v", c.name, reason, stop)
+		}
+	}
+	for _, c := range []struct {
+		current, src string
+		want         bool
+	}{{"main", "main", true}, {"main", "HEAD", false}, {"", "HEAD", false}, {"", "", false}} {
+		if got := checkedOut(c.current, c.src); got != c.want {
+			t.Errorf("checkedOut(%q, %q) = %v", c.current, c.src, got)
+		}
+	}
+}
+
+func TestBehindFacts(t *testing.T) {
+	base := behind{Branch: "main", Src: "main", Reason: "fetch_failed", Git: []string{"x"}}
+	got := withCounts(base, true, "3f9c2a1b7d0e", "2\t1\n")
+	if got.Remote != "3f9c2a1b7d0e" || got.Behind != 2 || got.Ahead != 1 || got.Reason != "fetch_failed" || got.Git[0] != "x" {
+		t.Errorf("%+v", got)
+	}
+	if got := withCounts(base, false, "ignored", "fatal: bad revision"); got.Remote != "" || got.Behind != 0 || got.Ahead != 0 {
+		t.Errorf("%+v", got)
+	}
+	if got := withReason(got, "shared"); got.Reason != "shared" || got.Branch != "main" {
+		t.Errorf("%+v", got)
+	}
+	if got := withGit(base, []string{"a", "b"}); len(got.Git) != 2 || got.Reason != "fetch_failed" {
+		t.Errorf("%+v", got)
+	}
+	if n, ok := unsharedCount("3", true); n != 3 || !ok {
+		t.Error("unsharedCount")
+	}
+	if _, ok := unsharedCount("3", false); ok {
+		t.Error("a failed git command was believed")
+	}
+	if _, ok := unsharedCount("fatal", true); ok {
+		t.Error("git's error text was believed")
+	}
+	refused := output.New("PUSH_BEHIND", "m", "f", map[string]any{"git": []string{"rejected"}})
+	if got := refusedGit(refused); len(got) != 1 || got[0] != "rejected" || refusedGit(output.New("PUSH_BEHIND", "m", "f", nil)) != nil {
+		t.Errorf("refusedGit = %v", got)
+	}
+}
+
+func TestRebaseFailure(t *testing.T) {
+	base := behind{Branch: "main", Src: "main", Reason: "fetch_failed", Remote: "r", Behind: 1, Ahead: 2, Git: []string{"old"}}
+	out := []string{"rebase stopped"}
+	for _, c := range []struct {
+		name       string
+		diffOK     bool
+		conflicted string
+		reason     string
+		conflicts  string
+		git        string
+	}{
+		{"files in conflict", true, "app.txt\nb.txt", "conflict", "app.txt,b.txt", "old"},
+		{"no files named", true, "", "rebase_failed", "", "rebase stopped"},
+		{"git diff failed", false, "app.txt", "rebase_failed", "", "rebase stopped"},
+	} {
+		got := rebaseFailure(base, c.diffOK, c.conflicted, out)
+		if got.Reason != c.reason || strings.Join(got.Conflicts, ",") != c.conflicts || got.Git[0] != c.git || got.Remote != "r" || got.Behind != 1 || got.Ahead != 2 {
+			t.Errorf("%s: %+v", c.name, got)
+		}
+	}
+	if got := rebaseArgs([]string{"-c", "user.name=whisk"}, "refs/remotes/whisk/main"); strings.Join(got, " ") != "-c user.name=whisk rebase --quiet refs/remotes/whisk/main" {
+		t.Errorf("%v", got)
+	}
+	if got := rebaseArgs(nil, "t"); strings.Join(got, " ") != "rebase --quiet t" {
+		t.Errorf("%v", got)
+	}
+}
+
+func TestCaughtUp(t *testing.T) {
+	b := behind{Remote: "3f9c2a1b7d0e", Behind: 2, Ahead: 1}
+	m := caughtUpOf("main", b, "abc")
+	if m["branch"] != "main" || m["remote_commit"] != "3f9c2a1b7d0e" || m["behind"] != 2 || m["rebased"] != 1 || m["commit_sha"] != "abc" {
+		t.Errorf("%v", m)
+	}
+	if got := caughtUpNote("main", b, "0123456789"); got != "main on Whisk had 2 new commit(s) from someone else; rebased this copy's 1 commit(s) onto them, now 0123456." {
+		t.Errorf("%q", got)
+	}
+	if got := caughtUpNote("main", behind{Behind: 3}, "0123456789"); got != "main on Whisk had 3 new commit(s) from someone else; this copy had none of its own and now matches it, at 0123456." {
+		t.Errorf("%q", got)
 	}
 }

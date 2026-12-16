@@ -93,18 +93,6 @@ func (r *callAddressResolver) address() (url, env string, cached bool, err error
 	return r.url, r.name, false, nil
 }
 
-func (r *callAddressResolver) refresh(was string) (url, env string, changed bool) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if !r.refreshed && r.cached {
-		r.refreshed = true
-		if r.lookup() != nil {
-			return "", "", false
-		}
-	}
-	return r.url, r.name, r.url != "" && r.url != was
-}
-
 func (r *callAddressResolver) lookup() error {
 	url, env, err := r.s.appAddress(r.client, r.org, r.app, r.env)
 	if err != nil {

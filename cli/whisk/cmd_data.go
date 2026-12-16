@@ -12,70 +12,6 @@ import (
 	"github.com/whisk-run/cli/internal/output"
 )
 
-func dbCmd(s *session) *cobra.Command {
-	db := &cobra.Command{Use: "db", Short: "The app's database: SQL, the schema, a read-only tunnel, a restore point"}
-
-	var environment string
-	var private bool
-	url := &cobra.Command{
-		Use:   "url [--env production|preview:<branch>] [--private]",
-		Short: "Print the connection string where it works from here; audited",
-		Long: `Prints the environment's connection string, to be used within 15 minutes. Where the platform
-runs no public database proxy, the string's address is inside the app's network and does not
-answer from outside, so this refuses with DB_URL_PRIVATE and names whisk db query and whisk db
-schema, which run on the platform. --private prints the inside address anyway.`,
-		Args: cobra.NoArgs,
-		RunE: func(cmd *cobra.Command, args []string) error {
-			client, org, app, err := s.appClient()
-			if err != nil {
-				return err
-			}
-			u, err := client.DatabaseURL(s.ctx, org, app, environment)
-			if err != nil {
-				return wrap(err)
-			}
-			if api.PrivateURL(u) && !private {
-				return output.New("DB_URL_PRIVATE", "The "+u.Environment+" database's address is inside the platform, so it does not answer from this machine.",
-					"Use whisk db query \"<sql>\" for rows as JSON or whisk db schema for the tables; both run on the platform.",
-					map[string]any{"environment": u.Environment})
-			}
-			s.printer.Result(map[string]any{"org": org, "app": app, "environment": u.Environment, "url": u.URL, "reachable": u.Reachable, "expires_at": u.ExpiresAt.UTC().Format(time.RFC3339)}, func(w io.Writer) {
-				fmt.Fprintln(w, u.URL)
-				fmt.Fprintf(s.env.Stderr, "valid until %s; every use of this string is audited\n", at(u.ExpiresAt))
-			})
-			return nil
-		},
-	}
-	url.Flags().StringVar(&environment, "env", "", "the environment; production when omitted")
-	url.Flags().BoolVar(&private, "private", false, "print the address inside the platform even though it does not answer from outside")
-
-	var snapEnv string
-	snapshot := &cobra.Command{
-		Use:   "snapshot [--env name]",
-		Short: "Record a restore point now, to restore to with whisk restore --at",
-		Args:  cobra.NoArgs,
-		RunE: func(cmd *cobra.Command, args []string) error {
-			client, org, app, err := s.appClient()
-			if err != nil {
-				return err
-			}
-			snap, err := client.SnapshotDatabase(s.ctx, org, app, snapEnv)
-			if err != nil {
-				return wrap(err)
-			}
-			s.printer.Result(map[string]any{"org": org, "app": app, "snapshot": snap}, func(w io.Writer) {
-				fmt.Fprintf(w, "Restore point %s recorded at %s (%s).\n", snap.ID, snap.CreatedAt.UTC().Format(time.RFC3339), snap.Environment)
-				fmt.Fprintln(w, undoLine(snap))
-			})
-			return nil
-		},
-	}
-	snapshot.Flags().StringVar(&snapEnv, "env", "", "the environment; production when omitted")
-
-	db.AddCommand(queryCmd(s), dbSchemaCmd(s), shellCmd(s), dbConnectCmd(s), url, snapshot, dbImportCmd(s))
-	return db
-}
-
 func restoreCmd(s *session) *cobra.Command {
 	var atFlag, beforeFlag, environment string
 	var swap, wait bool
@@ -293,28 +229,6 @@ var restorePoll = 3 * time.Second
 
 func restoreEnded(status string) bool { return status == "done" || status == "failed" }
 
-func followRestore(ctx context.Context, client *api.Client, org, app, id string, log io.Writer, every time.Duration) (api.Restore, error) {
-	last := ""
-	for {
-		r, err := client.GetRestore(ctx, org, app, id)
-		if err != nil {
-			return r, err
-		}
-		if r.Status != last {
-			fmt.Fprintf(log, "restore: %s is %s\n", id, r.Status)
-			last = r.Status
-		}
-		if restoreEnded(r.Status) {
-			return r, nil
-		}
-		select {
-		case <-ctx.Done():
-			return r, ctx.Err()
-		case <-time.After(every):
-		}
-	}
-}
-
 func restoreFailed(r api.Restore) error {
 	e := api.RestoreError(r)
 	if e == nil {
@@ -380,4 +294,50 @@ func undoLine(snap api.Snapshot) string {
 		return "This plan has no self-service restore, so this point cannot be returned to with whisk restore; copy rows you may need first with whisk db query \"select ...\" --json."
 	}
 	return "Return to it with: whisk restore --at " + snap.CreatedAt.UTC().Format(time.RFC3339)
+}
+
+func dbUrlCommand(run func(*cobra.Command, []string) error) *cobra.Command {
+	return &cobra.Command{
+		Use:   "url [--env production|preview:<branch>] [--private]",
+		Short: "Print the connection string where it works from here; audited",
+		Long: `Prints the environment's connection string, to be used within 15 minutes. Where the platform
+runs no public database proxy, the string's address is inside the app's network and does not
+answer from outside, so this refuses with DB_URL_PRIVATE and names whisk db query and whisk db
+schema, which run on the platform. --private prints the inside address anyway.`,
+		Args: cobra.NoArgs,
+		RunE: run,
+	}
+}
+
+func dbSnapshotCommand(run func(*cobra.Command, []string) error) *cobra.Command {
+	return &cobra.Command{
+		Use:   "snapshot [--env name]",
+		Short: "Record a restore point now, to restore to with whisk restore --at",
+		Args:  cobra.NoArgs,
+		RunE:  run,
+	}
+}
+
+func dbUrlGate(private bool, u api.DBURL) *output.Error {
+	if !api.PrivateURL(u) || private {
+		return nil
+	}
+	return output.New("DB_URL_PRIVATE", "The "+u.Environment+" database's address is inside the platform, so it does not answer from this machine.",
+		"Use whisk db query \"<sql>\" for rows as JSON or whisk db schema for the tables; both run on the platform.",
+		map[string]any{"environment": u.Environment})
+}
+
+func dbUrlResult(org, app string, u api.DBURL) map[string]any {
+	return map[string]any{"org": org, "app": app, "environment": u.Environment, "url": u.URL, "reachable": u.Reachable, "expires_at": u.ExpiresAt.UTC().Format(time.RFC3339)}
+}
+
+func dbUrlValidLine(u api.DBURL, loc *time.Location) string {
+	return fmt.Sprintf("valid until %s; every use of this string is audited", whenIn(u.ExpiresAt, loc))
+}
+
+func snapshotLines(snap api.Snapshot) []string {
+	return []string{
+		fmt.Sprintf("Restore point %s recorded at %s (%s).", snap.ID, snap.CreatedAt.UTC().Format(time.RFC3339), snap.Environment),
+		undoLine(snap),
+	}
 }

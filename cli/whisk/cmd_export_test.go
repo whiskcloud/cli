@@ -1,18 +1,14 @@
 package whisk
 
 import (
-	"bytes"
-	"context"
 	"errors"
-	"net/http"
-	"net/http/httptest"
-	"strings"
-	"sync/atomic"
+	"reflect"
 	"testing"
 	"time"
 
 	"github.com/whisk-run/cli/internal/api"
 	"github.com/whisk-run/cli/internal/output"
+	"github.com/whisk-run/contract/apitypes"
 	werrors "github.com/whisk-run/contract/errors"
 )
 
@@ -29,38 +25,6 @@ func TestRunningExport(t *testing.T) {
 	}
 }
 
-func TestFollowExportSaysEachChangeAndStopsWhenItFinishes(t *testing.T) {
-	var calls int32
-	states := []string{"queued", "running", "running", "done"}
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/v1/orgs/acme/export/01EXP" {
-			writeJSON(w, 404, map[string]any{"error": map[string]any{"code": "NOT_FOUND", "message": r.URL.Path, "fix": "-"}})
-			return
-		}
-		n := min(int(atomic.AddInt32(&calls, 1)), len(states)) - 1
-		body := map[string]any{"id": "01EXP", "status": states[n]}
-		if states[n] == "done" {
-			body["url"] = "https://s3.example/exports/01EXP.tar.gz?sig"
-			body["bytes"] = 4096
-		}
-		writeJSON(w, 200, body)
-	}))
-	defer srv.Close()
-
-	var log bytes.Buffer
-	client := api.New(srv.URL, "whsk_agent_test", "", "test")
-	e, err := followExport(context.Background(), client, "acme", "01EXP", &log, time.Millisecond)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if e.Status != "done" || e.URL == "" {
-		t.Errorf("followed to %+v", e)
-	}
-	if got := strings.Count(log.String(), "\n"); got != 3 {
-		t.Errorf("reported %d changes, want queued, running and done once each:\n%s", got, log.String())
-	}
-}
-
 func TestExportFailedCarriesTheRecordedError(t *testing.T) {
 	err := exportFailed(api.Export{ID: "01EXP", Status: "failed", Error: &werrors.Detail{
 		Code: "EXPORT_FAILED", Message: "The export stopped at apps/notes/databases/production.dump",
@@ -72,57 +36,107 @@ func TestExportFailedCarriesTheRecordedError(t *testing.T) {
 	}
 }
 
-func TestExportShowPrintsAFreshLinkAndWhenItStops(t *testing.T) {
-	until := time.Date(2026, 10, 8, 12, 5, 0, 0, time.UTC)
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/v1/orgs/acme/export/01DONE":
-			writeJSON(w, 200, map[string]any{"id": "01DONE", "status": "done", "bytes": 2048,
-				"url": "https://s3.example/exports/01DONE.tar.gz?sig", "url_expires_at": until,
-				"expires_at": until.Add(7 * 24 * time.Hour)})
-		case "/v1/orgs/acme/export/01OLD":
-			writeJSON(w, 200, map[string]any{"id": "01OLD", "status": "expired"})
-		default:
-			writeJSON(w, 404, map[string]any{"error": map[string]any{"code": "NOT_FOUND", "message": "That export does not exist.", "fix": "-"}})
-		}
-	}))
-	defer srv.Close()
-	dir := boundDir(t, srv.URL)
-
-	for _, tc := range []struct {
-		name, id string
-		code     int
-		json     map[string]any
-		absent   string
+func TestFollowNext(t *testing.T) {
+	for _, c := range []struct {
+		name, last, line string
+		ended            bool
+		want             followStep
 	}{
-		{name: "ready", id: "01DONE", json: map[string]any{"status": "done", "url": "https://s3.example/exports/01DONE.tar.gz?sig", "url_expires_at": "2026-10-08T12:05:00Z"}},
-		{name: "expired", id: "01OLD", json: map[string]any{"status": "expired"}, absent: "url"},
-		{name: "gone, or no longer the caller's", id: "01GONE", code: 1},
+		{"first", "", "export: 1 is queued", false, followStep{Say: true}},
+		{"unchanged", "export: 1 is queued", "export: 1 is queued", false, followStep{}},
+		{"changed", "export: 1 is queued", "export: 1 is running", false, followStep{Say: true}},
+		{"finishing", "export: 1 is running", "export: 1 is done", true, followStep{Say: true, Done: true}},
+		{"finished and unchanged", "export: 1 is done", "export: 1 is done", true, followStep{Done: true}},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			r := runRemote(t, dir, srv.URL, nil, "export", "show", tc.id, "--json")
-			if r.Code != tc.code {
-				t.Fatalf("exit %d, want %d: %s %s", r.Code, tc.code, r.Stdout, r.Stderr)
-			}
-			if tc.code != 0 {
-				if e, _ := r.JSON["error"].(map[string]any); e["code"] != "NOT_FOUND" {
-					t.Errorf("refusal = %v", r.JSON)
-				}
-				return
-			}
-			for k, want := range tc.json {
-				if r.JSON[k] != want {
-					t.Errorf("%s = %v, want %v in %v", k, r.JSON[k], want, r.JSON)
-				}
-			}
-			if tc.absent != "" && r.JSON[tc.absent] != nil {
-				t.Errorf("%s present in %v", tc.absent, r.JSON)
-			}
-		})
+		if got := followNext(c.last, c.line, c.ended); got != c.want {
+			t.Errorf("%s: %+v", c.name, got)
+		}
 	}
+}
 
-	r := runRemote(t, dir, srv.URL, nil, "export", "show", "01DONE")
-	if r.Code != 0 || !strings.Contains(r.Stdout, "01DONE.tar.gz?sig") || !strings.Contains(r.Stdout, "whisk export show 01DONE signs a new one") {
-		t.Errorf("human output: %s %s", r.Stdout, r.Stderr)
+func TestExportEndedAndLines(t *testing.T) {
+	for s, want := range map[apitypes.ExportStatus]bool{apitypes.ExportQueued: false, apitypes.ExportRunning: false, apitypes.ExportDone: true, apitypes.ExportFailed: true, apitypes.ExportExpired: true} {
+		if got := exportEnded(s); got != want {
+			t.Errorf("exportEnded(%s) = %v", s, got)
+		}
+	}
+	if got := exportFollowLine("01EXP", apitypes.ExportRunning); got != "export: 01EXP is running" {
+		t.Error(got)
+	}
+	if got := restoreFollowLine("r9", "done"); got != "restore: r9 is done" {
+		t.Error(got)
+	}
+}
+
+func TestExportStart(t *testing.T) {
+	running := &api.Error{Code: "EXPORT_IN_PROGRESS", Details: map[string]any{"job_id": "01RUN"}}
+	other := &api.Error{Code: "FORBIDDEN_ROLE"}
+	fresh := api.Export{ID: "01NEW"}
+	for _, c := range []struct {
+		name string
+		wait bool
+		err  error
+		want exportStartPlan
+	}{
+		{"started", false, nil, exportStartPlan{Export: fresh}},
+		{"started and waited", true, nil, exportStartPlan{Export: fresh}},
+		{"one running, no wait", false, running, exportStartPlan{Refuse: true, Export: fresh}},
+		{"one running, wait", true, running, exportStartPlan{Resumed: true, Export: api.Export{ID: "01RUN"}}},
+		{"refused, wait", true, other, exportStartPlan{Refuse: true, Export: fresh}},
+		{"transport", true, errors.New("down"), exportStartPlan{Refuse: true, Export: fresh}},
+	} {
+		if got := exportStart(c.wait, fresh, c.err); !reflect.DeepEqual(got, c.want) {
+			t.Errorf("%s: %+v", c.name, got)
+		}
+	}
+}
+
+func TestExportOutcomes(t *testing.T) {
+	done := api.Export{ID: "1", Status: apitypes.ExportDone}
+	expired := api.Export{ID: "2", Status: apitypes.ExportExpired}
+	failed := api.Export{ID: "3", Status: apitypes.ExportFailed}
+	for _, c := range []struct {
+		name             string
+		e                api.Export
+		waitErr, showErr bool
+	}{{"done", done, false, false}, {"expired", expired, true, false}, {"failed", failed, true, true}} {
+		if _, err := exportOutcome("acme", c.e); (err != nil) != c.waitErr {
+			t.Errorf("%s wait: %v", c.name, err)
+		}
+		if _, err := exportShowOutcome("acme", c.e); (err != nil) != c.showErr {
+			t.Errorf("%s show: %v", c.name, err)
+		}
+	}
+}
+
+func TestExportResultAndLines(t *testing.T) {
+	until := time.Date(2026, 10, 8, 12, 5, 0, 0, time.UTC)
+	ready := api.Export{ID: "01DONE", Status: apitypes.ExportDone, Bytes: 2048, URL: "https://s3.example/x.tar.gz?sig", URLExpiresAt: until, ExpiresAt: until.Add(7 * 24 * time.Hour)}
+	if got := exportResult("acme", ready); got["url"] != ready.URL || got["url_expires_at"] != until || got["bytes"] != int64(2048) || got["org"] != "acme" || got["status"] != apitypes.ExportDone || got["expires_at"] == nil {
+		t.Errorf("ready: %v", got)
+	}
+	old := api.Export{ID: "01OLD", Status: apitypes.ExportExpired}
+	got := exportResult("acme", old)
+	for _, k := range []string{"url", "url_expires_at", "expires_at", "bytes", "contents"} {
+		if _, ok := got[k]; ok {
+			t.Errorf("expired result carries %s", k)
+		}
+	}
+	noKeep := api.Export{ID: "1", Status: apitypes.ExportDone, URL: "u"}
+	for _, c := range []struct {
+		name string
+		e    api.Export
+		want []string
+	}{
+		{"ready", ready, []string{"Export 01DONE is ready: 2 KB, kept until 15 Oct 2026 12:05.", "https://s3.example/x.tar.gz?sig", "The link works until 12:05; whisk export show 01DONE signs a new one."}},
+		{"no times", noKeep, []string{"Export 1 is ready: 0 bytes.", "u"}},
+		{"expired", old, []string{"Export 01OLD is expired."}},
+	} {
+		if got := exportLines(c.e, time.UTC); !reflect.DeepEqual(got, c.want) {
+			t.Errorf("%s: %q", c.name, got)
+		}
+	}
+	if exportSize(5<<20) != "5.0 MB" || exportSize(3<<30) != "3.0 GB" {
+		t.Error("sizes")
 	}
 }

@@ -1,20 +1,17 @@
 package whisk
 
 import (
-	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"io"
-	"net/http"
-	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"runtime"
 	"strings"
-	"sync/atomic"
 	"testing"
 
-	"github.com/whisk-run/cli/internal/config"
-	"github.com/whisk-run/cli/internal/output"
+	"github.com/whisk-run/cli/internal/api"
 )
 
 func TestEngineName(t *testing.T) {
@@ -23,79 +20,111 @@ func TestEngineName(t *testing.T) {
 	}
 }
 
-func TestDevEngine(t *testing.T) {
-	program := "\x7fELF engine one"
-	var downloads atomic.Int32
-	var lie atomic.Bool
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/v1/commerce-engine/"+runtime.GOOS+"/"+runtime.GOARCH || r.Header.Get("Authorization") != "Bearer whsk_agent_test" {
-			w.WriteHeader(http.StatusNotFound)
-			return
+func TestEngineStart(t *testing.T) {
+	for _, c := range []struct {
+		name     string
+		have     string
+		signedIn bool
+		want     engineStep
+	}{
+		{"signed in, nothing kept", "", true, engineFetch},
+		{"signed in, one kept", "abc", true, engineFetch},
+		{"signed out, one kept runs offline", "abc", false, engineUseKept},
+		{"signed out, nothing kept", "", false, engineNeedAuth},
+	} {
+		if got := engineStart(c.have, c.signedIn); got != c.want {
+			t.Errorf("%s: %d", c.name, got)
 		}
-		sum := sha256.Sum256([]byte(program))
-		digest := hex.EncodeToString(sum[:])
-		w.Header().Set("X-Whisk-Sha256", digest)
-		if r.Header.Get("If-None-Match") == `"`+digest+`"` {
-			w.WriteHeader(http.StatusNotModified)
-			return
-		}
-		downloads.Add(1)
-		body := program
-		if lie.Load() {
-			body += " changed on the way"
-		}
-		_, _ = io.WriteString(w, body)
-	}))
-	dir := t.TempDir()
-	env := map[string]string{"WHISK_TOKEN": "whsk_agent_test"}
-	s := &session{ctx: context.Background(), cfgDir: dir, cfg: config.Config{API: srv.URL},
-		env: Env{Getenv: func(k string) string { return env[k] }}, printer: output.Printer{Err: io.Discard}}
+	}
+	e := engineAuthRequired("A shop runs on Whisk's commerce engine")
+	if e.Code != "AUTH_REQUIRED" || !strings.Contains(e.Message, "signed in") || !strings.Contains(e.Fix, "whisk login") {
+		t.Errorf("%+v", e)
+	}
+}
 
-	path, err := s.devEngine()
-	if err != nil {
+func TestEngineAfter(t *testing.T) {
+	down := &api.Unavailable{Err: errors.New("no route")}
+	for _, c := range []struct {
+		name    string
+		have    string
+		err     error
+		current bool
+		want    engineStep
+	}{
+		{"a new engine", "abc", nil, false, engineInstall},
+		{"nothing kept before", "", nil, false, engineInstall},
+		{"the kept one is current", "abc", nil, true, engineUseKept},
+		{"unreachable with one kept", "abc", down, false, engineOffline},
+		{"unreachable with none kept", "", down, false, engineFailed},
+		{"refused by the platform", "abc", &api.Error{Code: "AUTH_REQUIRED"}, false, engineFailed},
+	} {
+		if got := engineAfter(c.have, c.err, c.current); got != c.want {
+			t.Errorf("%s: %d", c.name, got)
+		}
+	}
+}
+
+func TestEngineDigests(t *testing.T) {
+	if why, refuse := noDigestWhy(""); !refuse || why != "the platform named no digest for it." {
+		t.Error("an engine with no digest is refused")
+	}
+	if _, refuse := noDigestWhy("abc"); refuse {
+		t.Error("a named digest is refused")
+	}
+	if why, refuse := mismatchWhy("a", "b"); !refuse || why != "what arrived is not what the platform named." {
+		t.Error("an engine that does not match is refused")
+	}
+	if _, refuse := mismatchWhy("a", "a"); refuse {
+		t.Error("a matching engine is refused")
+	}
+	for _, c := range []struct{ computed, recorded, want string }{
+		{"abc", "abc\n", "abc"}, {"abc", "abc", "abc"}, {"abc", "tampered\n", ""}, {"abc", "", ""},
+	} {
+		if got := matchingDigest(c.computed, c.recorded); got != c.want {
+			t.Errorf("matchingDigest(%q, %q) = %q", c.computed, c.recorded, got)
+		}
+	}
+	if e := engineFailure("commerce engine", "boom"); e.Code != "PLATFORM_UNAVAILABLE" || e.Message != "Whisk's commerce engine could not be downloaded: boom" || !strings.Contains(e.Fix, "whisk feedback") {
+		t.Errorf("%+v", e)
+	}
+	dir, path := engineLocation("/c", contentKind, "windows")
+	if dir != filepath.Join("/c", "content-engine") || path != filepath.Join("/c", "content-engine", "content.exe") {
+		t.Errorf("%s %s", dir, path)
+	}
+}
+
+func TestKeepEngineWritesAnExecutableWithItsDigest(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "engine")
+	path := filepath.Join(dir, "engine")
+	program := "\x7fELF engine one"
+	sum := sha256.Sum256([]byte(program))
+	digest := hex.EncodeToString(sum[:])
+	if err := keepEngine(dir, path, api.Engine{Body: io.NopCloser(strings.NewReader(program)), Digest: digest}, "commerce engine"); err != nil {
 		t.Fatal(err)
 	}
-	b, err := os.ReadFile(path)
-	if err != nil || string(b) != program {
+	if b, err := os.ReadFile(path); err != nil || string(b) != program {
 		t.Fatalf("kept %q %v", b, err)
 	}
 	if st, _ := os.Stat(path); runtime.GOOS != "windows" && st.Mode().Perm()&0o100 == 0 {
 		t.Errorf("the engine is executable: %v", st.Mode())
 	}
-	if _, err := s.devEngine(); err != nil || downloads.Load() != 1 {
-		t.Errorf("the engine still served is not downloaded again: %v, %d downloads", err, downloads.Load())
+	if keptEngine(path) != digest {
+		t.Error("the engine kept is not recognised")
 	}
-
-	program = "\x7fELF engine two"
-	if _, err := s.devEngine(); err != nil || downloads.Load() != 2 {
-		t.Fatalf("a new engine is downloaded: %v, %d downloads", err, downloads.Load())
-	}
-	if b, _ := os.ReadFile(path); string(b) != program {
-		t.Errorf("the new engine is kept: %q", b)
-	}
-
-	program = "\x7fELF engine three"
-	lie.Store(true)
-	if _, err := s.devEngine(); err == nil || !strings.Contains(err.Error(), "not what the platform named") {
+	err := keepEngine(dir, path, api.Engine{Body: io.NopCloser(strings.NewReader("changed on the way")), Digest: digest}, "commerce engine")
+	if err == nil || !strings.Contains(err.Error(), "not what the platform named") {
 		t.Errorf("an engine that does not match its digest is refused: %v", err)
 	}
-	if b, _ := os.ReadFile(path); string(b) != "\x7fELF engine two" {
+	if b, _ := os.ReadFile(path); string(b) != program {
 		t.Errorf("the engine kept before stays: %q", b)
 	}
-
-	srv.Close()
-	if got, err := s.devEngine(); err != nil || got != path {
-		t.Errorf("the kept engine runs when the platform cannot be reached: %q %v", got, err)
+	if entries, _ := os.ReadDir(dir); len(entries) != 2 {
+		t.Errorf("a temporary file was left behind: %v", entries)
 	}
 	if err := os.WriteFile(path, []byte("tampered"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.devEngine(); err == nil {
-		t.Error("a kept engine that no longer matches its digest is not run")
-	}
-	env["WHISK_TOKEN"] = ""
-	s.store = &memStore{m: map[string]config.Credential{}}
-	if _, err := s.devEngine(); err == nil || !strings.Contains(err.Error(), "signed in") {
-		t.Errorf("without a sign-in or a kept engine: %v", err)
+	if keptEngine(path) != "" {
+		t.Error("a kept engine that no longer matches its digest is run")
 	}
 }

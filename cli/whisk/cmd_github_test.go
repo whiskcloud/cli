@@ -1,166 +1,106 @@
 package whisk
 
 import (
-	"encoding/json"
-	"net/http"
-	"net/http/httptest"
-	"strings"
+	"reflect"
 	"testing"
+	"time"
 
 	"github.com/whisk-run/cli/internal/api"
+	"github.com/whisk-run/contract/apitypes"
 )
 
-type githubState struct {
-	linked   bool
-	linkBody map[string]any
-	synced   int
-	unlinked int
-	install  map[string]any
-	agent    bool
-}
+var githubSynced = time.Date(2026, 10, 1, 9, 0, 0, 0, time.UTC)
 
-var githubLinkJSON = map[string]any{
-	"repo": "acme-co/crm", "html_url": "https://github.com/acme-co/crm", "status": "active",
-	"synced_at": "2026-10-01T09:00:00Z", "created_at": "2026-09-30T09:00:00Z",
-	"branches": []map[string]any{
-		{"name": "main", "whisk": "abc1234abc", "github": "abc1234abc", "state": "in_sync"},
-		{"name": "feature-x", "whisk": "def5678def", "github": "0123456789", "state": "waiting"},
-		{"name": "spike", "whisk": "def5678def", "github": "fedcba9876", "state": "refused"},
-	},
-}
-
-func githubAPI(t *testing.T, st *githubState) *httptest.Server {
-	mux := http.NewServeMux()
-	auth := func(h http.HandlerFunc) http.HandlerFunc {
-		return func(w http.ResponseWriter, r *http.Request) {
-			if r.Header.Get("Authorization") != "Bearer whsk_agent_test" {
-				writeJSON(w, 401, map[string]any{"error": map[string]any{"code": "AUTH_REQUIRED", "message": "no token", "fix": "login"}})
-				return
-			}
-			if missingKey(r) {
-				t.Errorf("%s %s without Idempotency-Key", r.Method, r.URL.Path)
-			}
-			h(w, r)
-		}
-	}
-	notLinked := func(w http.ResponseWriter) {
-		writeJSON(w, 404, map[string]any{"error": map[string]any{"code": "NOT_FOUND", "message": "A GitHub link for this app does not exist.", "fix": "Check the name."}})
-	}
-	mux.HandleFunc("GET /v1/orgs/acme/apps/crm/github", auth(func(w http.ResponseWriter, r *http.Request) {
-		if !st.linked {
-			notLinked(w)
-			return
-		}
-		writeJSON(w, 200, githubLinkJSON)
-	}))
-	mux.HandleFunc("PUT /v1/orgs/acme/apps/crm/github", auth(func(w http.ResponseWriter, r *http.Request) {
-		if st.agent {
-			url := "https://whisk.run/o/acme/apps/crm/settings"
-			writeJSON(w, 403, map[string]any{"error": map[string]any{"code": "NEEDS_HUMAN", "message": "Linking an app to GitHub is done by a person, signed in to Whisk and GitHub.",
-				"fix": "Ask an owner or admin to open " + url + " and do it under GitHub there.", "details": map[string]any{"url": url}}})
-			return
-		}
-		_ = json.NewDecoder(r.Body).Decode(&st.linkBody)
-		st.linked = true
-		writeJSON(w, 200, githubLinkJSON)
-	}))
-	mux.HandleFunc("POST /v1/orgs/acme/apps/crm/github/sync", auth(func(w http.ResponseWriter, r *http.Request) {
-		if !st.linked {
-			notLinked(w)
-			return
-		}
-		st.synced++
-		writeJSON(w, 202, map[string]any{"queued": true})
-	}))
-	mux.HandleFunc("DELETE /v1/orgs/acme/apps/crm/github", auth(func(w http.ResponseWriter, r *http.Request) {
-		if !st.linked {
-			notLinked(w)
-			return
-		}
-		st.linked = false
-		st.unlinked++
-		w.WriteHeader(204)
-	}))
-	mux.HandleFunc("GET /v1/orgs/acme/github", auth(func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, 200, map[string]any{"set_up": true, "installations": []map[string]any{{
-			"id": 7, "account": "acme-co", "account_type": "Organization", "settings_url": "https://github.com/organizations/acme-co/settings/installations/7",
-			"repositories": []map[string]any{
-				{"id": 1, "full_name": "acme-co/crm", "private": true, "html_url": "https://github.com/acme-co/crm", "linked_app": "crm"},
-				{"id": 2, "full_name": "acme-co/site", "private": false, "html_url": "https://github.com/acme-co/site"},
-			},
-		}}})
-	}))
-	mux.HandleFunc("POST /v1/orgs/acme/github/installations", auth(func(w http.ResponseWriter, r *http.Request) {
-		_ = json.NewDecoder(r.Body).Decode(&st.install)
-		writeJSON(w, 200, map[string]any{"install_url": "https://github.com/apps/whisk/installations/new?state=s1"})
-	}))
-	return httptest.NewServer(mux)
-}
-
-func TestGitHubStatus(t *testing.T) {
-	st := &githubState{}
-	srv := githubAPI(t, st)
-	defer srv.Close()
-	dir := boundDir(t, srv.URL)
-
-	r := runRemote(t, dir, srv.URL, nil, "github", "--json")
-	if r.Code != 0 || r.JSON["linked"] != false || !strings.HasSuffix(r.JSON["settings_url"].(string), "/o/acme/apps/crm/settings") {
-		t.Fatalf("github not linked json: %+v", r)
-	}
-	r = runRemote(t, dir, srv.URL, nil, "github", "status")
-	if r.Code != 0 || !strings.Contains(r.Stdout, "not linked to GitHub") || !strings.Contains(r.Stdout, "whisk github link owner/name") {
-		t.Fatalf("github status not linked: %+v", r)
-	}
-
-	st.linked = true
-	r = runRemote(t, dir, srv.URL, nil, "github")
-	for _, want := range []string{"acme-co/crm", "https://github.com/acme-co/crm", "copying both ways", "in step", "catching up", "refused", "def5678"} {
-		if !strings.Contains(r.Stdout, want) {
-			t.Errorf("github status lacks %q:\n%s", want, r.Stdout)
-		}
-	}
-	r = runRemote(t, dir, srv.URL, nil, "github", "status", "--json")
-	gh, _ := r.JSON["github"].(map[string]any)
-	if r.Code != 0 || r.JSON["linked"] != true || gh["repo"] != "acme-co/crm" || len(gh["branches"].([]any)) != 3 {
-		t.Fatalf("github status json: %+v", r)
+func githubBranches() []apitypes.GitHubBranch {
+	return []apitypes.GitHubBranch{
+		{Name: "main", Whisk: "abc1234abc", GitHub: "abc1234abc", State: "in_sync"},
+		{Name: "feature-x", Whisk: "def5678def", GitHub: "0123456789", State: "waiting"},
+		{Name: "spike", Whisk: "def5678def", GitHub: "", State: "refused"},
 	}
 }
 
-func TestGitHubReposSyncUnlinkInstall(t *testing.T) {
-	st := &githubState{linked: true}
-	srv := githubAPI(t, st)
-	defer srv.Close()
-	dir := boundDir(t, srv.URL)
+func TestGitHubUnlinked(t *testing.T) {
+	result, text := githubUnlinked("acme", "crm", "https://whisk.run/o/acme/apps/crm/settings")
+	want := map[string]any{"org": "acme", "app": "crm", "linked": false, "settings_url": "https://whisk.run/o/acme/apps/crm/settings"}
+	if !reflect.DeepEqual(result, want) {
+		t.Errorf("result = %v", result)
+	}
+	wantText := "crm is not linked to GitHub. Its code lives only in Whisk.\n" +
+		"A person links it under GitHub at https://whisk.run/o/acme/apps/crm/settings, or runs whisk github link owner/name while signed in as themselves.\n"
+	if text != wantText {
+		t.Errorf("text = %q", text)
+	}
+}
 
-	r := runRemote(t, dir, srv.URL, nil, "github", "repos")
-	for _, want := range []string{"acme-co (organization)", "acme-co/crm", "private", "crm", "acme-co/site", "public", "settings/installations/7"} {
-		if !strings.Contains(r.Stdout, want) {
-			t.Errorf("github repos lacks %q:\n%s", want, r.Stdout)
+func TestRenderGitHubLink(t *testing.T) {
+	head := "crm is copied to GitHub at acme-co/crm (https://github.com/acme-co/crm).\nStatus: copying both ways\nLast in step: 2026-10-01 09:00\n"
+	header := []string{"BRANCH", "WHISK", "GITHUB", "STATE"}
+	rows := [][]string{{"main", "abc1234", "abc1234", "in step"}, {"feature-x", "def5678", "0123456", "catching up"}, {"spike", "def5678", "-", "refused"}}
+	base := api.GitHubLink{Repo: "acme-co/crm", HTMLURL: "https://github.com/acme-co/crm", Status: "active", SyncedAt: &githubSynced}
+	with := func(l api.GitHubLink, f func(*api.GitHubLink)) api.GitHubLink { f(&l); return l }
+	cases := []struct {
+		name string
+		link api.GitHubLink
+		want tabledText
+	}{
+		{"no branches", base, tabledText{Before: head + "No branches have been compared yet.\n"}},
+		{"never in step", with(base, func(l *api.GitHubLink) { l.SyncedAt = nil }),
+			tabledText{Before: "crm is copied to GitHub at acme-co/crm (https://github.com/acme-co/crm).\nStatus: copying both ways\nLast in step: -\nNo branches have been compared yet.\n"}},
+		{"branches with a refused one", with(base, func(l *api.GitHubLink) { l.Branches = githubBranches() }),
+			tabledText{Before: head, Header: header, Rows: rows, After: "A refused commit was not taken into Whisk; its commit status on GitHub says why. The next commit on that branch is tried.\n"}},
+		{"no refused branch", with(base, func(l *api.GitHubLink) { l.Branches = githubBranches()[:2] }),
+			tabledText{Before: head, Header: header, Rows: rows[:2]}},
+		{"broken", with(base, func(l *api.GitHubLink) {
+			l.Status = "broken"
+			l.Problem = "GitHub no longer lets Whisk reach acme-co/crm."
+		}),
+			tabledText{Before: "crm is copied to GitHub at acme-co/crm (https://github.com/acme-co/crm).\nStatus: broken: GitHub no longer lets Whisk reach acme-co/crm.\nLast in step: 2026-10-01 09:00\n" +
+				"Nothing is copied while the link is broken. A person mends it by linking the repository again.\nNo branches have been compared yet.\n"}},
+	}
+	for _, c := range cases {
+		if got := renderGitHubLink(time.UTC, "crm", c.link); !reflect.DeepEqual(got, c.want) {
+			t.Errorf("%s:\ngot  %+v\nwant %+v", c.name, got, c.want)
 		}
 	}
-	r = runRemote(t, dir, srv.URL, nil, "github", "repos", "--json")
-	ins, _ := r.JSON["installations"].([]any)
-	if r.Code != 0 || len(ins) != 1 || len(ins[0].(map[string]any)["repositories"].([]any)) != 2 {
-		t.Fatalf("github repos json: %+v", r)
+	linked := renderGitHubLinked(time.UTC, "crm", with(base, func(l *api.GitHubLink) { l.Branches = githubBranches()[:1] }))
+	if want := "Linked crm to acme-co/crm. The first copy is under way; whisk github shows how it is going.\n" + head; linked.Before != want || len(linked.Rows) != 1 {
+		t.Errorf("linked = %+v", linked)
 	}
+}
 
-	r = runRemote(t, dir, srv.URL, nil, "github", "sync", "--json")
-	if r.Code != 0 || r.JSON["queued"] != true || st.synced != 1 {
-		t.Fatalf("github sync: %+v", r)
+func TestRenderGitHubOverview(t *testing.T) {
+	header := []string{"REPOSITORY", "VISIBILITY", "LINKED TO"}
+	repos := []apitypes.GitHubRepo{{FullName: "acme-co/crm", Private: true, LinkedApp: "crm"}, {FullName: "acme-co/site"}}
+	cases := []struct {
+		name string
+		ov   api.GitHubOverview
+		want []tabledText
+	}{
+		{"not set up", api.GitHubOverview{}, []tabledText{{Before: "Copying to GitHub is not available on this platform yet.\n"}}},
+		{"no installations", api.GitHubOverview{SetUp: true},
+			[]tabledText{{Before: "Whisk is not installed on any GitHub account for acme. A person runs whisk github install, or installs it from the org's settings in the dashboard.\n"}}},
+		{"installation with repositories", api.GitHubOverview{SetUp: true, Installations: []apitypes.GitHubInstallation{
+			{Account: "acme-co", AccountType: "Organization", SettingsURL: "https://github.com/settings/7", Repositories: repos}}},
+			[]tabledText{{Before: "GitHub account acme-co (organization)\n", Header: header,
+				Rows:  [][]string{{"acme-co/crm", "private", "crm"}, {"acme-co/site", "public", "-"}},
+				After: "Choose which repositories Whisk reaches at https://github.com/settings/7\n"}}},
+		{"problem and no repositories, then a second account", api.GitHubOverview{SetUp: true, Installations: []apitypes.GitHubInstallation{
+			{Account: "ana", Problem: "Whisk's access was suspended."}, {Account: "acme-co", Repositories: repos[1:]}}},
+			[]tabledText{{Before: "GitHub account ana (-)\nProblem: Whisk's access was suspended.\nWhisk reaches no repositories on this account yet.\n"},
+				{Before: "\nGitHub account acme-co (-)\n", Header: header, Rows: [][]string{{"acme-co/site", "public", "-"}}}}},
 	}
+	for _, c := range cases {
+		if got := renderGitHubOverview("acme", c.ov); !reflect.DeepEqual(got, c.want) {
+			t.Errorf("%s:\ngot  %+v\nwant %+v", c.name, got, c.want)
+		}
+	}
+}
 
-	r = runRemote(t, dir, srv.URL, nil, "github", "unlink")
-	if r.Code != 0 || st.unlinked != 1 || !strings.Contains(r.Stdout, "Nothing changed on GitHub or in the app's code") {
-		t.Fatalf("github unlink: %+v", r)
-	}
-	r = runRemote(t, dir, srv.URL, nil, "github", "sync", "--json")
-	if r.Code != 1 || r.JSON["error"].(map[string]any)["code"] != "NOT_FOUND" {
-		t.Fatalf("sync after unlink: %+v", r)
-	}
-
-	r = runRemote(t, dir, srv.URL, nil, "github", "install", "--json")
-	if r.Code != 0 || r.JSON["install_url"] != "https://github.com/apps/whisk/installations/new?state=s1" || st.install["app"] != "crm" {
-		t.Fatalf("github install: %+v body %v", r, st.install)
+func TestOpensBrowser(t *testing.T) {
+	for _, c := range []struct{ noBrowser, terminal, want bool }{{false, true, true}, {true, true, false}, {false, false, false}, {true, false, false}} {
+		if got := opensBrowser(c.noBrowser, c.terminal); got != c.want {
+			t.Errorf("%+v: got %v", c, got)
+		}
 	}
 }
 

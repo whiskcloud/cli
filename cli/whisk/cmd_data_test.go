@@ -1,177 +1,19 @@
 package whisk
 
 import (
-	"encoding/json"
-	"net/http"
-	"net/http/httptest"
+	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
+	"time"
+
+	werrors "github.com/whisk-run/contract/errors"
 
 	"github.com/whisk-run/cli/internal/api"
+	"github.com/whisk-run/cli/internal/output"
 )
-
-type dataState struct {
-	bodies  map[string][]map[string]any
-	deleted []string
-}
-
-func (st *dataState) record(r *http.Request) map[string]any {
-	var body map[string]any
-	_ = json.NewDecoder(r.Body).Decode(&body)
-	key := r.Method + " " + r.URL.Path
-	st.bodies[key] = append(st.bodies[key], body)
-	return body
-}
-
-func dataAPI(t *testing.T, st *dataState) *httptest.Server {
-	st.bodies = map[string][]map[string]any{}
-	mux := http.NewServeMux()
-	auth := func(h http.HandlerFunc) http.HandlerFunc {
-		return func(w http.ResponseWriter, r *http.Request) {
-			if r.Header.Get("Authorization") != "Bearer whsk_agent_test" {
-				writeJSON(w, 401, map[string]any{"error": map[string]any{"code": "AUTH_REQUIRED", "message": "no token", "fix": "login"}})
-				return
-			}
-			if missingKey(r) {
-				t.Errorf("%s %s without Idempotency-Key", r.Method, r.URL.Path)
-			}
-			h(w, r)
-		}
-	}
-	app := "/v1/orgs/acme/apps/crm"
-	mux.HandleFunc("POST "+app+"/db/url", auth(func(w http.ResponseWriter, r *http.Request) {
-		body := st.record(r)
-		env, _ := body["environment"].(string)
-		if env == "" {
-			env = "production"
-		}
-		reachable := "anywhere"
-		if env == "preview:inside" {
-			reachable = "platform"
-		}
-		writeJSON(w, 201, map[string]any{"url": "postgres://whisk_u1:tok@db.whisk.run:6432/app_a1?sslmode=require", "environment": env, "expires_at": "2026-09-16T10:15:00Z", "reachable": reachable})
-	}))
-	mux.HandleFunc("POST "+app+"/db/query", auth(func(w http.ResponseWriter, r *http.Request) {
-		body := st.record(r)
-		deleted := map[string]any{"statements": []any{map[string]any{"command": "DELETE 2", "rows": 2}}, "tables": []any{map[string]any{"table": "public.notes", "inserted": 0, "updated": 0, "deleted": 2}}}
-		switch {
-		case body["confirm"] == "wq_abc":
-			writeJSON(w, 200, map[string]any{"environment": "production", "database": "app_a1", "columns": []any{}, "rows": []any{}, "row_count": 0, "command": "DELETE 2", "effect": deleted,
-				"restore_point": map[string]any{"id": "rp1", "environment": "production", "created_at": "2026-09-16T10:00:00Z", "restorable": true}})
-		case body["confirm"] != nil && body["confirm"] != "":
-			writeJSON(w, 409, map[string]any{"error": map[string]any{"code": "CONFIRM_INVALID", "message": "That code is unknown, used, expired or someone else's.", "fix": "Run the SQL again."}})
-		case strings.HasPrefix(body["sql"].(string), "delete"):
-			writeJSON(w, 409, map[string]any{"error": map[string]any{"code": "CONFIRM_REQUIRED", "message": "Nothing was changed yet. This would delete 2 rows in public.notes in the production database.",
-				"fix": "Run whisk db query --confirm wq_abc.", "details": map[string]any{"code": "wq_abc", "effect": deleted}}})
-		default:
-			writeJSON(w, 200, map[string]any{"environment": "production", "database": "app_a1", "columns": []any{"id", "body"}, "rows": []any{[]any{"1", "hello"}, []any{"2", nil}},
-				"row_count": 2, "command": "SELECT 2", "effect": map[string]any{"statements": []any{map[string]any{"command": "SELECT 2", "rows": 2}}, "tables": []any{}}})
-		}
-	}))
-	mux.HandleFunc("POST "+app+"/db/schema", auth(func(w http.ResponseWriter, r *http.Request) {
-		st.record(r)
-		writeJSON(w, 200, map[string]any{"environment": "production", "database": "app_a1", "postgres": "17.11", "tables": []any{map[string]any{"schema": "public", "name": "notes", "kind": "table", "rows_estimate": 2,
-			"columns":     []any{map[string]any{"name": "id", "type": "integer", "nullable": false, "default": "nextval('notes_id_seq'::regclass)"}, map[string]any{"name": "body", "type": "text", "nullable": true, "default": nil}},
-			"constraints": []any{map[string]any{"name": "notes_pkey", "kind": "primary_key", "definition": "PRIMARY KEY (id)"}}}}})
-	}))
-	mux.HandleFunc("POST "+app+"/db/snapshot", auth(func(w http.ResponseWriter, r *http.Request) {
-		st.record(r)
-		writeJSON(w, 201, map[string]any{"id": "snap1", "environment": "production", "lsn": "0/16B6C50", "created_at": "2026-09-16T10:00:00Z", "restorable": true, "restore_days": 7})
-	}))
-	mux.HandleFunc("POST "+app+"/restore", auth(func(w http.ResponseWriter, r *http.Request) {
-		body := st.record(r)
-		if before, _ := body["before"].(string); before != "" {
-			if before != "d1" || (body["at"] != nil && body["at"] != "0001-01-01T00:00:00Z") {
-				t.Errorf("restore before %v at %v", before, body["at"])
-			}
-			writeJSON(w, 202, map[string]any{"id": "r2", "environment": "production", "at": "2026-09-07T14:12:58Z", "before": "d1", "swap": body["swap"], "status": "queued", "target_database": "app_a1_restore_20260907141258", "created_at": "2026-09-16T10:00:00Z"})
-			return
-		}
-		if body["at"] != "2026-09-07T14:13:00Z" {
-			t.Errorf("restore at %v", body["at"])
-		}
-		if body["at"] == "2026-09-07T14:13:00Z" && body["swap"] == true {
-			writeJSON(w, 402, map[string]any{"error": map[string]any{"code": "RESTORE_NOT_AVAILABLE", "message": "Self-service restore is not included in the Free plan.", "fix": "Upgrade.", "details": map[string]any{"plan": "free"}}})
-			return
-		}
-		writeJSON(w, 202, map[string]any{"id": "r1", "environment": "production", "at": "2026-09-07T14:13:00Z", "swap": false, "status": "queued", "target_database": "app_a1_restore_20260907141300", "created_at": "2026-09-16T10:00:00Z"})
-	}))
-
-	customers := []map[string]any{
-		{"id": "c1", "email": "pat@customer.example", "name": "Pat", "status": "active", "created_at": "2026-09-10T00:00:00Z"},
-		{"id": "c2", "email": "sam@customer.example", "status": "blocked", "created_at": "2026-09-11T00:00:00Z"},
-	}
-	mux.HandleFunc("GET "+app+"/customers", auth(func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, 200, map[string]any{"items": customers, "signup": false})
-	}))
-	mux.HandleFunc("POST "+app+"/customers", auth(func(w http.ResponseWriter, r *http.Request) {
-		body := st.record(r)
-		writeJSON(w, 201, map[string]any{"id": "c3", "email": body["email"], "name": body["name"], "status": "invited", "invite_url": "https://crm--acme.whisk.page/.whisk/invite/abc", "created_at": "2026-09-16T00:00:00Z"})
-	}))
-	mux.HandleFunc("PATCH "+app+"/customers/{id}", auth(func(w http.ResponseWriter, r *http.Request) {
-		body := st.record(r)
-		writeJSON(w, 200, map[string]any{"id": r.PathValue("id"), "email": "pat@customer.example", "status": body["status"], "created_at": "2026-09-10T00:00:00Z"})
-	}))
-	mux.HandleFunc("DELETE "+app+"/customers/{id}", auth(func(w http.ResponseWriter, r *http.Request) {
-		st.deleted = append(st.deleted, r.URL.Path)
-		w.WriteHeader(204)
-	}))
-
-	mux.HandleFunc("GET /v1/orgs/acme/tokens", auth(func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, 200, map[string]any{"items": []map[string]any{{"id": "t1", "kind": "agent", "label": "claude on laptop", "scopes": []string{"org:01J", "deploy"}, "last_used_at": "2026-09-16T09:00:00Z", "expires_at": "2026-10-16T09:00:00Z", "created_at": "2026-09-01T00:00:00Z"}}})
-	}))
-	mux.HandleFunc("POST /v1/orgs/acme/tokens", auth(func(w http.ResponseWriter, r *http.Request) {
-		body := st.record(r)
-		writeJSON(w, 201, map[string]any{"token": map[string]any{"id": "t2", "kind": "agent", "label": body["label"], "scopes": body["scopes"], "created_at": "2026-09-16T00:00:00Z"}, "value": "whsk_agent_ONCE"})
-	}))
-	mux.HandleFunc("DELETE /v1/orgs/acme/tokens/{id}", auth(func(w http.ResponseWriter, r *http.Request) {
-		st.deleted = append(st.deleted, r.URL.Path)
-		w.WriteHeader(204)
-	}))
-
-	run := map[string]any{"id": "run1", "function": "nightly", "status": "parked", "steps": []string{"fetch"}, "started_at": "2026-09-16T06:00:00Z"}
-	mux.HandleFunc("GET "+app+"/runs", auth(func(w http.ResponseWriter, r *http.Request) {
-		q := r.URL.Query()
-		if q.Get("function") != "nightly" || q.Get("status") != "parked" || q.Get("since") == "" {
-			t.Errorf("runs query %s", r.URL.RawQuery)
-		}
-		writeJSON(w, 200, map[string]any{"items": []map[string]any{run}, "next_cursor": ""})
-	}))
-	mux.HandleFunc("POST "+app+"/runs/run1/replay", auth(func(w http.ResponseWriter, r *http.Request) {
-		st.record(r)
-		writeJSON(w, 202, map[string]any{"id": "run2", "function": "nightly", "status": "running", "steps": []string{}})
-	}))
-	mux.HandleFunc("POST "+app+"/cron/{function}/run", auth(func(w http.ResponseWriter, r *http.Request) {
-		st.record(r)
-		switch r.PathValue("function") {
-		case "nightly":
-			writeJSON(w, 202, map[string]any{"id": "run3", "function": "nightly", "status": "queued", "trigger": "cron", "manual": true, "steps": []string{}})
-		case "slow":
-			writeJSON(w, 202, map[string]any{"function": "slow", "status": "queued", "trigger": "cron", "manual": true, "steps": []string{}, "event_id": "evt9"})
-		case "canary-event":
-			writeJSON(w, 400, map[string]any{"error": map[string]any{"code": "INVALID_REQUEST", "message": "canary-event runs on the event canary.event, not on a schedule.", "fix": "Start it by sending its event: whisk events send canary.event --data '{...}'."}})
-		case "fresh":
-			writeJSON(w, 409, map[string]any{"error": map[string]any{"code": "FUNCTION_NOT_LIVE", "message": "fresh cannot run yet: no deploy of crm has gone live.", "fix": "Push with whisk deploy and wait for it to go live, then run whisk cron run fresh again.", "details": map[string]any{"reason": "not_deployed"}}})
-		default:
-			writeJSON(w, 404, map[string]any{"error": map[string]any{"code": "NOT_FOUND", "message": "crm declares no function named " + r.PathValue("function") + ".", "fix": "Run whisk cron list."}})
-		}
-	}))
-	mux.HandleFunc("GET "+app+"/runs/run3", auth(func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, 200, map[string]any{"id": "run3", "function": "nightly", "status": "completed", "trigger": "cron", "manual": true, "steps": []string{"count-notes", "record-summary"}})
-	}))
-	mux.HandleFunc("POST "+app+"/runs/run1/cancel", auth(func(w http.ResponseWriter, r *http.Request) {
-		st.record(r)
-		writeJSON(w, 200, map[string]any{"id": "run1", "function": "nightly", "status": "cancelled", "steps": []string{"fetch"}})
-	}))
-
-	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-		t.Errorf("unexpected %s %s", r.Method, r.URL.Path)
-		writeJSON(w, 404, map[string]any{"error": map[string]any{"code": "NOT_FOUND", "message": r.URL.Path, "fix": "check the path"}})
-	})
-	return httptest.NewServer(mux)
-}
 
 func errCode(r result) string {
 	e, _ := r.JSON["error"].(map[string]any)
@@ -179,259 +21,323 @@ func errCode(r result) string {
 	return code
 }
 
-func TestDBAndRestore(t *testing.T) {
-	st := &dataState{}
-	srv := dataAPI(t, st)
-	defer srv.Close()
-	dir := boundDir(t, srv.URL)
-
-	r := runRemote(t, dir, srv.URL, nil, "db", "url", "--json")
-	if r.Code != 0 || !strings.HasPrefix(r.JSON["url"].(string), "postgres://") || r.JSON["environment"] != "production" {
-		t.Fatalf("db url: %+v", r)
+func TestDbUrlGate(t *testing.T) {
+	expires := time.Date(2026, 9, 7, 14, 28, 0, 0, time.UTC)
+	public := api.DBURL{URL: "postgres://x", Environment: "production", Reachable: "public", ExpiresAt: expires}
+	inside := api.DBURL{URL: "postgres://y", Environment: "preview:inside", Reachable: "platform", ExpiresAt: expires}
+	cases := []struct {
+		name    string
+		private bool
+		u       api.DBURL
+		refused bool
+	}{
+		{"public", false, public, false},
+		{"inside the platform", false, inside, true},
+		{"inside with --private", true, inside, false},
+		{"public with --private", true, public, false},
 	}
-	r = runRemote(t, dir, srv.URL, nil, "db", "url", "--env", "preview:feature-x")
-	if r.Code != 0 || !strings.HasPrefix(strings.TrimSpace(r.Stdout), "postgres://") || !strings.Contains(r.Stderr, "audited") {
-		t.Fatalf("db url human: %+v", r)
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			e := dbUrlGate(c.private, c.u)
+			if c.refused != (e != nil) || e != nil && (e.Code != "DB_URL_PRIVATE" || e.Details["environment"] != "preview:inside" || !strings.Contains(e.Fix, "whisk db query")) {
+				t.Errorf("dbUrlGate = %+v", e)
+			}
+		})
 	}
-	if got := st.bodies["POST /v1/orgs/acme/apps/crm/db/url"][1]["environment"]; got != "preview:feature-x" {
-		t.Fatalf("environment sent: %v", got)
+	if got := dbUrlResult("acme", "crm", inside); got["reachable"] != "platform" || got["expires_at"] != "2026-09-07T14:28:00Z" || got["url"] != "postgres://y" {
+		t.Errorf("result %v", got)
 	}
-
-	r = runRemote(t, dir, srv.URL, nil, "db", "snapshot", "--json")
-	if r.Code != 0 || r.JSON["snapshot"].(map[string]any)["id"] != "snap1" {
-		t.Fatalf("db snapshot: %+v", r)
-	}
-	r = runRemote(t, dir, srv.URL, nil, "db", "snapshot")
-	if r.Code != 0 || !strings.Contains(r.Stdout, "whisk restore --at 2026-09-16T10:00:00Z") {
-		t.Fatalf("db snapshot human: %+v", r)
-	}
-
-	r = runRemote(t, dir, srv.URL, nil, "db", "url", "--env", "preview:inside", "--json")
-	if r.Code != 1 || errCode(r) != "DB_URL_PRIVATE" {
-		t.Fatalf("db url inside the platform: %+v", r)
-	}
-	r = runRemote(t, dir, srv.URL, nil, "db", "url", "--env", "preview:inside", "--private", "--json")
-	if r.Code != 0 || r.JSON["reachable"] != "platform" {
-		t.Fatalf("db url --private: %+v", r)
-	}
-
-	r = runRemote(t, dir, srv.URL, nil, "db", "query", "select id, body from notes", "--json")
-	if r.Code != 0 || r.JSON["row_count"] != float64(2) || r.JSON["rows"].([]any)[1].([]any)[1] != nil {
-		t.Fatalf("db query: %+v", r)
-	}
-	if got := st.bodies["POST /v1/orgs/acme/apps/crm/db/query"][0]; got["sql"] != "select id, body from notes" || got["limit"] != float64(1000) {
-		t.Fatalf("db query sent: %v", got)
-	}
-	r = runRemote(t, dir, srv.URL, nil, "db", "query", "select id, body from notes")
-	if r.Code != 0 || !strings.Contains(r.Stdout, "hello") || !strings.Contains(r.Stdout, "null") || !strings.Contains(r.Stdout, "(2 rows)") {
-		t.Fatalf("db query human: %+v", r)
-	}
-	if err := os.WriteFile(filepath.Join(dir, "look.sql"), []byte("select 1;\nselect id, body from notes;"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	r = runRemote(t, dir, srv.URL, nil, "db", "query", "--file", "look.sql", "--json")
-	if got := st.bodies["POST /v1/orgs/acme/apps/crm/db/query"][2]["sql"]; r.Code != 0 || got != "select 1;\nselect id, body from notes;" {
-		t.Fatalf("db query --file: %+v sent %v", r, got)
-	}
-	r = runRemote(t, dir, srv.URL, nil, "db", "query", "--json")
-	if r.Code != 1 || errCode(r) != "INVALID_REQUEST" {
-		t.Fatalf("db query without sql: %+v", r)
-	}
-	r = runRemote(t, dir, srv.URL, nil, "db", "query", "delete from notes", "--json")
-	if r.Code != 1 || errCode(r) != "CONFIRM_REQUIRED" || r.JSON["error"].(map[string]any)["details"].(map[string]any)["code"] != "wq_abc" {
-		t.Fatalf("db query destructive: %+v", r)
-	}
-	r = runRemote(t, dir, srv.URL, nil, "db", "query", "--confirm", "wq_abc")
-	if r.Code != 0 || !strings.Contains(r.Stdout, "DELETE 2") || !strings.Contains(r.Stdout, "whisk restore --at 2026-09-16T10:00:00Z") {
-		t.Fatalf("db query --confirm: %+v", r)
-	}
-	r = runRemote(t, dir, srv.URL, nil, "db", "query", "--confirm", "wq_abc", "select 1", "--json")
-	if r.Code != 1 || errCode(r) != "INVALID_REQUEST" {
-		t.Fatalf("db query --confirm with sql: %+v", r)
-	}
-
-	r = runRemote(t, dir, srv.URL, nil, "db", "schema", "--json")
-	if r.Code != 0 || r.JSON["tables"].([]any)[0].(map[string]any)["name"] != "notes" || r.JSON["postgres"] != "17.11" {
-		t.Fatalf("db schema: %+v", r)
-	}
-	r = runRemote(t, dir, srv.URL, nil, "db", "schema")
-	if r.Code != 0 || !strings.Contains(r.Stdout, "PostgreSQL 17.11") || !strings.Contains(r.Stdout, "public.notes (about 2 rows)") || !strings.Contains(r.Stdout, "id integer not null") || !strings.Contains(r.Stdout, "PRIMARY KEY (id)") {
-		t.Fatalf("db schema human: %+v", r)
-	}
-
-	r = runRemoteIn(t, "select id,\n body from notes;\ndelete from notes;\nno\ndelete from notes;\nyes\n", dir, srv.URL, "db", "shell")
-	if r.Code != 0 || strings.Count(r.Stdout, "hello") != 1 || !strings.Contains(r.Stderr, "Not run; nothing was changed.") || !strings.Contains(r.Stdout, "DELETE 2") {
-		t.Fatalf("db shell: %+v", r)
-	}
-
-	r = runRemote(t, dir, srv.URL, nil, "restore", "--json")
-	if r.Code != 1 || errCode(r) != "INVALID_REQUEST" {
-		t.Fatalf("restore without --at: %+v", r)
-	}
-	r = runRemote(t, dir, srv.URL, nil, "restore", "--at", "yesterday-ish", "--json")
-	if r.Code != 1 || errCode(r) != "INVALID_REQUEST" {
-		t.Fatalf("restore with a bad time: %+v", r)
-	}
-	r = runRemote(t, dir, srv.URL, nil, "restore", "--at", "2026-09-07T14:13:00Z", "--json")
-	if r.Code != 0 || r.JSON["restore"].(map[string]any)["target_database"] != "app_a1_restore_20260907141300" {
-		t.Fatalf("restore: %+v", r)
-	}
-	if body := st.bodies["POST /v1/orgs/acme/apps/crm/restore"][0]; body["swap"] != false {
-		t.Fatalf("restore body %v", body)
-	}
-	r = runRemote(t, dir, srv.URL, nil, "restore", "--at", "2026-09-07T14:13:00Z", "--swap", "--json")
-	if r.Code != 1 || errCode(r) != "RESTORE_NOT_AVAILABLE" {
-		t.Fatalf("restore on a plan without it: %+v", r)
-	}
-
-	sent := len(st.bodies["POST /v1/orgs/acme/apps/crm/restore"])
-	r = runRemote(t, dir, srv.URL, nil, "restore", "--at", "2026-09-07T14:13:00Z", "--before", "d1", "--json")
-	if r.Code != 1 || errCode(r) != "INVALID_REQUEST" || len(st.bodies["POST /v1/orgs/acme/apps/crm/restore"]) != sent {
-		t.Fatalf("restore with both --at and --before: %+v", r)
-	}
-	r = runRemote(t, dir, srv.URL, nil, "restore", "--before", "d1", "--swap")
-	if r.Code != 0 || !strings.Contains(r.Stdout, "to before deploy d1 (2026-09-07T14:12:58Z)") || !strings.Contains(r.Stdout, "app_a1_restore_20260907141258") {
-		t.Fatalf("restore before a deploy: %+v", r)
-	}
-	if bodies := st.bodies["POST /v1/orgs/acme/apps/crm/restore"]; len(bodies) != sent+1 || bodies[sent]["before"] != "d1" || bodies[sent]["swap"] != true {
-		t.Fatalf("restore before a deploy sent %v", bodies[sent:])
+	if got := dbUrlValidLine(public, time.UTC); got != "valid until 2026-09-07 14:28; every use of this string is audited" {
+		t.Errorf("valid line %q", got)
 	}
 }
 
-func TestCustomers(t *testing.T) {
-	st := &dataState{}
-	srv := dataAPI(t, st)
-	defer srv.Close()
-	dir := boundDir(t, srv.URL)
-
-	r := runRemote(t, dir, srv.URL, nil, "customers", "list", "--json")
-	if r.Code != 0 || len(r.JSON["customers"].([]any)) != 2 || r.JSON["signup"] != false {
-		t.Fatalf("customers list: %+v", r)
+func TestSnapshotLines(t *testing.T) {
+	made := time.Date(2026, 9, 16, 10, 0, 0, 0, time.UTC)
+	got := snapshotLines(api.Snapshot{ID: "snap1", CreatedAt: made, Environment: "production", Restorable: true})
+	if len(got) != 2 || got[0] != "Restore point snap1 recorded at 2026-09-16T10:00:00Z (production)." || got[1] != "Return to it with: whisk restore --at 2026-09-16T10:00:00Z" {
+		t.Errorf("restorable %q", got)
 	}
-	r = runRemote(t, dir, srv.URL, nil, "customers", "list")
-	if r.Code != 0 || !strings.Contains(r.Stdout, "pat@customer.example") || !strings.Contains(r.Stdout, "Invitation only") {
-		t.Fatalf("customers list human: %+v", r)
-	}
-	r = runRemote(t, dir, srv.URL, nil, "customers", "invite", "new@customer.example", "--name", "New", "--json")
-	if r.Code != 0 || r.JSON["invite_url"] != "https://crm--acme.whisk.page/.whisk/invite/abc" {
-		t.Fatalf("customers invite: %+v", r)
-	}
-	if body := st.bodies["POST /v1/orgs/acme/apps/crm/customers"][0]; body["email"] != "new@customer.example" || body["name"] != "New" {
-		t.Fatalf("invite body %v", body)
-	}
-	r = runRemote(t, dir, srv.URL, nil, "customers", "block", "PAT@customer.example", "--json")
-	if r.Code != 0 || r.JSON["customer"].(map[string]any)["status"] != "blocked" {
-		t.Fatalf("customers block: %+v", r)
-	}
-	if body := st.bodies["PATCH /v1/orgs/acme/apps/crm/customers/c1"][0]; body["status"] != "blocked" {
-		t.Fatalf("block body %v", body)
-	}
-	r = runRemote(t, dir, srv.URL, nil, "customers", "unblock", "sam@customer.example", "--json")
-	if r.Code != 0 || st.bodies["PATCH /v1/orgs/acme/apps/crm/customers/c2"][0]["status"] != "active" {
-		t.Fatalf("customers unblock: %+v", r)
-	}
-	r = runRemote(t, dir, srv.URL, nil, "customers", "remove", "sam@customer.example", "--json")
-	if r.Code != 0 || r.JSON["removed"] != true || st.deleted[len(st.deleted)-1] != "/v1/orgs/acme/apps/crm/customers/c2" {
-		t.Fatalf("customers remove: %+v %v", r, st.deleted)
-	}
-	r = runRemote(t, dir, srv.URL, nil, "customers", "remove", "nobody@customer.example", "--json")
-	if r.Code != 1 || errCode(r) != "NOT_FOUND" {
-		t.Fatalf("customers remove unknown: %+v", r)
+	if got := snapshotLines(api.Snapshot{ID: "snap2", CreatedAt: made}); !strings.Contains(got[1], "no self-service restore") {
+		t.Errorf("not restorable %q", got)
 	}
 }
 
-func TestTokensRuns(t *testing.T) {
-	st := &dataState{}
-	srv := dataAPI(t, st)
-	defer srv.Close()
-	dir := boundDir(t, srv.URL)
-
-	r := runRemote(t, dir, srv.URL, nil, "tokens", "list", "--json")
-	if r.Code != 0 || len(r.JSON["tokens"].([]any)) != 1 {
-		t.Fatalf("tokens list: %+v", r)
+func TestQuerySource(t *testing.T) {
+	cases := []struct {
+		name string
+		args []string
+		file string
+		want querySource
+	}{
+		{"an argument", []string{"select 1"}, "", querySource{Arg: "select 1"}},
+		{"stdin", []string{"-"}, "", querySource{FromStdin: true}},
+		{"a file", nil, "look.sql", querySource{FromFile: true}},
+		{"nothing", nil, "", querySource{}},
+		{"both", []string{"select 1"}, "look.sql", querySource{}},
 	}
-	r = runRemote(t, dir, srv.URL, nil, "tokens", "list")
-	if r.Code != 0 || !strings.Contains(r.Stdout, "claude on laptop") || strings.Contains(r.Stdout, "whsk_") {
-		t.Fatalf("tokens list human: %+v", r)
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			got := querySourceOf(c.args, c.file)
+			if c.name == "both" {
+				if got.Refused == nil || got.Refused.Code != "INVALID_REQUEST" {
+					t.Errorf("both: %+v", got)
+				}
+				return
+			}
+			if got != c.want {
+				t.Errorf("querySourceOf = %+v, want %+v", got, c.want)
+			}
+		})
 	}
-	r = runRemote(t, dir, srv.URL, nil, "tokens", "revoke", "t1", "--json")
-	if r.Code != 0 || r.JSON["revoked"] != true || st.deleted[0] != "/v1/orgs/acme/tokens/t1" {
-		t.Fatalf("tokens revoke: %+v", r)
-	}
-	r = runRemote(t, dir, srv.URL, nil, "agent-token", "create", "--json")
-	if r.Code != 1 || errCode(r) != "INVALID_REQUEST" {
-		t.Fatalf("agent-token without a label: %+v", r)
-	}
-	r = runRemote(t, dir, srv.URL, nil, "agent-token", "create", "--label", "github actions", "--scopes", "deploy,secrets:declare", "--json")
-	if r.Code != 0 || r.JSON["value"] != "whsk_agent_ONCE" || r.JSON["token"].(map[string]any)["id"] != "t2" {
-		t.Fatalf("agent-token create: %+v", r)
-	}
-	if body := st.bodies["POST /v1/orgs/acme/tokens"][0]; body["label"] != "github actions" || len(body["scopes"].([]any)) != 2 {
-		t.Fatalf("agent-token body %v", body)
-	}
-
-	r = runRemote(t, dir, srv.URL, nil, "runs", "list", "--function", "nightly", "--status", "parked", "--since", "6h", "--json")
-	if r.Code != 0 || len(r.JSON["runs"].([]any)) != 1 {
-		t.Fatalf("runs list: %+v", r)
-	}
-	r = runRemote(t, dir, srv.URL, nil, "runs", "list", "nightly", "--status", "parked", "--since", "6h", "--json")
-	if r.Code != 0 || len(r.JSON["runs"].([]any)) != 1 {
-		t.Fatalf("runs list <function>: %+v", r)
-	}
-	r = runRemote(t, dir, srv.URL, nil, "runs", "list", "nightly", "--function", "other", "--json")
-	if r.Code != 1 || errCode(r) != "INVALID_REQUEST" {
-		t.Fatalf("runs list with two functions: %+v", r)
-	}
-	r = runRemote(t, dir, srv.URL, nil, "runs", "replay", "run1", "--json")
-	if r.Code != 0 || r.JSON["run"].(map[string]any)["id"] != "run2" || r.JSON["replayed"] != "run1" {
-		t.Fatalf("runs replay: %+v", r)
-	}
-	r = runRemote(t, dir, srv.URL, nil, "runs", "cancel", "run1")
-	if r.Code != 0 || !strings.Contains(r.Stdout, "Cancelled run1 (cancelled)") {
-		t.Fatalf("runs cancel: %+v", r)
-	}
-
-}
-
-func TestCronRun(t *testing.T) {
-	st := &dataState{}
-	srv := dataAPI(t, st)
-	defer srv.Close()
-	dir := boundDir(t, srv.URL)
-
-	r := runRemote(t, dir, srv.URL, nil, "cron", "run", "nightly", "--json")
-	run, _ := r.JSON["run"].(map[string]any)
-	if r.Code != 0 || run["id"] != "run3" || run["trigger"] != "cron" || run["manual"] != true || r.JSON["function"] != "nightly" || r.JSON["app"] != "crm" {
-		t.Fatalf("cron run: %+v", r)
-	}
-	if len(st.bodies["POST /v1/orgs/acme/apps/crm/cron/nightly/run"]) != 1 {
-		t.Fatalf("cron run calls: %v", st.bodies)
-	}
-	r = runRemote(t, dir, srv.URL, nil, "cron", "run", "nightly")
-	if r.Code != 0 || !strings.Contains(r.Stdout, "Started nightly as run3 (queued)") || !strings.Contains(r.Stdout, "whisk runs show run3") {
-		t.Fatalf("cron run human: %+v", r)
-	}
-	r = runRemote(t, dir, srv.URL, nil, "cron", "run", "slow")
-	if r.Code != 0 || !strings.Contains(r.Stdout, "by its event evt9") || !strings.Contains(r.Stdout, "whisk runs list --event evt9") {
-		t.Fatalf("cron run the engine has not listed yet: %+v", r)
-	}
-	r = runRemote(t, dir, srv.URL, nil, "runs", "show", "run3")
-	if r.Code != 0 || !strings.Contains(r.Stdout, "started: by hand (whisk cron run)") {
-		t.Fatalf("runs show of a manual run: %+v", r)
-	}
-	for _, tc := range []struct{ function, code string }{
-		{"canary-event", "INVALID_REQUEST"},
-		{"fresh", "FUNCTION_NOT_LIVE"},
-		{"nope", "NOT_FOUND"},
+	for _, c := range []struct {
+		name         string
+		confirm, sql string
+		refused      bool
+	}{
+		{"sql alone", "", "select 1", false},
+		{"confirm alone", "wq_abc", "", false},
+		{"confirm with sql", "wq_abc", "select 1", true},
+		{"neither", "", "", true},
 	} {
-		r = runRemote(t, dir, srv.URL, nil, "cron", "run", tc.function, "--json")
-		if r.Code != 1 || errCode(r) != tc.code {
-			t.Errorf("cron run %s: %+v", tc.function, r)
+		if e := queryRefusal(c.confirm, c.sql); c.refused != (e != nil) || e != nil && e.Code != "INVALID_REQUEST" {
+			t.Errorf("%s: queryRefusal = %+v", c.name, e)
 		}
 	}
-	r = runRemote(t, dir, srv.URL, nil, "cron", "run", "--json")
-	if r.Code == 0 {
-		t.Fatalf("cron run with no function: %+v", r)
+	if queryFilePath("/work", "look.sql") != filepath.Join("/work", "look.sql") || queryFilePath("/work", "/abs/look.sql") != "/abs/look.sql" {
+		t.Error("queryFilePath")
+	}
+	if e := queryFileError("look.sql", os.ErrNotExist); e.Code != "INVALID_REQUEST" || e.Details["file"] != "look.sql" {
+		t.Errorf("queryFileError %+v", e)
+	}
+}
+
+func TestShellStatements(t *testing.T) {
+	lines := []string{"select id,", " body from notes;", "delete from notes;", "  select 1  ; ", "select 2"}
+	var ran []string
+	buf := ""
+	for _, l := range lines {
+		var sql string
+		buf, sql = shellStep(buf, l)
+		if sql != "" {
+			ran = append(ran, sql)
+		}
+	}
+	want := []string{"select id,\n body from notes;\n", "delete from notes;\n", "  select 1  ; \n"}
+	if !slices.Equal(ran, want) || buf != "select 2\n" {
+		t.Errorf("ran %q, pending %q", ran, buf)
+	}
+	if shellPrompt("production", "") != "production=> " || shellPrompt("production", "select\n") != "production-> " {
+		t.Error("prompts")
+	}
+	if shellEnvName("") != "production" || shellEnvName("preview:x") != "preview:x" {
+		t.Error("shellEnvName")
+	}
+	for _, c := range []struct {
+		answered bool
+		text     string
+		want     bool
+	}{{true, "yes", true}, {true, " YES ", true}, {true, "no", false}, {true, "", false}, {false, "yes", false}} {
+		if got := confirmAnswer(c.answered, c.text); got != c.want {
+			t.Errorf("confirmAnswer(%v, %q) = %v", c.answered, c.text, got)
+		}
+	}
+	code, message, ok := confirmCodeOf(&api.Error{Code: "CONFIRM_REQUIRED", Message: "This deletes 2 rows.", Details: map[string]any{"code": "wq_abc"}})
+	if !ok || code != "wq_abc" || message != "This deletes 2 rows." {
+		t.Errorf("confirmCodeOf = %q %q %v", code, message, ok)
+	}
+	if _, _, ok := confirmCodeOf(&api.Error{Code: "INVALID_REQUEST"}); ok {
+		t.Error("another error code asks for no confirmation")
+	}
+	if _, _, ok := confirmCodeOf(nil); ok {
+		t.Error("no error asks for no confirmation")
+	}
+}
+
+func TestRestoreText(t *testing.T) {
+	at := time.Date(2026, 9, 7, 14, 13, 0, 0, time.UTC)
+	cases := []struct {
+		name    string
+		atFlag  string
+		before  string
+		want    time.Time
+		wantErr bool
+	}{
+		{"neither", "", "", time.Time{}, true},
+		{"both", "2026-09-07T14:13:00Z", "d1", time.Time{}, true},
+		{"a bad time", "yesterday-ish", "", time.Time{}, true},
+		{"a time", "2026-09-07T14:13:00Z", "", at, false},
+		{"before a deploy", "", "d1", time.Time{}, false},
+		{"a duration ago", "2h", "", at.Add(-2 * time.Hour), false},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			got, err := restoreTo(c.atFlag, c.before, at)
+			var e *output.Error
+			if c.wantErr != (err != nil) || err != nil && (!errors.As(err, &e) || e.Code != "INVALID_REQUEST") || !got.Equal(c.want) {
+				t.Errorf("restoreTo = %v, %v", got, err)
+			}
+		})
+	}
+	kept := time.Date(2026, 10, 7, 14, 13, 0, 0, time.UTC)
+	discarded := time.Date(2026, 9, 8, 0, 0, 0, 0, time.UTC)
+	lines := []struct {
+		name string
+		r    api.Restore
+		src  string
+		text string
+	}{
+		{"at a time", api.Restore{ID: "r1", Status: "done", Environment: "production", At: &at, TargetDatabase: "app_a1_restore_20260907141300", KeptUntil: &kept},
+			"to 2026-09-07T14:13:00Z", "Restore r1 done: production to 2026-09-07T14:13:00Z into app_a1_restore_20260907141300.\nThe live database is untouched. Inspect the restored one with whisk db query --database <name>, then run again with --swap to switch to it, or drop it with whisk restore discard r1.\nThe copy is dropped on its own at 2026-10-07T14:13:00Z.\n"},
+		{"before a deploy, swapped", api.Restore{ID: "r2", Status: "done", Environment: "production", At: &at, Before: "d1", Swap: true},
+			"to before deploy d1 (2026-09-07T14:13:00Z)", "Restore r2 done: production to before deploy d1 (2026-09-07T14:13:00Z).\nThe restored database is the live one; the previous one is kept for 7 days.\n"},
+		{"swap pending", api.Restore{ID: "r3", Status: "running", Environment: "production", At: &at, Swap: true},
+			"to 2026-09-07T14:13:00Z", "Restore r3 running: production to 2026-09-07T14:13:00Z.\nThe restored database becomes the live one when the restore finishes; the previous one is kept for 7 days.\n"},
+		{"discarded", api.Restore{ID: "r4", Status: "done", Environment: "production", At: &at, DiscardedAt: &discarded},
+			"to 2026-09-07T14:13:00Z", "Restore r4 done: production to 2026-09-07T14:13:00Z.\nIts copy was discarded at 2026-09-08T00:00:00Z.\n"},
+		{"an import", api.Restore{ID: "r5", Status: "done", Environment: "production", Import: "imp1", Swap: true},
+			"from import imp1", "Restore r5 done: production from import imp1.\nThe restored database is the live one; the previous one is kept for 7 days.\n"},
+		{"no point named", api.Restore{ID: "r6", Status: "queued", Environment: "production", Swap: true},
+			"to a point it does not name", "Restore r6 queued: production to a point it does not name.\nThe restored database becomes the live one when the restore finishes; the previous one is kept for 7 days.\n"},
+	}
+	for _, c := range lines {
+		t.Run(c.name, func(t *testing.T) {
+			var b strings.Builder
+			printRestore(&b, c.r)
+			if restoreSource(c.r) != c.src || b.String() != c.text {
+				t.Errorf("source %q, text %q", restoreSource(c.r), b.String())
+			}
+		})
+	}
+	if row := restoreRow(lines[4].r); row != "r5  done     production from import imp1" {
+		t.Errorf("row %q", row)
+	}
+}
+
+func TestFindCustomer(t *testing.T) {
+	list := []api.Customer{{ID: "c1", Email: "pat@customer.example"}, {ID: "c2", Email: "sam@customer.example"}}
+	cases := []struct {
+		email string
+		want  string
+	}{
+		{"pat@customer.example", "c1"},
+		{"PAT@customer.example", "c1"},
+		{"  sam@customer.example ", "c2"},
+		{"nobody@customer.example", ""},
+		{"", ""},
+	}
+	for _, c := range cases {
+		got, found := findCustomer(list, c.email)
+		if got.ID != c.want || found != (c.want != "") {
+			t.Errorf("findCustomer(%q) = %+v, %v", c.email, got, found)
+		}
+	}
+}
+
+func TestRunsFilterAndText(t *testing.T) {
+	cases := []struct {
+		name string
+		args []string
+		flag string
+		want string
+		bad  bool
+	}{
+		{"argument only", []string{"nightly"}, "", "nightly", false},
+		{"flag only", nil, "nightly", "nightly", false},
+		{"the same twice", []string{"nightly"}, "nightly", "nightly", false},
+		{"two different", []string{"nightly"}, "other", "", true},
+		{"neither", nil, "", "", false},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			got, e := runsFilter(c.args, c.flag)
+			if got != c.want || c.bad != (e != nil) || e != nil && e.Code != "INVALID_REQUEST" {
+				t.Errorf("runsFilter = %q, %+v", got, e)
+			}
+		})
+	}
+	since := time.Date(2026, 9, 7, 8, 0, 0, 0, time.UTC)
+	f, err := runFilterOf("nightly", "parked", "6h", since, nil)
+	if err != nil || f.Function != "nightly" || f.Status != "parked" || !f.Since.Equal(since) {
+		t.Errorf("filter %+v, %v", f, err)
+	}
+	if f, err := runFilterOf("", "", "", time.Time{}, errors.New("empty")); err != nil || !f.Since.IsZero() {
+		t.Errorf("no --since: %+v, %v", f, err)
+	}
+	if _, err := runFilterOf("", "", "soon", time.Time{}, errors.New("bad")); err == nil {
+		t.Error("a bad --since is refused")
+	}
+	runs := []api.Run{{ID: "a", Function: "nightly"}, {ID: "b", Function: "other"}}
+	if got := runsOfFunction(runs, "nightly"); len(got) != 1 || got[0].ID != "a" {
+		t.Errorf("runsOfFunction %v", got)
+	}
+	if got := runsOfFunction(runs, ""); len(got) != 2 {
+		t.Errorf("all runs %v", got)
+	}
+	if got := runsResult("acme", "crm", "evt1", runs); got["event"] != "evt1" || got["org"] != "acme" {
+		t.Errorf("result %v", got)
+	}
+	if _, has := runsResult("acme", "crm", "", runs)["event"]; has {
+		t.Error("no event key without an event")
+	}
+	started := time.Date(2026, 9, 7, 9, 5, 0, 0, time.UTC)
+	blocks := runsBlocks([]api.Run{{ID: "run1", Function: "nightly", Status: "parked", StartedAt: &started, Steps: []string{"a", "b"}, Manual: true}, {ID: "run2"}}, "", time.UTC)
+	if len(blocks) != 1 || blocks[0].Rows[0][3] != "2026-09-07 09:05" || blocks[0].Rows[0][4] != "a → b" || blocks[0].Rows[0][5] != "started by hand" || blocks[0].Rows[1][3] != "-" {
+		t.Errorf("rows %+v", blocks)
+	}
+	if got := runsBlocks(nil, "evt1", time.UTC); got[0].Text != "No run started for that event. A function triggers on the event name it declares." {
+		t.Errorf("empty by event %q", got[0].Text)
+	}
+	if got := runsBlocks(nil, "", time.UTC); got[0].Text != "No runs match. A function runs when its event is sent or its cron fires." {
+		t.Errorf("empty %q", got[0].Text)
+	}
+	if replayLine("run1", api.Run{ID: "run2", Status: "queued"}) != "Replayed run1 as run2 (queued). Follow it with whisk runs show run2." || cancelLine(api.Run{ID: "run1", Status: "cancelled"}) != "Cancelled run1 (cancelled)." {
+		t.Error("replay and cancel lines")
+	}
+}
+
+func TestRunShowLines(t *testing.T) {
+	start := time.Date(2026, 9, 7, 9, 0, 0, 0, time.UTC)
+	end := start.Add(1500 * time.Millisecond)
+	cases := []struct {
+		name string
+		r    api.Run
+		want []string
+	}{
+		{"completed", api.Run{ID: "run1", Function: "nightly", Status: "completed", Trigger: "cron", Steps: []string{"a"}, StartedAt: &start, EndedAt: &end, Output: map[string]any{"ok": true}},
+			[]string{"run1 nightly (completed)", "started: on its schedule", "steps: a", "took: 1.5s", `output: {"ok":true}`}},
+		{"failed on the app's side", api.Run{ID: "run2", Function: "nightly", Status: "failed", Error: &werrors.Detail{Code: "FUNCTION_ERROR", Message: "boom", Fix: "Fix it."}, Output: "ignored", RerunOf: "run1"},
+			[]string{"run2 nightly (failed)", "steps: none", "failed: FUNCTION_ERROR (the app's side): boom", "fix: Fix it.", "Whisk started this run again after it interrupted run1."}},
+		{"failed on Whisk's side, re-run", api.Run{ID: "run3", Function: "nightly", Status: "failed", RerunRunID: "run4", Error: &werrors.Detail{Code: "PLATFORM_UNAVAILABLE", Message: "down", Fix: "Wait.", Details: map[string]any{"fault": "platform"}}},
+			[]string{"run3 nightly (failed)", "steps: none", "failed: PLATFORM_UNAVAILABLE (Whisk's side, not your code): down", "fix: Wait.", "Whisk ran it again as run4. Follow it with whisk runs show run4."}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if got := runShowLines(c.r); !slices.Equal(got, c.want) {
+				t.Errorf("lines\n got %q\nwant %q", got, c.want)
+			}
+		})
+	}
+}
+
+func TestTokenLabelAndCronRun(t *testing.T) {
+	for _, c := range []struct {
+		label string
+		ok    bool
+	}{{"github actions", true}, {"", false}, {"   ", false}} {
+		if e := tokenLabelProblem(c.label); c.ok != (e == nil) || e != nil && e.Code != "INVALID_REQUEST" {
+			t.Errorf("tokenLabelProblem(%q) = %+v", c.label, e)
+		}
+	}
+	got := agentTokenLines("t2", "github actions", "whsk_agent_ONCE", []string{"deploy", "secrets:declare"})
+	if len(got) != 2 || got[0] != "Agent token t2 (github actions), shown once:\nwhsk_agent_ONCE" || got[1] != "Scopes: deploy, secrets:declare. Set it as WHISK_TOKEN where the agent runs; revoke it with whisk tokens revoke t2." {
+		t.Errorf("token lines %q", got)
+	}
+	if got := cronRunStarted("nightly", api.Run{ID: "run3", Status: "queued"}); got != "Started nightly as run3 (queued), as its schedule would. Follow it with whisk runs show run3, or whisk runs list nightly." {
+		t.Errorf("with an id: %q", got)
+	}
+	if got := cronRunStarted("slow", api.Run{EventID: "evt9"}); got != "Started slow by its event evt9, as its schedule would; the engine has not listed the run yet. Find it with whisk runs list --event evt9." {
+		t.Errorf("only an event: %q", got)
 	}
 }
 

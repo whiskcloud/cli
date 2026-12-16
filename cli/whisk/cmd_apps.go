@@ -5,12 +5,12 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"os"
-	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"time"
 
+	"github.com/samber/lo"
 	"github.com/spf13/cobra"
 
 	"github.com/whisk-run/cli/internal/api"
@@ -18,7 +18,6 @@ import (
 	"github.com/whisk-run/cli/internal/hostfiles"
 	"github.com/whisk-run/cli/internal/output"
 	"github.com/whisk-run/cli/internal/safefile"
-	"github.com/whisk-run/cli/internal/stack"
 	"github.com/whisk-run/cli/scaffold"
 	"github.com/whisk-run/cli/templates"
 	"github.com/whisk-run/contract/endpoints"
@@ -26,10 +25,8 @@ import (
 	"github.com/whisk-run/contract/run/runhttp"
 )
 
-func initCmd(s *session) *cobra.Command {
-	var template, name string
-	var noTemplate, noCreate bool
-	c := &cobra.Command{
+func initCommand(run func(*cobra.Command, []string) error) *cobra.Command {
+	return &cobra.Command{
 		Use:   "init",
 		Short: "Write whisk.yaml for this directory (or copy a template into an empty one) and create the app",
 		Long: `Detects the stack (package.json, pyproject.toml, go.mod, Dockerfile), writes a commented
@@ -39,147 +36,157 @@ render.yaml, railway.json, railway.toml or fly.toml says: migrate step, workers,
 Dockerfile, secret names and settings, with what is left to do listed in whisk.yaml. It then creates the app on the platform and binds the directory,
 unless --no-create. Safe to run again: existing files are kept.`,
 		Args: cobra.NoArgs,
-		RunE: func(cmd *cobra.Command, args []string) error {
-			dir := s.env.Dir
-			slug := name
-			if slug == "" {
-				var err error
-				if slug, err = scaffold.Slug(filepath.Base(dir)); err != nil {
-					return output.New("INVALID_REQUEST", err.Error(), "Pass --name <slug>.", nil)
-				}
-			} else if err := scaffold.CheckSlug(slug); err != nil {
-				return output.New("INVALID_REQUEST", err.Error(), "Choose 3 to 40 characters of a-z, 0-9 and single hyphens.", nil)
-			}
-			var wrote, kept []string
-			var host hostfiles.Found
-			empty, err := scaffold.IsEmptyDir(dir)
-			if err != nil {
-				return err
-			}
-			manifestPath := filepath.Join(dir, "whisk.yaml")
-			_, manifestErr := os.Stat(manifestPath)
-			hasManifest := manifestErr == nil
-			switch {
-			case template != "" && !noTemplate && empty:
-				paths, err := s.writeTemplate(dir, template, slug)
-				if err != nil {
-					var oe *output.Error
-					if errors.As(err, &oe) {
-						return err
-					}
-					return output.New("INVALID_REQUEST", err.Error(), templateFix(err), map[string]any{"templates": templates.List()})
-				}
-				wrote = append(wrote, paths...)
-				hasManifest = true
-			case template != "" && !noTemplate && !empty && !hasManifest:
-				code, _ := scaffold.CodeFiles(dir)
-				return output.New("INVALID_REQUEST", "A template is only copied into a folder with no code, and this one holds "+namesList(code)+".",
-					"If that is the app's code, run whisk init without --template to write whisk.yaml for it. Otherwise move those files out, or run whisk init --template "+template+" in a new folder. Dot-files and CLAUDE.md or AGENTS.md may stay.",
-					map[string]any{"files": code})
-			}
-			if !hasManifest {
-				files := scaffold.ListFiles(dir)
-				read := func(p string) []byte { b, _ := os.ReadFile(filepath.Join(dir, p)); return b }
-				host = hostfiles.Read(files, read)
-				if err := safefile.Write(dir, "whisk.yaml", []byte(scaffold.Manifest(slug, stack.Detect(files, read), host)), 0o644); err != nil {
-					return err
-				}
-				wrote = append(wrote, "whisk.yaml")
-			} else if !contains(wrote, "whisk.yaml") {
-				kept = append(kept, "whisk.yaml")
-			}
-			m, err := loadManifest(dir)
-			if err != nil {
-				return err
-			}
-			if m.Name != slug && name != "" {
-				return output.New("INVALID_REQUEST", fmt.Sprintf("whisk.yaml names the app %q but --name says %q.", m.Name, slug), "Change name in whisk.yaml or drop --name.", nil)
-			}
-			slug = m.Name
-			existing, _ := os.ReadFile(filepath.Join(dir, ".gitignore"))
-			merged, added := scaffold.MergeGitignore(string(existing))
-			if len(added) > 0 {
-				if err := safefile.Write(dir, ".gitignore", []byte(merged), 0o644); err != nil {
-					return err
-				}
-				wrote = append(wrote, ".gitignore ("+strings.Join(added, ", ")+")")
-			}
-			if len(m.Functions) > 0 {
-				for _, fn := range m.Functions {
-					if _, err := os.Lstat(filepath.Join(dir, filepath.FromSlash(fn.Graph))); err == nil {
-						continue
-					}
-					if err := writeExampleGraph(dir, fn); err != nil {
-						return err
-					}
-					wrote = append(wrote, fn.Graph)
-				}
-			}
-
-			result := map[string]any{"name": slug, "wrote": wrote, "kept": kept}
-			if !host.Empty() {
-				result["from"] = host.Files
-				result["todo"] = host.Notes
-			}
-			binding, bound, _ := config.LoadBinding(dir)
-			var app *createdApp
-			if !noCreate && !bound {
-				created, err := createApp(s, slug)
-				if err != nil {
-					if !s.printer.JSON {
-						fmt.Fprintf(s.env.Stdout, "Wrote %s for %s.\n", strings.Join(wrote, ", "), slug)
-					}
-					return withInitResult(err, withKeys(result, map[string]any{"created": false}))
-				}
-				app = &created
-				binding = config.Binding{Org: created.OrgSlug, App: created.Slug, API: s.cfg.API}
-				if err := config.SaveBinding(dir, binding); err != nil {
-					return err
-				}
-				wrote = append(wrote, config.BindingPath)
-				result["wrote"] = wrote
-				result["app"] = created.App
-				result["hostname"] = created.Hostname
-				bound = true
-			}
-			result["created"] = app != nil
-			if bound {
-				result["org"] = binding.Org
-				result["binding"] = binding
-			}
-			result["next"] = "whisk doctor, then whisk deploy"
-			s.printer.Result(result, func(w io.Writer) {
-				if len(wrote) > 0 {
-					fmt.Fprintf(w, "Wrote %s.\n", strings.Join(wrote, ", "))
-				}
-				if len(kept) > 0 {
-					fmt.Fprintf(w, "Kept %s.\n", strings.Join(kept, ", "))
-				}
-				if !host.Empty() {
-					fmt.Fprintf(w, "Read %s.\n", strings.Join(host.Files, ", "))
-					for _, n := range host.Notes {
-						fmt.Fprintln(w, "To do: "+n)
-					}
-				}
-				switch {
-				case app != nil:
-					fmt.Fprintf(w, "Created app %s/%s: https://%s\n", app.OrgSlug, app.Slug, app.Hostname)
-					printPublishWarnings(w, app.Warnings)
-				case bound:
-					fmt.Fprintf(w, "Bound to %s/%s.\n", binding.Org, binding.App)
-				default:
-					fmt.Fprintln(w, "App not created (--no-create); run whisk apps create "+slug+" when ready.")
-				}
-				fmt.Fprintln(w, "Next: whisk doctor, then whisk deploy.")
-			})
-			return nil
-		},
+		RunE: run,
 	}
-	c.Flags().StringVar(&template, "template", "", "copy a template into an empty directory: ts, py, go, next, astro, shop or site (the shop and site are downloaded)")
-	c.Flags().StringVar(&name, "name", "", "app slug (default: the directory name)")
-	c.Flags().BoolVar(&noTemplate, "no-template", false, "never copy a template")
-	c.Flags().BoolVar(&noCreate, "no-create", false, "write files only; do not create the app on the platform")
-	return c
+}
+
+type initFlags struct {
+	template, name       string
+	noTemplate, noCreate bool
+}
+
+type initAction int
+
+const (
+	initKeep initAction = iota
+	initWriteTemplate
+	initRefuseTemplate
+)
+
+func initStep(template string, noTemplate, empty, hasManifest bool) initAction {
+	wanted := template != "" && !noTemplate
+	switch {
+	case wanted && empty:
+		return initWriteTemplate
+	case wanted && !hasManifest:
+		return initRefuseTemplate
+	}
+	return initKeep
+}
+
+func initSlug(name, base string) (string, *output.Error) {
+	if name == "" {
+		slug, err := scaffold.Slug(base)
+		if err != nil {
+			return "", output.New("INVALID_REQUEST", err.Error(), "Pass --name <slug>.", nil)
+		}
+		return slug, nil
+	}
+	if err := scaffold.CheckSlug(name); err != nil {
+		return "", output.New("INVALID_REQUEST", err.Error(), "Choose 3 to 40 characters of a-z, 0-9 and single hyphens.", nil)
+	}
+	return name, nil
+}
+
+func templateRefusal(template string, code []string) *output.Error {
+	return output.New("INVALID_REQUEST", "A template is only copied into a folder with no code, and this one holds "+namesList(code)+".",
+		"If that is the app's code, run whisk init without --template to write whisk.yaml for it. Otherwise move those files out, or run whisk init --template "+template+" in a new folder. Dot-files and CLAUDE.md or AGENTS.md may stay.",
+		map[string]any{"files": code})
+}
+
+func templateError(err error, names []string) error {
+	var oe *output.Error
+	if errors.As(err, &oe) {
+		return err
+	}
+	return output.New("INVALID_REQUEST", err.Error(), templateFix(err), map[string]any{"templates": names})
+}
+
+func manifestPresent(hasManifest bool, step initAction) bool {
+	return hasManifest || step == initWriteTemplate
+}
+
+func keptManifest(present, wroteManifest bool, templated []string) []string {
+	if present && !wroteManifest && !contains(templated, "whisk.yaml") {
+		return []string{"whisk.yaml"}
+	}
+	return []string{}
+}
+
+func initNameMismatch(manifestName, slug, name string) *output.Error {
+	if manifestName != slug && name != "" {
+		return output.New("INVALID_REQUEST", fmt.Sprintf("whisk.yaml names the app %q but --name says %q.", manifestName, slug), "Change name in whisk.yaml or drop --name.", nil)
+	}
+	return nil
+}
+
+func gitignorePlan(existing string) (string, string, bool) {
+	merged, added := scaffold.MergeGitignore(existing)
+	return merged, ".gitignore (" + strings.Join(added, ", ") + ")", len(added) > 0
+}
+
+func initWrote(templated []string, wroteManifest bool, gitignore string, wroteGitignore bool, graphs []string) []string {
+	manifestFile := []string{}
+	if wroteManifest {
+		manifestFile = []string{"whisk.yaml"}
+	}
+	gitignoreFile := []string{}
+	if wroteGitignore {
+		gitignoreFile = []string{gitignore}
+	}
+	return lo.Flatten([][]string{templated, manifestFile, gitignoreFile, graphs})
+}
+
+func initResult(slug string, wrote, kept []string, host hostfiles.Found) map[string]any {
+	result := map[string]any{"name": slug, "wrote": wrote, "kept": kept}
+	if host.Empty() {
+		return result
+	}
+	return lo.Assign(result, map[string]any{"from": host.Files, "todo": host.Notes})
+}
+
+func wroteWithBinding(wrote []string) []string {
+	return slices.Concat(wrote, []string{config.BindingPath})
+}
+
+func shouldCreate(noCreate, bound bool) bool {
+	return !noCreate && !bound
+}
+
+func wroteLine(wrote []string, slug string) string {
+	return fmt.Sprintf("Wrote %s for %s.\n", strings.Join(wrote, ", "), slug)
+}
+
+func initCreatedResult(result map[string]any, wrote []string, created createdApp) map[string]any {
+	return lo.Assign(result, map[string]any{"wrote": wrote, "app": created.App, "hostname": created.Hostname})
+}
+
+func initFinalResult(result map[string]any, created, bound bool, binding config.Binding) map[string]any {
+	boundKeys := map[string]any{}
+	if bound {
+		boundKeys = map[string]any{"org": binding.Org, "binding": binding}
+	}
+	return lo.Assign(result, map[string]any{"created": created}, boundKeys, map[string]any{"next": "whisk doctor, then whisk deploy"})
+}
+
+func initReport(wrote, kept []string, host hostfiles.Found, app *createdApp, bound bool, binding config.Binding, slug string) string {
+	lines := []string{}
+	if len(wrote) > 0 {
+		lines = append(lines, fmt.Sprintf("Wrote %s.", strings.Join(wrote, ", ")))
+	}
+	if len(kept) > 0 {
+		lines = append(lines, fmt.Sprintf("Kept %s.", strings.Join(kept, ", ")))
+	}
+	if !host.Empty() {
+		lines = append(lines, fmt.Sprintf("Read %s.", strings.Join(host.Files, ", ")))
+		lines = append(lines, lo.Map(host.Notes, func(n string, _ int) string { return "To do: " + n })...)
+	}
+	switch {
+	case app != nil:
+		lines = append(lines, fmt.Sprintf("Created app %s/%s: https://%s", app.OrgSlug, app.Slug, app.Hostname), publishWarningsText(app.Warnings))
+	case bound:
+		lines = append(lines, fmt.Sprintf("Bound to %s/%s.", binding.Org, binding.App))
+	default:
+		lines = append(lines, "App not created (--no-create); run whisk apps create "+slug+" when ready.")
+	}
+	lines = append(lines, "Next: whisk doctor, then whisk deploy.")
+	return strings.Join(lo.Compact(lines), "\n") + "\n"
+}
+
+func publishWarningsText(warnings []api.Warning) string {
+	return strings.Join(lo.Map(warnings, func(x api.Warning, _ int) string {
+		return fmt.Sprintf("%s: %s\n  %s", x.Code, x.Message, x.Fix)
+	}), "\n")
 }
 
 func contains(list []string, s string) bool {
@@ -203,13 +210,6 @@ func withInitResult(err error, result map[string]any) error {
 	}
 	out.Details["init"] = result
 	return &out
-}
-
-func withKeys(m map[string]any, extra map[string]any) map[string]any {
-	for k, v := range extra {
-		m[k] = v
-	}
-	return m
 }
 
 func writeExampleGraph(dir string, fn manifest.Function) error {

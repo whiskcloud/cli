@@ -3,7 +3,6 @@ package whisk
 import (
 	"fmt"
 	"io"
-	"os"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -13,7 +12,6 @@ import (
 
 	"github.com/whisk-run/cli/internal/api"
 	"github.com/whisk-run/cli/internal/output"
-	"github.com/whisk-run/cli/internal/safefile"
 	"github.com/whisk-run/contract/manifest"
 	"github.com/whisk-run/contract/webhook"
 )
@@ -200,38 +198,6 @@ the provider appears in whisk webhooks list once that push has landed.`,
 	return webhooks
 }
 
-func addWebhookEntry(path, name, preset, secret, handler string) (addedSecret bool, err error) {
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		return false, output.New("MANIFEST_INVALID", "whisk.yaml was not found at "+path+".", "Run the command from the app directory.", nil)
-	}
-	text := strings.TrimRight(string(raw), "\n")
-	current, err := manifest.Parse([]byte(text))
-	if err != nil {
-		return false, output.New("MANIFEST_INVALID", "whisk.yaml does not parse, so it cannot be edited.", "Run whisk doctor to see what is wrong.", nil)
-	}
-
-	if secret != "" && !namesInclude(current.Secrets, secret) {
-		text, addedSecret = addToSecrets(text, secret), true
-	}
-	entry := fmt.Sprintf("  - name: %s\n    preset: %s\n", name, preset)
-	if secret != "" {
-		entry += fmt.Sprintf("    secret: %s\n", secret)
-	}
-	entry += fmt.Sprintf("    handler: %s\n", handler)
-	if idx := blockIndex(text, "webhooks:"); idx >= 0 {
-		text = insertAfterBlock(text, idx, entry)
-	} else {
-		text += "\n\nwebhooks:\n" + entry
-	}
-	text = strings.TrimRight(text, "\n") + "\n"
-	if _, err := manifest.Parse([]byte(text)); err != nil {
-		return false, output.New("MANIFEST_INVALID", "The edit would leave whisk.yaml invalid, so nothing was written.",
-			"Add the source by hand under webhooks: in whisk.yaml.", map[string]any{"error": err.Error()})
-	}
-	return addedSecret, safefile.WriteFile(path, []byte(text), 0o644)
-}
-
 func addToSecrets(text, secret string) string {
 	lines := strings.Split(text, "\n")
 	for i, line := range lines {
@@ -337,4 +303,42 @@ func deliveryWhy(e api.WebhookEvent) string {
 		why = string(r[:79]) + "…"
 	}
 	return why
+}
+
+func webhookEntry(name, preset, secret, handler string) string {
+	secretLine := ""
+	if secret != "" {
+		secretLine = fmt.Sprintf("    secret: %s\n", secret)
+	}
+	return fmt.Sprintf("  - name: %s\n    preset: %s\n", name, preset) + secretLine + fmt.Sprintf("    handler: %s\n", handler)
+}
+
+func withWebhookEntry(text, entry string) string {
+	if idx := blockIndex(text, "webhooks:"); idx >= 0 {
+		return insertAfterBlock(text, idx, entry)
+	}
+	return text + "\n\nwebhooks:\n" + entry
+}
+
+func addWebhookEntryText(parse func([]byte) (manifest.Manifest, error), raw, name, preset, secret, handler string) (string, bool, error) {
+	text := strings.TrimRight(raw, "\n")
+	current, err := parse([]byte(text))
+	if err != nil {
+		return "", false, output.New("MANIFEST_INVALID", "whisk.yaml does not parse, so it cannot be edited.", "Run whisk doctor to see what is wrong.", nil)
+	}
+	addSecret := secret != "" && !namesInclude(current.Secrets, secret)
+	declared := text
+	if addSecret {
+		declared = addToSecrets(text, secret)
+	}
+	edited := strings.TrimRight(withWebhookEntry(declared, webhookEntry(name, preset, secret, handler)), "\n") + "\n"
+	if _, err := parse([]byte(edited)); err != nil {
+		return "", false, output.New("MANIFEST_INVALID", "The edit would leave whisk.yaml invalid, so nothing was written.",
+			"Add the source by hand under webhooks: in whisk.yaml.", map[string]any{"error": err.Error()})
+	}
+	return edited, addSecret, nil
+}
+
+func manifestMissing(path string) *output.Error {
+	return output.New("MANIFEST_INVALID", "whisk.yaml was not found at "+path+".", "Run the command from the app directory.", nil)
 }

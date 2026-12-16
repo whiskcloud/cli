@@ -2,15 +2,14 @@ package whisk
 
 import (
 	"fmt"
-	"io"
 	"strings"
 	"time"
 
+	"github.com/samber/lo"
 	"github.com/spf13/cobra"
 
 	"github.com/whisk-run/cli/internal/api"
 	"github.com/whisk-run/cli/internal/output"
-	"github.com/whisk-run/contract/endpoints"
 	werrors "github.com/whisk-run/contract/errors"
 )
 
@@ -39,7 +38,7 @@ func notAnErrorCode(arg string) error {
 		map[string]any{"argument": arg, "show": show})
 }
 
-func errorShowCmd(s *session) *cobra.Command {
+func errorShowCommand(run func(*cobra.Command, []string) error) *cobra.Command {
 	return &cobra.Command{
 		Use:   "show <id>",
 		Short: "Open one error group: its stack, the request it was in, and its recent occurrences",
@@ -47,41 +46,14 @@ func errorShowCmd(s *session) *cobra.Command {
 often it happened, its newest occurrence with the stack that threw, the request id it was in
 (which whisk traces show and whisk logs --grep open), and its recent occurrences.`,
 		Args: cobra.ExactArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			client, org, app, err := s.appClient()
-			if err != nil {
-				return err
-			}
-			id := args[0]
-			sample, err := api.Call(s.ctx, client, endpoints.GetError, org, app, id)
-			if err != nil {
-				return wrap(err)
-			}
-			s.printer.Result(errorShowJSON(org, app, id, sample), func(w io.Writer) {
-				for _, line := range errorShowLines(id, sample, time.Now()) {
-					fmt.Fprintln(w, line)
-				}
-			})
-			return nil
-		},
+		RunE: run,
 	}
 }
 
 func errorShowJSON(org, app, id string, s api.ErrorSample) map[string]any {
-	group := any(map[string]any{"id": id})
-	if s.Group != nil {
-		group = s.Group
-	}
-	frames := s.Frames
-	if frames == nil {
-		frames = []api.ErrorFrame{}
-	}
-	recent := s.Recent
-	if recent == nil {
-		recent = []api.ErrorOccurrence{}
-	}
-	latest := map[string]any{"id": s.ID, "at": s.At, "message": s.Message, "request_id": s.RequestID, "frames": frames, "tags": s.Tags}
-	return map[string]any{"org": org, "app": app, "id": id, "group": group, "latest": latest, "request_id": s.RequestID, "recent": recent}
+	group := lo.TernaryF(s.Group == nil, func() any { return map[string]any{"id": id} }, func() any { return s.Group })
+	latest := map[string]any{"id": s.ID, "at": s.At, "message": s.Message, "request_id": s.RequestID, "frames": orEmpty(s.Frames), "tags": s.Tags}
+	return map[string]any{"org": org, "app": app, "id": id, "group": group, "latest": latest, "request_id": s.RequestID, "recent": orEmpty(s.Recent)}
 }
 
 func errorShowLines(id string, s api.ErrorSample, now time.Time) []string {

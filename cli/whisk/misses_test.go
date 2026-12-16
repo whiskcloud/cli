@@ -40,31 +40,55 @@ func missFor(t *testing.T, args ...string) (apitypes.CLIMiss, bool) {
 }
 
 func TestMissOf(t *testing.T) {
+	via := func(args ...string) func(*testing.T) (apitypes.CLIMiss, bool) {
+		return func(t *testing.T) (apitypes.CLIMiss, bool) { return missFor(t, args...) }
+	}
+	help := func(args ...string) func(*testing.T) (apitypes.CLIMiss, bool) {
+		return func(*testing.T) (apitypes.CLIMiss, bool) { return helpMiss(newRoot(&session{}), args) }
+	}
 	cases := []struct {
 		name string
-		args []string
+		run  func(*testing.T) (apitypes.CLIMiss, bool)
+		miss bool
 		want apitypes.CLIMiss
 	}{
-		{"unknown top-level command", []string{"logs-tail", "--json"},
+		{"unknown top-level command", via("logs-tail", "--json"), true,
 			apitypes.CLIMiss{Kind: apitypes.MissUnknownCommand, Command: "", Word: "logs-tail", Flags: []string{"--json"}}},
-		{"unknown subcommand", []string{"deploys", "lst"},
+		{"unknown subcommand", via("deploys", "lst"), true,
 			apitypes.CLIMiss{Kind: apitypes.MissUnknownCommand, Command: "deploys", Word: "lst", Flags: []string{}}},
-		{"a word that is not shaped like a command is not sent", []string{"sk_live_abc123", "x"},
+		{"a word that is not shaped like a command is not sent", via("sk_live_abc123", "x"), true,
 			apitypes.CLIMiss{Kind: apitypes.MissUnknownCommand, Command: "", Word: "", Flags: []string{}, Args: 1}},
-		{"unknown long flag, its value never read", []string{"deploy", "--branchx=secret-value", "--json"},
+		{"unknown long flag, its value never read", via("deploy", "--branchx=secret-value", "--json"), true,
 			apitypes.CLIMiss{Kind: apitypes.MissUnknownFlag, Command: "deploy", Word: "--branchx", Flags: []string{"--branchx", "--json"}}},
-		{"unknown shorthand flag", []string{"status", "-Z"},
+		{"unknown shorthand flag", via("status", "-Z"), true,
 			apitypes.CLIMiss{Kind: apitypes.MissUnknownFlag, Command: "status", Word: "-z", Flags: []string{"-z"}}},
-		{"unknown word after a command that groups others", []string{"secrets", "ls", "--json"},
+		{"unknown word after a command that groups others", via("secrets", "ls", "--json"), true,
 			apitypes.CLIMiss{Kind: apitypes.MissUnknownCommand, Command: "secrets", Word: "ls", Flags: []string{"--json"}}},
-		{"flag without its value", []string{"status", "--org"},
+		{"flag without its value", via("status", "--org"), true,
 			apitypes.CLIMiss{Kind: apitypes.MissFlagValue, Command: "status", Word: "--org", Flags: []string{"--org"}}},
+		{"wrong arguments", func(*testing.T) (apitypes.CLIMiss, bool) {
+			root := newRoot(&session{ctx: context.Background()})
+			markUsage(root)
+			status, _, _ := root.Find([]string{"status"})
+			return missOf(&usageFault{cmd: status, kind: apitypes.MissArgs, err: errStopHere}, root, []string{"status", "my-app", "--org", "acme", "other"})
+		}, true, apitypes.CLIMiss{Kind: apitypes.MissArgs, Command: "status", Word: "", Flags: []string{"--org"}, Args: 2}},
+		{"a command's own error is not a miss", func(*testing.T) (apitypes.CLIMiss, bool) {
+			return missOf(errStopHere, newRoot(&session{}), []string{"status"})
+		}, false, apitypes.CLIMiss{}},
+		{"help with no words", help(), false, apitypes.CLIMiss{}},
+		{"help for a group", help("secrets"), false, apitypes.CLIMiss{}},
+		{"help by long flag", help("secrets", "--help"), false, apitypes.CLIMiss{}},
+		{"help by short flag", help("secrets", "-h"), false, apitypes.CLIMiss{}},
+		{"help with a flag and its value", help("secrets", "--org", "acme"), false, apitypes.CLIMiss{}},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			got, ok := missFor(t, c.args...)
+			got, ok := c.run(t)
+			if ok != c.miss {
+				t.Fatalf("miss = %v (%+v), want %v", ok, got, c.miss)
+			}
 			if !ok {
-				t.Fatalf("not a miss")
+				return
 			}
 			if got.Kind != c.want.Kind || got.Command != c.want.Command || got.Word != c.want.Word || !slices.Equal(got.Flags, c.want.Flags) || got.Args != c.want.Args {
 				t.Errorf("got %+v, want %+v", got, c.want)
@@ -73,32 +97,6 @@ func TestMissOf(t *testing.T) {
 				t.Errorf("a value reached the report: %s", b)
 			}
 		})
-	}
-}
-
-func TestHelpIsNotAMiss(t *testing.T) {
-	root := newRoot(&session{})
-	for _, args := range [][]string{nil, {"secrets"}, {"secrets", "--help"}, {"secrets", "-h"}, {"secrets", "--org", "acme"}} {
-		if m, ok := helpMiss(root, args); ok {
-			t.Errorf("%v: reported %+v", args, m)
-		}
-	}
-}
-
-func TestCommandErrorsAreNotMisses(t *testing.T) {
-	if _, ok := missOf(errStopHere, newRoot(&session{}), []string{"status"}); ok {
-		t.Error("a command's error was reported")
-	}
-}
-
-func TestWrongArgumentsAreAMiss(t *testing.T) {
-	s := &session{ctx: context.Background()}
-	root := newRoot(s)
-	markUsage(root)
-	status, _, _ := root.Find([]string{"status"})
-	m, ok := missOf(&usageFault{cmd: status, kind: apitypes.MissArgs, err: errStopHere}, root, []string{"status", "my-app", "--org", "acme", "other"})
-	if !ok || m.Kind != apitypes.MissArgs || m.Command != "status" || m.Word != "" || m.Args != 2 || !slices.Equal(m.Flags, []string{"--org"}) {
-		t.Errorf("got %+v %v", m, ok)
 	}
 }
 

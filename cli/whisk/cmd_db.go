@@ -1,97 +1,18 @@
 package whisk
 
 import (
-	"bufio"
 	"errors"
 	"fmt"
 	"io"
-	"os"
 	"path/filepath"
 	"strings"
 
+	"github.com/samber/lo"
 	"github.com/spf13/cobra"
 
 	"github.com/whisk-run/cli/internal/api"
 	"github.com/whisk-run/cli/internal/output"
 )
-
-func queryCmd(s *session) *cobra.Command {
-	var environment, database, file, confirm string
-	var limit int
-	c := &cobra.Command{
-		Use:   `query ["<sql>" | --file script.sql | --confirm <code>] [--env name] [--database name] [--limit 1000]`,
-		Short: "Run SQL on the app's database and print the rows",
-		Long: `Runs SQL on the environment's database on the platform, in one transaction, and prints the
-last statement's rows and what the SQL did. Values come back as PostgreSQL prints them.
-
-Reads and additions (select, insert, create) run at once. SQL that would change or remove
-existing data (update, delete, upserts, drop, alter, truncate, create or replace) is tried,
-rolled back and answered with CONFIRM_REQUIRED: the effect, and a code. Run
-whisk db query --confirm <code> within ten minutes to do it; a restore point is taken first
-and the SQL commits only if it does the same again.
-
-Statements run for at most 30 seconds, at most --limit rows are printed (10000 at most), and
-every call is audited.`,
-		Args: cobra.MaximumNArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			req := api.QueryRequest{Environment: environment, Database: database, Confirm: confirm, Limit: limit}
-			sql, err := querySQL(s, args, file)
-			if err != nil {
-				return err
-			}
-			switch {
-			case confirm != "" && sql != "":
-				return output.New("INVALID_REQUEST", "--confirm runs the SQL its preview held back, so it takes no SQL of its own.", "Run whisk db query --confirm <code> alone.", nil)
-			case confirm == "" && sql == "":
-				return output.New("INVALID_REQUEST", "There is no SQL to run.", `Pass the SQL as the argument, a file with --file, or - to read it from stdin.`, nil)
-			}
-			req.SQL = sql
-			client, org, app, err := s.appClient()
-			if err != nil {
-				return err
-			}
-			res, err := client.QueryDatabase(s.ctx, org, app, req)
-			if err != nil {
-				return wrap(err)
-			}
-			printQuery(s, org, app, res)
-			return nil
-		},
-	}
-	c.Flags().StringVar(&environment, "env", "", "the environment; production when omitted")
-	c.Flags().StringVar(&database, "database", "", "one of the environment's restored copies instead of its database")
-	c.Flags().StringVar(&file, "file", "", "read the SQL from this file")
-	c.Flags().StringVar(&confirm, "confirm", "", "run the SQL a preview held back, by its code")
-	c.Flags().IntVar(&limit, "limit", 1000, "the most rows to print")
-	return c
-}
-
-func querySQL(s *session, args []string, file string) (string, error) {
-	if file != "" && len(args) > 0 {
-		return "", output.New("INVALID_REQUEST", "Give the SQL as the argument or with --file, not both.", "Drop one of them.", nil)
-	}
-	switch {
-	case file != "":
-		path := file
-		if !filepath.IsAbs(path) {
-			path = filepath.Join(s.env.Dir, path)
-		}
-		raw, err := os.ReadFile(path)
-		if err != nil {
-			return "", output.New("INVALID_REQUEST", "The file could not be read: "+err.Error(), "Check the path.", map[string]any{"file": file})
-		}
-		return string(decodeText(raw)), nil
-	case len(args) == 1 && args[0] == "-":
-		raw, err := io.ReadAll(s.env.Stdin)
-		if err != nil {
-			return "", err
-		}
-		return string(decodeText(raw)), nil
-	case len(args) == 1:
-		return args[0], nil
-	}
-	return "", nil
-}
 
 func printQuery(s *session, org, app string, res api.QueryResult) {
 	v := map[string]any{"org": org, "app": app, "environment": res.Environment, "database": res.Database, "columns": res.Columns, "rows": res.Rows,
@@ -188,74 +109,99 @@ func dbSchemaCmd(s *session) *cobra.Command {
 	return c
 }
 
-func shellCmd(s *session) *cobra.Command {
-	var environment, database string
-	c := &cobra.Command{
+func queryCommand(run func(*cobra.Command, []string) error) *cobra.Command {
+	return &cobra.Command{
+		Use:   `query ["<sql>" | --file script.sql | --confirm <code>] [--env name] [--database name] [--limit 1000]`,
+		Short: "Run SQL on the app's database and print the rows",
+		Long: `Runs SQL on the environment's database on the platform, in one transaction, and prints the
+last statement's rows and what the SQL did. Values come back as PostgreSQL prints them.
+
+Reads and additions (select, insert, create) run at once. SQL that would change or remove
+existing data (update, delete, upserts, drop, alter, truncate, create or replace) is tried,
+rolled back and answered with CONFIRM_REQUIRED: the effect, and a code. Run
+whisk db query --confirm <code> within ten minutes to do it; a restore point is taken first
+and the SQL commits only if it does the same again.
+
+Statements run for at most 30 seconds, at most --limit rows are printed (10000 at most), and
+every call is audited.`,
+		Args: cobra.MaximumNArgs(1),
+		RunE: run,
+	}
+}
+
+func shellCommand(run func(*cobra.Command, []string) error) *cobra.Command {
+	return &cobra.Command{
 		Use:   "shell [--env name] [--database name]",
 		Short: "Type SQL at a prompt; each statement runs through whisk db query",
 		Args:  cobra.NoArgs,
-		RunE: func(cmd *cobra.Command, args []string) error {
-			client, org, app, err := s.appClient()
-			if err != nil {
-				return err
-			}
-			name := environment
-			if name == "" {
-				name = "production"
-			}
-			fmt.Fprintf(s.env.Stderr, "SQL on %s/%s (%s). End each statement with ; and press Ctrl-D to leave.\n", org, app, name)
-			in := bufio.NewScanner(s.env.Stdin)
-			in.Buffer(make([]byte, 64<<10), 1<<20)
-			var buf strings.Builder
-			prompt := func() {
-				if buf.Len() == 0 {
-					fmt.Fprint(s.env.Stderr, name+"=> ")
-				} else {
-					fmt.Fprint(s.env.Stderr, name+"-> ")
-				}
-			}
-			prompt()
-			for in.Scan() {
-				buf.WriteString(in.Text())
-				buf.WriteString("\n")
-				if !strings.HasSuffix(strings.TrimSpace(in.Text()), ";") {
-					prompt()
-					continue
-				}
-				sql := buf.String()
-				buf.Reset()
-				s.shellRun(client, org, app, api.QueryRequest{SQL: sql, Environment: environment, Database: database}, in)
-				prompt()
-			}
-			fmt.Fprintln(s.env.Stderr)
-			return nil
-		},
+		RunE:  run,
 	}
-	c.Flags().StringVar(&environment, "env", "", "the environment; production when omitted")
-	c.Flags().StringVar(&database, "database", "", "one of the environment's restored copies instead of its database")
-	return c
 }
 
-func (s *session) shellRun(client *api.Client, org, app string, req api.QueryRequest, in *bufio.Scanner) {
-	res, err := client.QueryDatabase(s.ctx, org, app, req)
+type querySource struct {
+	FromFile  bool
+	FromStdin bool
+	Arg       string
+	Refused   *output.Error
+}
+
+func querySourceOf(args []string, file string) querySource {
+	switch {
+	case file != "" && len(args) > 0:
+		return querySource{Refused: output.New("INVALID_REQUEST", "Give the SQL as the argument or with --file, not both.", "Drop one of them.", nil)}
+	case file != "":
+		return querySource{FromFile: true}
+	case len(args) == 1 && args[0] == "-":
+		return querySource{FromStdin: true}
+	case len(args) == 1:
+		return querySource{Arg: args[0]}
+	}
+	return querySource{}
+}
+
+func queryFilePath(workDir, file string) string {
+	return lo.Ternary(filepath.IsAbs(file), file, filepath.Join(workDir, file))
+}
+
+func queryFileError(file string, err error) *output.Error {
+	return output.New("INVALID_REQUEST", "The file could not be read: "+err.Error(), "Check the path.", map[string]any{"file": file})
+}
+
+func queryRefusal(confirm, sql string) *output.Error {
+	switch {
+	case confirm != "" && sql != "":
+		return output.New("INVALID_REQUEST", "--confirm runs the SQL its preview held back, so it takes no SQL of its own.", "Run whisk db query --confirm <code> alone.", nil)
+	case confirm == "" && sql == "":
+		return output.New("INVALID_REQUEST", "There is no SQL to run.", `Pass the SQL as the argument, a file with --file, or - to read it from stdin.`, nil)
+	}
+	return nil
+}
+
+func shellStep(buf, line string) (string, string) {
+	pending := buf + line + "\n"
+	if strings.HasSuffix(strings.TrimSpace(line), ";") {
+		return "", pending
+	}
+	return pending, ""
+}
+
+func shellPrompt(name, buf string) string {
+	return name + lo.Ternary(buf == "", "=> ", "-> ")
+}
+
+func shellEnvName(environment string) string {
+	return lo.Ternary(environment == "", "production", environment)
+}
+
+func confirmAnswer(answered bool, text string) bool {
+	return answered && strings.TrimSpace(strings.ToLower(text)) == "yes"
+}
+
+func confirmCodeOf(err error) (string, string, bool) {
 	var ae *api.Error
-	if errors.As(err, &ae) && ae.Code == "CONFIRM_REQUIRED" {
-		code, _ := ae.Details["code"].(string)
-		fmt.Fprintln(s.env.Stderr, ae.Message)
-		fmt.Fprint(s.env.Stderr, "Type yes to do it (a restore point is taken first): ")
-		if !in.Scan() || strings.TrimSpace(strings.ToLower(in.Text())) != "yes" {
-			fmt.Fprintln(s.env.Stderr, "Not run; nothing was changed.")
-			return
-		}
-		res, err = client.QueryDatabase(s.ctx, org, app, api.QueryRequest{Confirm: code})
+	if !errors.As(err, &ae) || ae.Code != "CONFIRM_REQUIRED" {
+		return "", "", false
 	}
-	if err != nil {
-		if e, ok := errors.AsType[*output.Error](wrap(err)); ok {
-			s.printer.Block(s.env.Stderr, e)
-		} else {
-			fmt.Fprintln(s.env.Stderr, err)
-		}
-		return
-	}
-	printRows(s, s.env.Stdout, res)
+	code, _ := ae.Details["code"].(string)
+	return code, ae.Message, true
 }

@@ -1,25 +1,23 @@
 package whisk
 
 import (
-	"context"
 	"errors"
 	"fmt"
-	"io"
+	"slices"
 	"time"
 
+	"github.com/samber/lo"
 	"github.com/spf13/cobra"
 
 	"github.com/whisk-run/cli/internal/api"
 	"github.com/whisk-run/cli/internal/output"
 	"github.com/whisk-run/contract/apitypes"
-	"github.com/whisk-run/contract/endpoints"
 )
 
 var exportPoll = 3 * time.Second
 
-func exportCmd(s *session) *cobra.Command {
-	var wait bool
-	c := &cobra.Command{
+func exportCommand(run func(*cobra.Command, []string) error) *cobra.Command {
+	return &cobra.Command{
 		Use:   "export",
 		Short: "Export the whole org as one archive: repositories, databases and audit log",
 		Long: `Starts an export of the whole org and prints its id: every app's repository as a git bundle,
@@ -32,79 +30,77 @@ archive is kept for seven days after it finishes; each link works for five minut
 whisk export show <id> signs a new one while the archive is kept and you are still an owner or
 admin. Owners and admins.`,
 		Args: cobra.NoArgs,
-		RunE: func(cmd *cobra.Command, args []string) error {
-			client, org, err := s.orgClient()
-			if err != nil {
-				return err
-			}
-			e, err := api.Call(s.ctx, client, endpoints.StartExport, org)
-			if err != nil {
-				id, running := runningExport(err)
-				if !wait || !running {
-					return wrap(err)
-				}
-				fmt.Fprintf(s.env.Stderr, "export: following the export already running, %s\n", id)
-				e = api.Export{ID: id}
-			}
-			if !wait {
-				s.printer.Result(exportResult(org, e), func(w io.Writer) {
-					fmt.Fprintf(w, "Export %s started. Run whisk export --wait to follow it to its link.\n", e.ID)
-				})
-				return nil
-			}
-			final, err := followExport(s.ctx, client, org, e.ID, s.env.Stderr, exportPoll)
-			if err != nil {
-				return wrap(err)
-			}
-			if final.Status != apitypes.ExportDone {
-				return exportFailed(final)
-			}
-			s.printer.Result(exportResult(org, final), func(w io.Writer) { printExport(w, final) })
-			return nil
-		},
+		RunE: run,
 	}
-	c.Flags().BoolVar(&wait, "wait", false, "follow the export, or the one already running, and print its link when it is ready")
-	c.AddCommand(exportShowCmd(s))
-	return c
 }
 
-func exportShowCmd(s *session) *cobra.Command {
+func exportShowCommand(run func(*cobra.Command, []string) error) *cobra.Command {
 	return &cobra.Command{
 		Use:   "show <id>",
 		Short: "Show one export and, once it is ready, a fresh download link that works for five minutes",
 		Args:  cobra.ExactArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			client, org, err := s.orgClient()
-			if err != nil {
-				return err
-			}
-			e, err := api.Call(s.ctx, client, endpoints.GetExport, org, args[0])
-			if err != nil {
-				return wrap(err)
-			}
-			if e.Status == apitypes.ExportFailed {
-				return exportFailed(e)
-			}
-			s.printer.Result(exportResult(org, e), func(w io.Writer) { printExport(w, e) })
-			return nil
-		},
+		RunE:  run,
 	}
 }
 
-func printExport(w io.Writer, e api.Export) {
-	if e.Status != apitypes.ExportDone {
-		fmt.Fprintf(w, "Export %s is %s.\n", e.ID, e.Status)
-		return
-	}
-	until := ""
-	if !e.ExpiresAt.IsZero() {
-		until = ", kept until " + e.ExpiresAt.Local().Format("2 Jan 2006 15:04")
-	}
-	fmt.Fprintf(w, "Export %s is ready: %s%s.\n%s\n", e.ID, exportSize(e.Bytes), until, e.URL)
-	if !e.URLExpiresAt.IsZero() {
-		fmt.Fprintf(w, "The link works until %s; whisk export show %s signs a new one.\n",
-			e.URLExpiresAt.Local().Format("15:04"), e.ID)
-	}
+type exportStartPlan struct {
+	Refuse  bool
+	Resumed bool
+	Export  api.Export
+}
+
+func exportStart(wait bool, e api.Export, startErr error) exportStartPlan {
+	id, running := runningExport(startErr)
+	refuse := startErr != nil && !(wait && running)
+	resumed := startErr != nil && !refuse
+	return exportStartPlan{Refuse: refuse, Resumed: resumed, Export: lo.Ternary(resumed, api.Export{ID: id}, e)}
+}
+
+func exportStartedLine(id string) string {
+	return "Export " + id + " started. Run whisk export --wait to follow it to its link."
+}
+
+func exportResumedLine(id string) string {
+	return "export: following the export already running, " + id
+}
+
+func exportOutcome(org string, e api.Export) (map[string]any, error) {
+	return exportResult(org, e), lo.Ternary(e.Status != apitypes.ExportDone, exportFailed(e), nil)
+}
+
+func exportShowOutcome(org string, e api.Export) (map[string]any, error) {
+	return exportResult(org, e), lo.Ternary(e.Status == apitypes.ExportFailed, exportFailed(e), nil)
+}
+
+func exportEnded(s apitypes.ExportStatus) bool {
+	return lo.Contains([]apitypes.ExportStatus{apitypes.ExportDone, apitypes.ExportFailed, apitypes.ExportExpired}, s)
+}
+
+func exportFollowLine(id string, s apitypes.ExportStatus) string {
+	return fmt.Sprintf("export: %s is %s", id, s)
+}
+
+func restoreFollowLine(id, status string) string {
+	return fmt.Sprintf("restore: %s is %s", id, status)
+}
+
+type followStep struct {
+	Say  bool
+	Done bool
+}
+
+func followNext(last, line string, ended bool) followStep {
+	return followStep{Say: line != last, Done: ended}
+}
+
+func exportLines(e api.Export, loc *time.Location) []string {
+	until := lo.Ternary(e.ExpiresAt.IsZero(), "", ", kept until "+e.ExpiresAt.In(loc).Format("2 Jan 2006 15:04"))
+	ready := []string{fmt.Sprintf("Export %s is ready: %s%s.", e.ID, exportSize(e.Bytes), until), e.URL}
+	link := lo.Ternary(e.URLExpiresAt.IsZero(), []string{},
+		[]string{fmt.Sprintf("The link works until %s; whisk export show %s signs a new one.", e.URLExpiresAt.In(loc).Format("15:04"), e.ID)})
+	return lo.Ternary(e.Status != apitypes.ExportDone,
+		[]string{fmt.Sprintf("Export %s is %s.", e.ID, e.Status)},
+		slices.Concat(ready, link))
 }
 
 func exportResult(org string, e api.Export) map[string]any {
@@ -136,30 +132,6 @@ func runningExport(err error) (string, bool) {
 	return id, id != ""
 }
 
-func followExport(ctx context.Context, client *api.Client, org, id string, log io.Writer, every time.Duration) (api.Export, error) {
-	var last apitypes.ExportStatus
-	for {
-		e, err := api.Call(ctx, client, endpoints.GetExport, org, id)
-		if err != nil {
-			return e, err
-		}
-		if e.Status != last {
-			fmt.Fprintf(log, "export: %s is %s\n", id, e.Status)
-			last = e.Status
-		}
-		switch e.Status {
-		case apitypes.ExportDone, apitypes.ExportFailed, apitypes.ExportExpired:
-			return e, nil
-		case apitypes.ExportQueued, apitypes.ExportRunning:
-		}
-		select {
-		case <-ctx.Done():
-			return e, ctx.Err()
-		case <-time.After(every):
-		}
-	}
-}
-
 func exportFailed(e api.Export) error {
 	if e.Error == nil {
 		return output.New("EXPORT_FAILED", "Export "+e.ID+" ended "+string(e.Status)+" without a link.",
@@ -182,4 +154,8 @@ func exportSize(n int64) string {
 		return fmt.Sprintf("%d KB", n>>10)
 	}
 	return fmt.Sprintf("%d bytes", n)
+}
+
+func textBlocks(lines []string) []reportBlock {
+	return lo.Map(lines, func(l string, _ int) reportBlock { return reportBlock{Text: l} })
 }

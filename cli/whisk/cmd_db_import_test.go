@@ -1,72 +1,69 @@
 package whisk
 
 import (
-	"encoding/json"
-	"io"
-	"net/http"
-	"net/http/httptest"
+	"errors"
 	"os"
-	"path/filepath"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/whisk-run/cli/internal/output"
 )
 
-func importAPI(t *testing.T, uploaded *string, restoreBody *map[string]any) *httptest.Server {
-	mux := http.NewServeMux()
-	var srv *httptest.Server
-	app := "/v1/orgs/acme/apps/crm"
-	mux.HandleFunc("POST "+app+"/db/imports", func(w http.ResponseWriter, r *http.Request) {
-		var body map[string]any
-		_ = json.NewDecoder(r.Body).Decode(&body)
-		if body["bytes"] != float64(len("PGDMP")+4) {
-			t.Errorf("authorised for %v bytes", body["bytes"])
-		}
-		writeJSON(w, 201, map[string]any{"id": "imp1", "url": srv.URL + "/store/bucket", "method": "POST",
-			"fields": map[string]any{"key": "imports/a1/imp1.pgc", "policy": "p", "Content-Type": "application/octet-stream"}, "max_bytes": body["bytes"], "expires_at": "2026-10-09T03:00:00Z"})
-	})
-	mux.HandleFunc("POST /store/bucket", func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("Authorization") != "" {
-			t.Error("the store was sent the token")
-		}
-		f, _, err := r.FormFile("file")
-		if err != nil {
-			t.Fatal(err)
-		}
-		b, _ := io.ReadAll(f)
-		*uploaded = string(b)
-		w.WriteHeader(204)
-	})
-	mux.HandleFunc("POST "+app+"/restore", func(w http.ResponseWriter, r *http.Request) {
-		_ = json.NewDecoder(r.Body).Decode(restoreBody)
-		writeJSON(w, 202, map[string]any{"id": "r9", "environment": "production", "import": "imp1", "swap": (*restoreBody)["swap"], "status": "queued", "created_at": "2026-10-09T02:00:00Z"})
-	})
-	mux.HandleFunc("GET "+app+"/restores/r9", func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, 200, map[string]any{"id": "r9", "environment": "production", "import": "imp1", "swap": true, "status": "done",
-			"target_database": "app_a1", "previous_database": "app_a1_pre_1", "created_at": "2026-10-09T02:00:00Z"})
-	})
-	srv = httptest.NewServer(mux)
-	return srv
+type fakeInfo struct {
+	dir  bool
+	size int64
 }
 
-func TestDBImportRefusesOtherFiles(t *testing.T) {
-	var uploaded string
-	var restoreBody map[string]any
-	srv := importAPI(t, &uploaded, &restoreBody)
-	defer srv.Close()
-	dir := boundDir(t, srv.URL)
-	plain := filepath.Join(dir, "plain.sql")
-	must(t, os.WriteFile(plain, []byte("--\n-- PostgreSQL database dump\n"), 0o600))
-	for _, path := range []string{plain, filepath.Join(dir, "missing.dump"), dir} {
-		r := runRemote(t, dir, srv.URL, nil, "db", "import", path, "--json")
-		if r.Code != 3 && r.Code != 1 || errCode(r) != "INVALID_REQUEST" {
-			t.Errorf("%s: %+v", path, r)
+func (f fakeInfo) Name() string       { return "x" }
+func (f fakeInfo) Size() int64        { return f.size }
+func (f fakeInfo) Mode() os.FileMode  { return 0 }
+func (f fakeInfo) ModTime() time.Time { return time.Time{} }
+func (f fakeInfo) IsDir() bool        { return f.dir }
+func (f fakeInfo) Sys() any           { return nil }
+
+func TestDumpProblem(t *testing.T) {
+	boom := errors.New("boom")
+	for _, c := range []struct {
+		name             string
+		info             os.FileInfo
+		statErr, readErr error
+		head             []byte
+		seekErr          error
+		want             string
+	}{
+		{"custom dump", fakeInfo{size: 9}, nil, nil, []byte("PGDMP"), nil, ""},
+		{"plain sql", fakeInfo{}, nil, nil, []byte("--\n-- "), nil, "it is not a pg_dump custom-format archive"},
+		{"directory", fakeInfo{dir: true}, nil, boom, []byte{0, 0, 0, 0, 0}, nil, "it is a directory"},
+		{"stat failed", nil, boom, nil, []byte("PGDMP"), nil, "boom"},
+		{"short read", fakeInfo{}, nil, boom, []byte("PG\x00\x00\x00"), nil, "boom"},
+		{"seek failed", fakeInfo{}, nil, nil, []byte("PGDMP"), boom, "boom"},
+	} {
+		got := dumpProblem(c.info, c.statErr, c.readErr, c.head, c.seekErr)
+		text := ""
+		if got != nil {
+			text = got.Error()
+		}
+		if text != c.want {
+			t.Errorf("%s: got %q want %q", c.name, text, c.want)
 		}
 	}
-	r := runRemote(t, dir, srv.URL, nil, "db", "import", plain, "--json")
-	if !strings.Contains(r.Stdout+r.Stderr, "pg_dump -Fc") {
-		t.Errorf("the refusal does not say how to make the dump: %+v", r)
+}
+
+func TestDumpErrors(t *testing.T) {
+	e := dumpError("a.sql", errors.New("it is not a pg_dump custom-format archive"))
+	if !strings.Contains(e.Error(), "Cannot import a.sql: it is not") {
+		t.Errorf("message: %v", e)
 	}
-	if uploaded != "" || restoreBody != nil {
-		t.Errorf("something was sent: %q %v", uploaded, restoreBody)
+	var oe *output.Error
+	if !errors.As(e, &oe) || oe.Code != "INVALID_REQUEST" || !strings.Contains(oe.Fix, "pg_dump -Fc") {
+		t.Errorf("error: %+v", e)
+	}
+	o := dumpOpenError("m.dump", errors.New("no such file"))
+	if !strings.Contains(o.Error(), "Cannot read m.dump: no such file.") {
+		t.Errorf("open: %v", o)
+	}
+	if dumpSize(nil) != 0 || dumpSize(fakeInfo{size: 7}) != 7 {
+		t.Error("size")
 	}
 }

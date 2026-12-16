@@ -5,7 +5,6 @@ import (
 	"bytes"
 	"fmt"
 	"io"
-	"os"
 	"path/filepath"
 	"strings"
 
@@ -93,73 +92,66 @@ func secretNames(all []api.Secret) []string {
 	return out
 }
 
-func (s *session) secretValues(names []string, envFile string, fromStdin bool) ([]secretValue, error) {
-	if envFile != "" {
-		raw, err := s.readEnvFile(envFile)
-		if err != nil {
-			return nil, err
-		}
-		values, err := parseEnvFile(raw)
-		if err != nil {
-			return nil, err
-		}
-		return pickSecretValues(values, names)
-	}
-	if len(names) == 0 {
-		return nil, output.New("INVALID_REQUEST", "No secret named.", "Pass the name: whisk secrets set NAME, with the value on stdin or typed at the prompt, or pass --from-env FILE.", nil)
-	}
-	if s.env.ReadHidden != nil && !fromStdin {
-		out := make([]secretValue, 0, len(names))
-		for _, name := range names {
-			fmt.Fprintf(s.env.Stderr, "Value for %s (not shown): ", name)
-			raw, err := s.env.ReadHidden()
-			fmt.Fprintln(s.env.Stderr)
-			if err != nil {
-				return nil, output.New("CLI_ERROR", "The value could not be read: "+err.Error(), "Type the value at the prompt, or pipe it in on stdin.", nil)
-			}
-			if len(raw) == 0 {
-				return nil, emptyValue(name)
-			}
-			out = append(out, secretValue{Name: name, Value: string(raw)})
-		}
-		return out, nil
-	}
-	if len(names) > 1 {
-		return nil, output.New("INVALID_REQUEST", "Stdin holds one value, and several names were given.",
+type secretPlan struct{ File, Prompt bool }
+
+func secretSource(names []string, envFile string, fromStdin, canPrompt bool) (secretPlan, *output.Error) {
+	switch {
+	case envFile != "":
+		return secretPlan{File: true}, nil
+	case len(names) == 0:
+		return secretPlan{}, output.New("INVALID_REQUEST", "No secret named.", "Pass the name: whisk secrets set NAME, with the value on stdin or typed at the prompt, or pass --from-env FILE.", nil)
+	case canPrompt && !fromStdin:
+		return secretPlan{Prompt: true}, nil
+	case len(names) > 1:
+		return secretPlan{}, output.New("INVALID_REQUEST", "Stdin holds one value, and several names were given.",
 			"Set one name at a time with its value on stdin, or put NAME=VALUE lines in a file and pass --from-env FILE (or --from-env - for stdin).", map[string]any{"names": names})
 	}
-	raw, err := io.ReadAll(io.LimitReader(s.env.Stdin, 1<<20))
+	return secretPlan{}, nil
+}
+
+func promptLine(name string) string { return "Value for " + name + " (not shown): " }
+
+func promptedValue(name string, raw []byte, err error) (secretValue, *output.Error) {
+	switch {
+	case err != nil:
+		return secretValue{}, output.New("CLI_ERROR", "The value could not be read: "+err.Error(), "Type the value at the prompt, or pipe it in on stdin.", nil)
+	case len(raw) == 0:
+		return secretValue{}, emptyValue(name)
+	}
+	return secretValue{Name: name, Value: string(raw)}, nil
+}
+
+func stdinSecret(name string, raw []byte, err error) ([]secretValue, *output.Error) {
 	if err != nil {
 		return nil, output.New("CLI_ERROR", "Stdin could not be read: "+err.Error(), "Pipe the value in on stdin.", nil)
 	}
 	value := stdinValue(raw)
 	if value == "" {
-		return nil, emptyValue(names[0])
+		return nil, emptyValue(name)
 	}
-	return []secretValue{{Name: names[0], Value: value}}, nil
+	return []secretValue{{Name: name, Value: value}}, nil
 }
 
-func emptyValue(name string) error {
+func emptyValue(name string) *output.Error {
 	return output.New("INVALID_REQUEST", "No value came for "+name+".",
 		"Pipe the value in on stdin (for example: printenv "+name+" | whisk secrets set "+name+"), or type it at the prompt on a terminal.", map[string]any{"name": name})
 }
 
-func (s *session) readEnvFile(path string) ([]byte, error) {
-	if path == "-" {
-		raw, err := io.ReadAll(io.LimitReader(s.env.Stdin, 4<<20))
-		if err != nil {
-			return nil, output.New("CLI_ERROR", "Stdin could not be read: "+err.Error(), "Pipe NAME=VALUE lines in on stdin.", nil)
-		}
-		return raw, nil
+func envFileIsStdin(path string) bool { return path == "-" }
+
+func envFilePath(dir, path string) string {
+	if filepath.IsAbs(path) {
+		return path
 	}
-	if !filepath.IsAbs(path) {
-		path = filepath.Join(s.env.Dir, path)
-	}
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		return nil, output.New("INVALID_REQUEST", "The file could not be read: "+err.Error(), "Pass the path of a file of NAME=VALUE lines, relative to the working directory, or - for stdin.", map[string]any{"file": path})
-	}
-	return raw, nil
+	return filepath.Join(dir, path)
+}
+
+func envFileStdinError(err error) *output.Error {
+	return output.New("CLI_ERROR", "Stdin could not be read: "+err.Error(), "Pipe NAME=VALUE lines in on stdin.", nil)
+}
+
+func envFileReadError(path string, err error) *output.Error {
+	return output.New("INVALID_REQUEST", "The file could not be read: "+err.Error(), "Pass the path of a file of NAME=VALUE lines, relative to the working directory, or - for stdin.", map[string]any{"file": path})
 }
 
 func stdinValue(raw []byte) string {

@@ -1,24 +1,21 @@
 package whisk
 
 import (
-	"bytes"
-	"context"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
-	"net/http"
 	"os"
 	"strings"
 	"time"
 
+	"github.com/samber/lo"
 	"github.com/spf13/cobra"
 
 	"github.com/whisk-run/cli/internal/api"
 	"github.com/whisk-run/cli/internal/output"
 	"github.com/whisk-run/contract/endpoints"
 	"github.com/whisk-run/contract/inbound"
-	"github.com/whisk-run/contract/run/runhttp"
 )
 
 func inboxCmd(s *session) *cobra.Command {
@@ -283,22 +280,13 @@ func baseName(p string) string {
 	return p
 }
 
-func sendToStub(ctx context.Context, url string, raw []byte) (map[string]any, error) {
-	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
-	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(raw))
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("Content-Type", "message/rfc822")
-	resp, err := runhttp.Client(30 * time.Second).Do(req)
-	if err != nil {
-		return nil, output.New("DEV_NOT_RUNNING", "Nothing answered at "+url+": "+err.Error(),
-			"Start the app with whisk dev in another terminal, or pass --port with the port it was started on.", map[string]any{"url": url})
-	}
-	defer resp.Body.Close()
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	if resp.StatusCode >= 300 {
+func stubDown(url string, err error) *output.Error {
+	return output.New("DEV_NOT_RUNNING", "Nothing answered at "+url+": "+err.Error(),
+		"Start the app with whisk dev in another terminal, or pass --port with the port it was started on.", map[string]any{"url": url})
+}
+
+func stubReply(url string, status int, body []byte) (map[string]any, *output.Error) {
+	if status >= 300 {
 		var e struct {
 			Error struct {
 				Code    string         `json:"code"`
@@ -310,15 +298,15 @@ func sendToStub(ctx context.Context, url string, raw []byte) (map[string]any, er
 		if json.Unmarshal(body, &e) == nil && e.Error.Code != "" {
 			return nil, output.New(e.Error.Code, e.Error.Message, e.Error.Fix, e.Error.Details)
 		}
-		return nil, output.New("DEV_NOT_RUNNING", fmt.Sprintf("%s answered %d, not the stub's inbox.", url, resp.StatusCode),
-			"Check that whisk dev is running for this app, and pass --port with the port it was started on.", map[string]any{"url": url, "status": resp.StatusCode})
+		return nil, output.New("DEV_NOT_RUNNING", fmt.Sprintf("%s answered %d, not the stub's inbox.", url, status),
+			"Check that whisk dev is running for this app, and pass --port with the port it was started on.", map[string]any{"url": url, "status": status})
 	}
-	out := map[string]any{}
+	var out map[string]any
 	if err := json.Unmarshal(body, &out); err != nil {
 		return nil, output.New("DEV_NOT_RUNNING", url+" did not answer as the stub's inbox does.",
 			"Check that whisk dev is running for this app, and pass --port with the port it was started on.", map[string]any{"url": url})
 	}
-	return out, nil
+	return lo.Ternary(out == nil, map[string]any{}, out), nil
 }
 
 func rawKey(got map[string]any) any {

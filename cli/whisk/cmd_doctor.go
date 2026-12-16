@@ -1,7 +1,6 @@
 package whisk
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -9,19 +8,17 @@ import (
 	"runtime"
 	"strconv"
 
+	"github.com/samber/lo"
 	"github.com/spf13/cobra"
 
 	"github.com/whisk-run/cli/doctor"
 	"github.com/whisk-run/cli/internal/api"
-	"github.com/whisk-run/cli/internal/config"
 	"github.com/whisk-run/cli/internal/output"
 	rules "github.com/whisk-run/contract/doctor"
-	"github.com/whisk-run/contract/endpoints"
 )
 
-func doctorCmd(s *session) *cobra.Command {
-	var fix bool
-	c := &cobra.Command{
+func doctorCommand(run func(*cobra.Command, []string) error) *cobra.Command {
+	return &cobra.Command{
 		Use:   "doctor",
 		Short: "Check the repository against the conventions before pushing",
 		Long: `Runs every rule from doctor-rules.md locally. When the directory is bound to an app and a token is
@@ -30,68 +27,50 @@ check of the local lockfiles before they are deployed and the live image's packa
 Exit 3 when any error remains.
 --fix applies the safe fixes and reports what changed.`,
 		Args: cobra.NoArgs,
-		RunE: func(cmd *cobra.Command, args []string) error {
-			opts := doctor.Options{Dir: s.env.Dir, Fix: fix}
-			b, bound, _ := config.LoadBinding(s.env.Dir)
-			org, app := b.Org, b.App
-			if s.orgFlag != "" && s.appFlag != "" {
-				org, app = s.orgFlag, s.appFlag
-			}
-			if client, _, err := s.client(); err == nil {
-				opts.Org, opts.App = org, app
-				opts.OtherApps = func(ctx context.Context) ([]doctor.OtherApp, error) {
-					orgs, err := packagesEverywhere(ctx, client)
-					return otherApps(orgs), doctorPlatformErr(err)
-				}
-			}
-			if ok := bound; ok || (s.orgFlag != "" && s.appFlag != "") {
-				if client, _, err := s.client(); err == nil {
-					opts.Validate = func(ctx context.Context, m []byte) (api.Validation, error) {
-						v, err := client.Validate(ctx, org, app, m)
-						return v, doctorPlatformErr(err)
-					}
-					opts.Packages = func(ctx context.Context) (api.Packages, error) {
-						p, err := api.Call(ctx, client, endpoints.GetPackages, org, app)
-						return p, doctorPlatformErr(err)
-					}
-					opts.CheckLockfiles = func(ctx context.Context, files []api.Lockfile) (api.PackageCheck, error) {
-						c, err := client.CheckPackages(ctx, org, app, files)
-						return c, doctorPlatformErr(err)
-					}
-					if ok {
-						opts.BoundGitURL = func(ctx context.Context) (string, error) {
-							a, err := api.Call(ctx, client, endpoints.GetApp, b.Org, b.App)
-							return a.GitURL, doctorPlatformErr(err)
-						}
-					}
-				}
-			}
-			rep, err := doctor.Run(s.ctx, opts)
-			if err != nil {
-				return err
-			}
-			result := map[string]any{"ok": rep.OK(), "errors": rep.Errors, "warnings": rep.Warnings, "findings": nonNil(rep.Findings), "fixed": nonNilStrings(rep.Fixed), "skipped": nonNilStrings(rep.Skipped)}
-			if rep.Plan != "" {
-				result["plan"] = rep.Plan
-			}
-			if rep.OtherApps != nil {
-				result["other_apps"] = rep.OtherApps
-			}
-			if rep.OK() {
-				s.printer.Result(result, func(w io.Writer) { printReport(s.printer, w, rep) })
-				return nil
-			}
-			if !s.printer.JSON {
-				printReport(s.printer, s.env.Stdout, rep)
-			}
-			e := output.New("DOCTOR_FAILED", strconv.Itoa(rep.Errors)+" error(s) must be fixed before deploying.",
-				"Fix each finding (details.findings, or the list above; the fix says how); whisk doctor --fix applies the safe ones.", result)
-			e.Exit = output.ExitValidation
-			return e
-		},
+		RunE: run,
 	}
-	c.Flags().BoolVar(&fix, "fix", false, "apply the safe fixes")
-	return c
+}
+
+func doctorTarget(boundOrg, boundApp, orgFlag, appFlag string) (string, string) {
+	if orgFlag != "" && appFlag != "" {
+		return orgFlag, appFlag
+	}
+	return boundOrg, boundApp
+}
+
+func doctorAsksPlatform(bound bool, orgFlag, appFlag string) bool {
+	return bound || (orgFlag != "" && appFlag != "")
+}
+
+func doctorResult(rep doctor.Report) map[string]any {
+	result := map[string]any{"ok": rep.OK(), "errors": rep.Errors, "warnings": rep.Warnings, "findings": nonNil(rep.Findings), "fixed": nonNilStrings(rep.Fixed), "skipped": nonNilStrings(rep.Skipped)}
+	plan := map[string]any{}
+	if rep.Plan != "" {
+		plan = map[string]any{"plan": rep.Plan}
+	}
+	others := map[string]any{}
+	if rep.OtherApps != nil {
+		others = map[string]any{"other_apps": rep.OtherApps}
+	}
+	return lo.Assign(result, plan, others)
+}
+
+type doctorVerdict struct {
+	Result      map[string]any
+	Passed      bool
+	PrintReport bool
+	Err         *output.Error
+}
+
+func doctorOutcome(rep doctor.Report, json bool) doctorVerdict {
+	result := doctorResult(rep)
+	if rep.OK() {
+		return doctorVerdict{Result: result, Passed: true}
+	}
+	e := output.New("DOCTOR_FAILED", strconv.Itoa(rep.Errors)+" error(s) must be fixed before deploying.",
+		"Fix each finding (details.findings, or the list above; the fix says how); whisk doctor --fix applies the safe ones.", result)
+	failure := &output.Error{Code: e.Code, Message: e.Message, Fix: e.Fix, Docs: e.Docs, Details: e.Details, Status: e.Status, Exit: output.ExitValidation}
+	return doctorVerdict{Result: result, PrintReport: !json, Err: failure}
 }
 
 func doctorPlatformErr(err error) error {

@@ -1,210 +1,371 @@
 package whisk
 
 import (
-	"encoding/json"
-	"io"
-	"net/http"
-	"net/http/httptest"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
-	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/whisk-run/cli/internal/api"
+	"github.com/whisk-run/cli/internal/output"
 	"github.com/whisk-run/contract/apitypes"
 )
 
-func uploadsAPI(t *testing.T, authorised *map[string]any, stored *string, storedType *string, status string) *httptest.Server {
-	mux := http.NewServeMux()
-	var srv *httptest.Server
-	var reads atomic.Int32
-	app := "/v1/orgs/acme/apps/crm"
-	record := func(stage int32) map[string]any {
-		u := map[string]any{"id": "01UP", "key": "app/a1/01UP-hero.mp4", "filename": "hero.mp4", "bytes": 9,
-			"content_type": "video/mp4", "status": "authorised", "visibility": "public", "authorised_by": "u1",
-			"authorised_at": "2026-10-19T01:00:00Z",
-			"media": map[string]any{"status": "pending", "kind": "video", "outputs": []any{}, "path": "/.whisk/media/01UP",
-				"url": "https://crm--acme.whisk.page/.whisk/media/01UP", "html": `<whisk-video media="01UP"></whisk-video>`}}
-		if stage > 0 {
-			u["status"] = status
-			u["media"].(map[string]any)["status"] = "ready"
+func TestFollowStep(t *testing.T) {
+	media := func(s apitypes.MediaStatus) *apitypes.UploadMedia { return &apitypes.UploadMedia{Status: s} }
+	for _, c := range []struct {
+		name  string
+		u     api.Upload
+		last  string
+		stage string
+		say   bool
+		done  bool
+	}{
+		{"first look says the stage", api.Upload{Status: "authorised"}, "", "waiting for its scan", true, false},
+		{"the same stage is not said again", api.Upload{Status: "authorised"}, "waiting for its scan", "waiting for its scan", false, false},
+		{"a new stage is said", api.Upload{Status: "missing"}, "waiting for its scan", "waiting for the file to arrive", true, false},
+		{"converting goes on", api.Upload{Status: "clean", Media: media("converting")}, "scanned, conversion queued", "scanned, converting", true, false},
+		{"unscanned and ready stops", api.Upload{Status: "unscanned", Media: media("ready")}, "", "stored without a virus scan, ready to play", true, true},
+		{"settled and unchanged stops silently", api.Upload{Status: "clean"}, "scanned", "scanned", false, true},
+		{"infected stops", api.Upload{Status: "infected", Media: media("pending")}, "scanned", "quarantined", true, true},
+	} {
+		got := uploadFollowStep("01UP", c.u, c.last)
+		if got.Stage != c.stage || got.Say != c.say || got.Done != c.done || got.Line != "upload: 01UP is "+c.stage+"\n" {
+			t.Errorf("%s: %+v", c.name, got)
 		}
-		return u
-	}
-	mux.HandleFunc("POST "+app+"/uploads", func(w http.ResponseWriter, r *http.Request) {
-		_ = json.NewDecoder(r.Body).Decode(authorised)
-		writeJSON(w, 201, map[string]any{"id": "01UP", "key": "app/a1/01UP-hero.mp4", "url": srv.URL + "/store/bucket", "method": "POST",
-			"fields":    map[string]any{"key": "app/a1/01UP-hero.mp4", "policy": "p", "Content-Type": (*authorised)["content_type"]},
-			"max_bytes": (*authorised)["max_bytes"], "expires_at": "2026-10-19T02:00:00Z"})
-	})
-	mux.HandleFunc("POST /store/bucket", func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("Authorization") != "" {
-			t.Error("the store was sent the token")
-		}
-		if r.ContentLength <= 0 {
-			t.Error("the post's length was not known up front")
-		}
-		*storedType = r.FormValue("Content-Type")
-		f, h, err := r.FormFile("file")
-		if err != nil {
-			t.Fatal(err)
-		}
-		if h.Filename != "hero.mp4" {
-			t.Errorf("the file part is named %q", h.Filename)
-		}
-		b, _ := io.ReadAll(f)
-		*stored = string(b)
-		w.WriteHeader(204)
-	})
-	mux.HandleFunc("GET "+app+"/uploads/01UP", func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, 200, record(reads.Add(1)-1))
-	})
-	mux.HandleFunc("GET "+app+"/uploads", func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, 200, map[string]any{"items": []any{record(1)}})
-	})
-	mux.HandleFunc("PATCH "+app+"/uploads/01UP", func(w http.ResponseWriter, r *http.Request) {
-		var in map[string]any
-		_ = json.NewDecoder(r.Body).Decode(&in)
-		u := record(1)
-		u["path"] = in["path"]
-		(*authorised)["patched_path"] = in["path"]
-		writeJSON(w, 200, u)
-	})
-	srv = httptest.NewServer(mux)
-	return srv
-}
-
-func TestUploadsAdd(t *testing.T) {
-	defer func(old time.Duration) { uploadPoll = old }(uploadPoll)
-	uploadPoll = time.Millisecond
-	var authorised map[string]any
-	var stored, storedType string
-	srv := uploadsAPI(t, &authorised, &stored, &storedType, "unscanned")
-	defer srv.Close()
-	dir := boundDir(t, srv.URL)
-	must(t, os.WriteFile(filepath.Join(dir, "hero.mp4"), []byte("\x00\x00\x00\x18ftyp"), 0o600))
-
-	r := runRemote(t, dir, srv.URL, nil, "uploads", "add", "hero.mp4", "--public", "--wait", "--json")
-	if r.Code != 0 {
-		t.Fatalf("uploads add: %+v", r)
-	}
-	if authorised["filename"] != "hero.mp4" || authorised["content_type"] != "video/mp4" || authorised["max_bytes"] != float64(8) || authorised["visibility"] != "public" {
-		t.Errorf("authorised %v", authorised)
-	}
-	if stored != "\x00\x00\x00\x18ftyp" || storedType != "video/mp4" {
-		t.Errorf("the store got %q as %q", stored, storedType)
-	}
-	ups := r.JSON["uploads"].([]any)
-	got := ups[0].(map[string]any)
-	if len(ups) != 1 || got["id"] != "01UP" || got["media"].(map[string]any)["status"] != "ready" {
-		t.Errorf("result %v", r.JSON)
-	}
-	if strings.Contains(r.Stderr, "upload: 01UP is") {
-		t.Errorf("--json printed the stages: %q", r.Stderr)
-	}
-
-	r = runRemote(t, dir, srv.URL, nil, "uploads", "add", "hero.mp4", "--public", "--wait")
-	if r.Code != 0 || !strings.Contains(r.Stdout, "stored without a virus scan, ready to play") {
-		t.Errorf("the stage = %+v", r)
 	}
 }
 
-func TestUploadsAddOverTheScanLimit(t *testing.T) {
-	uploadPoll = time.Millisecond
-	var authorised map[string]any
-	var stored, storedType string
-	srv := uploadsAPI(t, &authorised, &stored, &storedType, "unscanned")
-	defer srv.Close()
-	dir := boundDir(t, srv.URL)
-	f, err := os.Create(filepath.Join(dir, "archive.tar"))
-	must(t, err)
-	must(t, f.Truncate(180<<20))
-	must(t, f.Close())
-	files, err := openUploads(dir, []string{"archive.tar"}, "", false)
-	must(t, err)
-	defer files[0].file.Close()
-	if files[0].size <= scanMaxBytes {
-		t.Fatalf("size %d", files[0].size)
-	}
-	if !strings.Contains(uploadScanNote(files[0], 0), "archive.tar is 180 MB, over the 100 MB the virus scan reads, so it is stored without a scan") {
-		t.Errorf("note = %q", uploadScanNote(files[0], 0))
-	}
-	if uploadScanNote(uploadFile{name: "small.jpg", size: scanMaxBytes}, 0) != "" || uploadScanNote(uploadFile{name: "big.jpg", size: 60 << 20}, 50<<20) == "" {
-		t.Error("a file at the limit got a note")
-	}
-}
-
-func TestUploadsAddPrivateByDefault(t *testing.T) {
-	var authorised map[string]any
-	var stored, storedType string
-	srv := uploadsAPI(t, &authorised, &stored, &storedType, "unscanned")
-	defer srv.Close()
-	dir := boundDir(t, srv.URL)
-	must(t, os.WriteFile(filepath.Join(dir, "hero.mp4"), []byte("video-bit"), 0o600))
-
-	r := runRemote(t, dir, srv.URL, nil, "uploads", "add", "hero.mp4")
-	if r.Code != 0 || authorised["visibility"] != "private" {
-		t.Fatalf("uploads add: %+v %v", r, authorised)
-	}
-	for _, want := range []string{"01UP  hero.mp4", "plays at https://crm--acme.whisk.page/.whisk/media/01UP", `<whisk-video media="01UP">`, "whisk uploads show 01UP --wait"} {
-		if !strings.Contains(r.Stdout, want) {
-			t.Errorf("stdout lacks %q: %s", want, r.Stdout)
+func TestUploadStage(t *testing.T) {
+	media := func(s apitypes.MediaStatus) *apitypes.UploadMedia { return &apitypes.UploadMedia{Status: s} }
+	for _, c := range []struct {
+		u    api.Upload
+		want string
+	}{
+		{api.Upload{Status: "authorised"}, "waiting for its scan"},
+		{api.Upload{Status: "unscanned", Media: media("ready")}, "stored without a virus scan, ready to play"},
+		{api.Upload{Status: "clean", Media: media("ready")}, "scanned, ready to play"},
+		{api.Upload{Status: "clean", Media: media("failed")}, "scanned, conversion failed"},
+		{api.Upload{Status: "clean", Media: media("held")}, "scanned, conversion held until the month turns"},
+		{api.Upload{Status: "infected", Media: media("pending")}, "quarantined"},
+		{api.Upload{Status: "other"}, "other"},
+	} {
+		if got := uploadStage(c.u); got != c.want {
+			t.Errorf("uploadStage(%s) = %q, want %q", c.u.Status, got, c.want)
 		}
 	}
-	if !strings.Contains(r.Stderr, "upload: 100%") {
-		t.Errorf("no progress: %q", r.Stderr)
-	}
 }
 
-func TestUploadsAddRefusesBeforeSending(t *testing.T) {
-	var authorised map[string]any
-	var stored, storedType string
-	srv := uploadsAPI(t, &authorised, &stored, &storedType, "clean")
-	defer srv.Close()
-	dir := boundDir(t, srv.URL)
-	must(t, os.WriteFile(filepath.Join(dir, "hero.mp4"), []byte("video-bit"), 0o600))
-	must(t, os.WriteFile(filepath.Join(dir, "empty.png"), nil, 0o600))
-	for _, bad := range []string{"missing.mp4", ".", "empty.png"} {
-		r := runRemote(t, dir, srv.URL, nil, "uploads", "add", "hero.mp4", bad, "--json")
-		if r.Code == 0 || errCode(r) != "INVALID_REQUEST" {
-			t.Errorf("%s: %+v", bad, r)
+func TestUploadScanNote(t *testing.T) {
+	for _, c := range []struct {
+		name  string
+		f     uploadFile
+		limit int64
+		want  string
+	}{
+		{"default limit, over", uploadFile{name: "archive.tar", size: 180 << 20}, 0, "upload: archive.tar is 180 MB, over the 100 MB the virus scan reads, so it is stored without a scan"},
+		{"default limit, at the limit", uploadFile{name: "small.jpg", size: scanMaxBytes}, 0, ""},
+		{"default limit, under", uploadFile{name: "small.jpg", size: 1 << 20}, 0, ""},
+		{"the server's limit, over", uploadFile{name: "big.jpg", size: 60 << 20}, 50 << 20, "upload: big.jpg is 60 MB, over the 50 MB the virus scan reads, so it is stored without a scan"},
+		{"the server's limit, at", uploadFile{name: "big.jpg", size: 50 << 20}, 50 << 20, ""},
+	} {
+		if got := uploadScanNote(c.f, c.limit); got != c.want {
+			t.Errorf("%s: %q, want %q", c.name, got, c.want)
 		}
 	}
-	if authorised != nil || stored != "" {
-		t.Errorf("something was sent: %v %q", authorised, stored)
+	if got := scanNoteLine(uploadFile{name: "a", size: 1}, 0); got != "" {
+		t.Errorf("no note should print nothing: %q", got)
 	}
 }
 
-func TestUploadsShowAndList(t *testing.T) {
-	var authorised map[string]any
-	var stored, storedType string
-	srv := uploadsAPI(t, &authorised, &stored, &storedType, "clean")
-	defer srv.Close()
-	dir := boundDir(t, srv.URL)
-
-	r := runRemote(t, dir, srv.URL, nil, "uploads", "show", "01UP", "--json")
-	if r.Code != 0 || r.JSON["upload"].(map[string]any)["status"] != "authorised" {
-		t.Errorf("show: %+v", r)
+func TestUploadText(t *testing.T) {
+	media := &apitypes.UploadMedia{Status: "pending", Path: "/.whisk/media/01UP", URL: "https://crm--acme.whisk.page/.whisk/media/01UP", HTML: `<whisk-video media="01UP"></whisk-video>`}
+	for _, c := range []struct {
+		name string
+		u    api.Upload
+		want string
+	}{
+		{"a public video", api.Upload{ID: "01UP", Filename: "hero.mp4", Visibility: "public", Bytes: 9, Status: "clean", Media: &apitypes.UploadMedia{Status: "ready", Path: media.Path, URL: media.URL, HTML: media.HTML}},
+			"01UP  hero.mp4  public  1 KB  scanned, ready to play\n  plays at https://crm--acme.whisk.page/.whisk/media/01UP\n  <whisk-video media=\"01UP\"></whisk-video>\n"},
+		{"a video's path when it has no address", api.Upload{ID: "01UP", Filename: "hero.mp4", Visibility: "private", Bytes: 9, Status: "authorised", Media: &apitypes.UploadMedia{Status: "pending", Path: "/.whisk/media/01UP"}},
+			"01UP  hero.mp4  private  1 KB  waiting for its scan, conversion queued\n  plays at /.whisk/media/01UP\n"},
+		{"a detail line", api.Upload{ID: "02", Filename: "a.pdf", Visibility: "private", Bytes: 2 << 20, Status: "unscanned", Detail: "too big to scan", FilePath: "/.whisk/file/02"},
+			"02  a.pdf  private  2 MB  stored without a virus scan\n  too big to scan\n  opens at /.whisk/file/02\n"},
+		{"an image", api.Upload{ID: "03", Filename: "a.jpg", Visibility: "public", Bytes: 5, Status: "clean", Image: &apitypes.UploadImage{Path: "/.whisk/img/03"}},
+			"03  a.jpg  public  1 KB  scanned\n  shows at /.whisk/img/03?w=800\n"},
+		{"an image that did not convert", api.Upload{ID: "03", Filename: "a.jpg", Visibility: "public", Bytes: 5, Status: "clean", Image: &apitypes.UploadImage{Path: "/.whisk/img/03", Detail: "not an image"}},
+			"03  a.jpg  public  1 KB  scanned\n  not an image\n"},
+		{"a path on the site", api.Upload{ID: "04", Filename: "a.pdf", Visibility: "public", Bytes: 5, Status: "clean", Path: "/docs/a.pdf", FileURL: "https://x/f"},
+			"04  a.pdf  public  1 KB  scanned\n  opens at https://x/f\n  on the site at /docs/a.pdf\n"},
+		{"a quarantined one shows no address", api.Upload{ID: "05", Filename: "bad.pdf", Visibility: "public", Bytes: 5, Status: "infected", Detail: "Eicar", Path: "/bad.pdf", FilePath: "/.whisk/file/05", Media: media},
+			"05  bad.pdf  public  1 KB  quarantined\n  Eicar\n"},
+	} {
+		if got := uploadText(c.u); got != c.want {
+			t.Errorf("%s:\n got %q\nwant %q", c.name, got, c.want)
+		}
 	}
-	r = runRemote(t, dir, srv.URL, nil, "uploads", "list")
-	if r.Code != 0 || !strings.Contains(r.Stdout, "01UP  hero.mp4  public") || !strings.Contains(r.Stdout, "scanned, ready to play") {
-		t.Errorf("list: %+v", r)
+	if got := showText(api.Upload{ID: "06", Filename: "a", Visibility: "private", Status: "clean", URL: "https://signed"}); !strings.HasSuffix(got, "  download (15 minutes): https://signed\n") {
+		t.Errorf("show text %q", got)
+	}
+	if got := setText(api.Upload{ID: "07", Filename: "a", Visibility: "public", Status: "clean", Canonical: "https://example.com/spec.pdf"}); !strings.HasSuffix(got, "  canonical https://example.com/spec.pdf\n") {
+		t.Errorf("set text %q", got)
+	}
+	if got := setText(api.Upload{ID: "07", Filename: "a", Visibility: "public", Status: "clean"}); strings.Contains(got, "canonical") {
+		t.Errorf("set text %q", got)
 	}
 }
 
-func TestUploadsShowQuarantined(t *testing.T) {
-	var authorised map[string]any
-	var stored, storedType string
-	srv := uploadsAPI(t, &authorised, &stored, &storedType, "infected")
-	defer srv.Close()
-	dir := boundDir(t, srv.URL)
-	defer func(old time.Duration) { uploadPoll = old }(uploadPoll)
-	uploadPoll = time.Millisecond
-	r := runRemote(t, dir, srv.URL, nil, "uploads", "show", "01UP", "--wait", "--json")
-	if r.Code == 0 || errCode(r) != "OBJECT_QUARANTINED" {
-		t.Errorf("show: %+v", r)
+func TestQuarantineOf(t *testing.T) {
+	for _, c := range []struct {
+		name    string
+		u       api.Upload
+		message string
+	}{
+		{"a clean upload", api.Upload{Status: "clean"}, ""},
+		{"flagged without a reason", api.Upload{ID: "01", Key: "k/01", Filename: "a.pdf", Status: "infected"}, "a.pdf was quarantined: a virus scanner flagged it."},
+		{"flagged with a reason", api.Upload{ID: "01", Key: "k/01", Filename: "a.pdf", Status: "infected", Detail: "Eicar-Test"}, "a.pdf was quarantined: Eicar-Test."},
+	} {
+		err := quarantineOf(c.u)
+		if c.message == "" {
+			if err != nil {
+				t.Errorf("%s: %v", c.name, err)
+			}
+			continue
+		}
+		var oe *output.Error
+		if !errors.As(err, &oe) || oe.Code != "OBJECT_QUARANTINED" || oe.Message != c.message || oe.Fix == "" || oe.Details["upload"] != "01" || oe.Details["key"] != "k/01" {
+			t.Errorf("%s: %+v", c.name, err)
+		}
+	}
+}
+
+func TestFollowWanted(t *testing.T) {
+	pending := api.Upload{Status: "authorised"}
+	done := api.Upload{Status: "clean"}
+	for _, c := range []struct {
+		wait bool
+		u    api.Upload
+		want bool
+	}{{true, pending, true}, {true, done, false}, {false, pending, false}, {false, done, false}} {
+		if got := followWanted(c.wait, c.u); got != c.want {
+			t.Errorf("followWanted(%v, %s) = %v", c.wait, c.u.Status, got)
+		}
+	}
+}
+
+func TestCheckUploadable(t *testing.T) {
+	for _, c := range []struct {
+		name   string
+		isDir  bool
+		size   int64
+		err    error
+		why    string
+		fixHas string
+	}{
+		{"a file", false, 9, nil, "", ""},
+		{"missing", false, 0, errors.New("open missing.mp4: no such file or directory"), "open missing.mp4: no such file or directory", "Pass the path of a file on this computer."},
+		{"a folder", true, 4096, nil, "it is a folder", "--keep-paths"},
+		{"empty", false, 0, nil, "it is empty", "something in it"},
+		{"at the limit", false, maxUploadBytes, nil, "", ""},
+		{"over 5 GB", false, maxUploadBytes + 1, nil, "it is 5.0 GB and one upload may be at most 5 GB", "Make the file smaller"},
+		{"an error beats a folder", true, 0, errors.New("boom"), "boom", "Pass the path"},
+	} {
+		got := checkUploadable("/w/f", c.isDir, c.size, c.err)
+		if c.why == "" {
+			if got != nil {
+				t.Errorf("%s: %+v", c.name, got)
+			}
+			continue
+		}
+		if got == nil || got.why != c.why || !strings.Contains(got.fix, c.fixHas) || got.path != "/w/f" {
+			t.Errorf("%s: %+v", c.name, got)
+			continue
+		}
+		oe := uploadRefusal(got)
+		if oe.Code != "INVALID_REQUEST" || oe.Message != "Cannot upload /w/f: "+c.why+"." || oe.Details["file"] != "/w/f" {
+			t.Errorf("%s: refusal %+v", c.name, oe)
+		}
+	}
+}
+
+func TestPathFlagRefusals(t *testing.T) {
+	open := uploadFile{file: &os.File{}}
+	for _, c := range []struct {
+		name   string
+		nargs  int
+		path   string
+		files  []uploadFile
+		args   []string
+		args1  string
+		target string
+	}{
+		{"no --path", 2, "", nil, nil, "", ""},
+		{"one file", 1, "/x", []uploadFile{open}, []string{"a"}, "", ""},
+		{"two files", 2, "/x", nil, nil, "--path names the path of one file.", ""},
+		{"a folder", 1, "/x", []uploadFile{{}}, []string{"media"}, "", "--path names the path of one file, and media is a folder."},
+		{"a folder with files", 1, "/x", []uploadFile{open, open}, []string{"media"}, "", "--path names the path of one file, and media is a folder."},
+	} {
+		got := pathArgsRefusal(c.nargs, c.path)
+		if (got == nil) != (c.args1 == "") || (got != nil && (got.Code != "INVALID_REQUEST" || got.Message != c.args1)) {
+			t.Errorf("%s: args %+v", c.name, got)
+		}
+		if c.args == nil {
+			continue
+		}
+		got = pathTargetRefusal(c.args, c.path, c.files)
+		if (got == nil) != (c.target == "") || (got != nil && (got.Code != "INVALID_REQUEST" || got.Message != c.target)) {
+			t.Errorf("%s: target %+v", c.name, got)
+		}
+	}
+}
+
+func TestWithSitePath(t *testing.T) {
+	files := []uploadFile{{name: "a"}}
+	if got := withSitePath(files, "/videos/a.mp4"); got[0].sitePath != "/videos/a.mp4" || files[0].sitePath != "" {
+		t.Errorf("%+v %+v", got, files)
+	}
+	if got := withSitePath(files, ""); got[0].sitePath != "" {
+		t.Errorf("%+v", got)
+	}
+}
+
+func TestTypeOfUpload(t *testing.T) {
+	for _, c := range []struct{ given, detected, want string }{
+		{"", "video/mp4", "video/mp4"},
+		{"application/pdf", "video/mp4", "application/pdf"},
+	} {
+		if got := typeOfUpload(c.given, c.detected); got != c.want {
+			t.Errorf("typeOfUpload(%q, %q) = %q", c.given, c.detected, got)
+		}
+	}
+}
+
+func TestResolvePath(t *testing.T) {
+	for _, c := range []struct{ dir, path, want string }{
+		{"/w", "hero.mp4", "/w/hero.mp4"},
+		{"/w", "/abs/hero.mp4", "/abs/hero.mp4"},
+		{"", "hero.mp4", "hero.mp4"},
+		{"/w", "media/../hero.mp4", "/w/hero.mp4"},
+	} {
+		if got := resolvePath(c.dir, c.path); got != c.want {
+			t.Errorf("resolvePath(%q, %q) = %q, want %q", c.dir, c.path, got, c.want)
+		}
+	}
+}
+
+func TestWalkAction(t *testing.T) {
+	for _, c := range []struct {
+		name           string
+		isDir, regular bool
+		want           walkStep
+	}{
+		{"hero.mp4", false, true, walkStep{Keep: true}},
+		{"posters", true, false, walkStep{Descend: true}},
+		{".DS_Store", false, true, walkStep{}},
+		{".git", true, false, walkStep{}},
+		{"link", false, false, walkStep{}},
+	} {
+		if got := walkAction(c.name, c.isDir, c.regular); got != c.want {
+			t.Errorf("walkAction(%q) = %+v, want %+v", c.name, got, c.want)
+		}
+	}
+	rels, err := joinWalks([]walkResult{{rels: []string{"a"}}, {rels: []string{"b/c", "b/d"}}, {}})
+	if err != nil || strings.Join(rels, ",") != "a,b/c,b/d" {
+		t.Errorf("joinWalks = %v %v", rels, err)
+	}
+	if _, err := joinWalks([]walkResult{{rels: []string{"a"}}, {err: errors.New("denied")}}); err == nil {
+		t.Error("an unreadable folder was passed over")
+	}
+}
+
+func TestUploadTargetsOf(t *testing.T) {
+	for _, c := range []struct {
+		name   string
+		keep   bool
+		facts  []argFacts
+		want   []uploadTarget
+		folder bool
+		why    string
+	}{
+		{"files without --keep-paths", false, []argFacts{{path: "/w/a.mp4"}, {path: "/w/b.mp4"}}, []uploadTarget{{"/w/a.mp4", ""}, {"/w/b.mp4", ""}}, false, ""},
+		{"a folder without --keep-paths is passed on to be refused", false, []argFacts{{path: "/w/media", isDir: true}}, []uploadTarget{{"/w/media", ""}}, false, ""},
+		{"a loose file with --keep-paths", true, []argFacts{{path: "/w/loose.pdf"}}, []uploadTarget{{"/w/loose.pdf", "/loose.pdf"}}, false, ""},
+		{"a missing file with --keep-paths", true, []argFacts{{path: "/w/missing.pdf"}}, []uploadTarget{{"/w/missing.pdf", "/missing.pdf"}}, false, ""},
+		{"a folder keeps each place under it", true, []argFacts{
+			{path: "/w/public", isDir: true, rels: []string{"posters/vlock install.jpg", "specs/bracket.step"}},
+			{path: "/w/loose.pdf"},
+		}, []uploadTarget{{"/w/public/posters/vlock install.jpg", "/posters/vlock install.jpg"}, {"/w/public/specs/bracket.step", "/specs/bracket.step"}, {"/w/loose.pdf", "/loose.pdf"}}, true, ""},
+		{"an empty folder", true, []argFacts{{path: "/w/empty", isDir: true}}, nil, false, "it holds no files"},
+		{"an unreadable folder", true, []argFacts{{path: "/w/locked", isDir: true, walkErr: errors.New("permission denied")}}, nil, false, "permission denied"},
+	} {
+		got, folder, terr := uploadTargetsOf(c.keep, c.facts)
+		if c.why != "" {
+			if terr == nil || terr.why != c.why || got != nil {
+				t.Errorf("%s: %+v %+v", c.name, got, terr)
+			}
+			continue
+		}
+		if terr != nil || folder != c.folder || len(got) != len(c.want) {
+			t.Errorf("%s: %+v %v %+v", c.name, got, folder, terr)
+			continue
+		}
+		for i := range got {
+			if got[i] != c.want[i] {
+				t.Errorf("%s: target %d = %+v, want %+v", c.name, i, got[i], c.want[i])
+			}
+		}
+	}
+}
+
+func TestUploadFileOf(t *testing.T) {
+	held := &os.File{}
+	if got := uploadFileOf(held, "/w/a.pdf", 3, "application/pdf", "/a.pdf", false); got.file != held || got.name != "a.pdf" || got.size != 3 || got.sitePath != "/a.pdf" {
+		t.Errorf("%+v", got)
+	}
+	if got := uploadFileOf(held, "/w/a.pdf", 3, "application/pdf", "/a.pdf", true); got.file != nil {
+		t.Errorf("a file in a folder is held open: %+v", got)
+	}
+}
+
+func TestResendPlan(t *testing.T) {
+	unit := 2 * time.Second
+	for _, c := range []struct {
+		name    string
+		code    string
+		attempt int
+		size    int64
+		again   bool
+		delay   time.Duration
+	}{
+		{"the store did not take it", "PLATFORM_UNAVAILABLE", 1, 3, true, unit},
+		{"second resend waits longer", "PLATFORM_UNAVAILABLE", 2, 3, true, 2 * unit},
+		{"gives up after two resends", "PLATFORM_UNAVAILABLE", 3, 3, false, 3 * unit},
+		{"a large file carries on in parts instead", "PLATFORM_UNAVAILABLE", 1, 100, false, unit},
+		{"at the parts size", "PLATFORM_UNAVAILABLE", 1, 16, true, unit},
+		{"another failure is final", "INVALID_REQUEST", 1, 3, false, unit},
+		{"no failure", "", 1, 3, false, unit},
+	} {
+		again, delay := resendPlan(c.code, c.attempt, c.size, 16, unit)
+		if again != c.again || delay != c.delay {
+			t.Errorf("%s: %v %v", c.name, again, delay)
+		}
+	}
+	if errCodeOf(output.New("PLATFORM_UNAVAILABLE", "m", "f", nil)) != "PLATFORM_UNAVAILABLE" || errCodeOf(errors.New("x")) != "" || errCodeOf(nil) != "" {
+		t.Error("errCodeOf")
+	}
+}
+
+func TestLocalCopies(t *testing.T) {
+	for _, c := range []struct {
+		transcode bool
+		ct        string
+		want      bool
+	}{{true, "video/mp4", true}, {true, "Audio/mpeg", true}, {true, "image/png", false}, {false, "video/mp4", false}} {
+		if got := localCopies(c.transcode, c.ct); got != c.want {
+			t.Errorf("localCopies(%v, %q) = %v", c.transcode, c.ct, got)
+		}
 	}
 }
 
@@ -255,58 +416,6 @@ func TestUploadSettled(t *testing.T) {
 	}
 }
 
-func TestUploadsAddWithAPath(t *testing.T) {
-	var authorised map[string]any
-	var stored, storedType string
-	srv := uploadsAPI(t, &authorised, &stored, &storedType, "clean")
-	defer srv.Close()
-	dir := boundDir(t, srv.URL)
-	must(t, os.WriteFile(filepath.Join(dir, "hero.mp4"), []byte("video-bit"), 0o600))
-	r := runRemote(t, dir, srv.URL, nil, "uploads", "add", "hero.mp4", "--public", "--path", "/videos/hero.mp4", "--json")
-	if r.Code != 0 || authorised["patched_path"] != "/videos/hero.mp4" || stored != "video-bit" {
-		t.Fatalf("uploads add --path: %+v %v", r, authorised)
-	}
-	if got := r.JSON["uploads"].([]any)[0].(map[string]any)["path"]; got != "/videos/hero.mp4" {
-		t.Errorf("result path %v", got)
-	}
-	must(t, os.MkdirAll(filepath.Join(dir, "media"), 0o700))
-	if r := runRemote(t, dir, srv.URL, nil, "uploads", "add", "media", "--path", "/x", "--json"); r.Code == 0 || errCode(r) != "INVALID_REQUEST" {
-		t.Errorf("--path with a folder: %+v", r)
-	}
-}
-
-func TestOpenUploadsKeepsPaths(t *testing.T) {
-	dir := t.TempDir()
-	for name, body := range map[string]string{
-		"public/posters/vlock install.jpg": "jpeg", "public/specs/bracket.step": "ISO-10303-21;",
-		"public/.DS_Store": "x", "public/.git/HEAD": "ref", "loose.pdf": "%PDF",
-	} {
-		must(t, os.MkdirAll(filepath.Dir(filepath.Join(dir, name)), 0o700))
-		must(t, os.WriteFile(filepath.Join(dir, name), []byte(body), 0o600))
-	}
-	files, err := openUploads(dir, []string{"public", "loose.pdf"}, "", true)
-	must(t, err)
-	got := map[string]string{}
-	for _, f := range files {
-		got[f.sitePath] = f.contentType
-		if f.file != nil {
-			t.Errorf("%s is held open", f.path)
-		}
-	}
-	want := map[string]string{"/posters/vlock install.jpg": "image/jpeg", "/specs/bracket.step": "model/step", "/loose.pdf": "application/pdf"}
-	if len(got) != len(want) {
-		t.Errorf("site paths %v, want %v", got, want)
-	}
-	for p, ct := range want {
-		if got[p] != ct {
-			t.Errorf("%s: %q, want %q (all: %v)", p, got[p], ct, got)
-		}
-	}
-	if _, err := openUploads(dir, []string{"public"}, "", false); err == nil {
-		t.Error("a folder without --keep-paths was taken")
-	}
-}
-
 func TestAlreadyThere(t *testing.T) {
 	held := []api.Upload{
 		{ID: "02", Path: "/a.pdf", Bytes: 10, Status: apitypes.UploadClean, Visibility: "public"},
@@ -337,57 +446,18 @@ func TestAlreadyThere(t *testing.T) {
 	}
 }
 
-func TestUploadsAddSkipsWhatIsThere(t *testing.T) {
-	defer func(old time.Duration) { uploadRetry = old }(uploadRetry)
-	uploadRetry = time.Millisecond
-	mux := http.NewServeMux()
-	var srv *httptest.Server
-	app := "/v1/orgs/acme/apps/crm"
-	var posts, fails atomic.Int32
-	pages := map[string]any{
-		"":   map[string]any{"items": []any{map[string]any{"id": "09", "path": "/docs/a.pdf", "bytes": 3, "status": "clean", "visibility": "public"}}, "next_cursor": "09"},
-		"09": map[string]any{"items": []any{map[string]any{"id": "08", "path": "/docs/b.pdf", "bytes": 3, "status": "clean", "visibility": "public"}}, "next_cursor": ""},
+func TestFolderFilesReadsVisibleFiles(t *testing.T) {
+	dir := t.TempDir()
+	for _, name := range []string{"public/posters/a b.jpg", "public/specs/c.step", "public/.DS_Store", "public/.git/HEAD", "public/z.pdf"} {
+		must(t, os.MkdirAll(filepath.Dir(filepath.Join(dir, name)), 0o700))
+		must(t, os.WriteFile(filepath.Join(dir, name), []byte("x"), 0o600))
 	}
-	mux.HandleFunc("GET "+app+"/uploads", func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, 200, pages[r.URL.Query().Get("cursor")])
-	})
-	mux.HandleFunc("POST "+app+"/uploads", func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, 201, map[string]any{"id": "10", "key": "app/a1/10-c.pdf", "url": srv.URL + "/store", "method": "POST",
-			"fields": map[string]any{"key": "app/a1/10-c.pdf"}, "max_bytes": 3, "expires_at": "2026-10-19T02:00:00Z"})
-	})
-	mux.HandleFunc("POST /store", func(w http.ResponseWriter, r *http.Request) {
-		posts.Add(1)
-		if fails.Add(1) == 1 {
-			w.WriteHeader(502)
-			return
-		}
-		w.WriteHeader(204)
-	})
-	mux.HandleFunc("GET "+app+"/uploads/10", func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, 200, map[string]any{"id": "10", "status": "clean", "bytes": 3, "visibility": "public"})
-	})
-	mux.HandleFunc("PATCH "+app+"/uploads/10", func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, 200, map[string]any{"id": "10", "status": "clean", "bytes": 3, "visibility": "public", "path": "/docs/c.pdf"})
-	})
-	srv = httptest.NewServer(mux)
-	defer srv.Close()
-	dir := boundDir(t, srv.URL)
-	must(t, os.MkdirAll(filepath.Join(dir, "site", "docs"), 0o700))
-	for _, f := range []string{"a.pdf", "b.pdf", "c.pdf"} {
-		must(t, os.WriteFile(filepath.Join(dir, "site", "docs", f), []byte("pdf"), 0o600))
+	got, err := folderFiles(filepath.Join(dir, "public"))
+	must(t, err)
+	if want := "posters/a b.jpg,specs/c.step,z.pdf"; strings.Join(got, ",") != want {
+		t.Errorf("folderFiles = %v, want %s", got, want)
 	}
-	r := runRemote(t, dir, srv.URL, nil, "uploads", "add", "site", "--public", "--keep-paths", "--json")
-	if r.Code != 0 {
-		t.Fatalf("uploads add: %+v", r)
-	}
-	if n := posts.Load(); n != 2 {
-		t.Errorf("the store was sent %d posts, want 2: c.pdf, again after the store failed", n)
-	}
-	ids := []string{}
-	for _, u := range r.JSON["uploads"].([]any) {
-		ids = append(ids, u.(map[string]any)["id"].(string))
-	}
-	if strings.Join(ids, ",") != "09,08,10" {
-		t.Errorf("uploads %v", ids)
+	if _, err := folderFiles(filepath.Join(dir, "missing")); err == nil {
+		t.Error("a missing folder was read")
 	}
 }

@@ -1,47 +1,37 @@
 package whisk
 
-import (
-	"net/http"
-	"net/http/httptest"
-	"strings"
-	"testing"
-)
+import "testing"
 
-func TestUploadsSet(t *testing.T) {
-	st := &dataState{}
-	st.bodies = map[string][]map[string]any{}
-	mux := http.NewServeMux()
-	route := "PATCH /v1/orgs/acme/apps/crm/uploads/01PDF"
-	mux.HandleFunc(route, func(w http.ResponseWriter, r *http.Request) {
-		body := st.record(r)
-		canonical, _ := body["canonical"].(string)
-		writeJSON(w, 200, map[string]any{"id": "01PDF", "filename": "spec.pdf", "status": "clean", "visibility": "public",
-			"file_path": "/.whisk/file/01PDF", "canonical": canonical})
-	})
-	srv := httptest.NewServer(mux)
-	defer srv.Close()
-	dir := boundDir(t, srv.URL)
-
-	r := runRemote(t, dir, srv.URL, nil, "uploads", "set", "01PDF", "--canonical", "https://example.com/spec.pdf")
-	if r.Code != 0 || !strings.Contains(r.Stdout, "canonical https://example.com/spec.pdf") {
-		t.Fatalf("set canonical: %+v", r)
+func TestPatchUploadRequest(t *testing.T) {
+	str := func(s string) *string { return &s }
+	for _, c := range []struct {
+		name            string
+		public, private bool
+		canonical, path *string
+		visibility      string
+		refused         bool
+	}{
+		{"a canonical address", false, false, str("https://example.com/spec.pdf"), nil, "", false},
+		{"public and an empty canonical", true, false, str(""), nil, "public", false},
+		{"a path", false, false, nil, str("/specs/spec.pdf"), "", false},
+		{"an empty path names none", false, false, nil, str(""), "", false},
+		{"private", false, true, nil, nil, "private", false},
+		{"public wins when both are given", true, true, nil, nil, "public", false},
+		{"nothing to change", false, false, nil, nil, "", true},
+	} {
+		req, refusal := patchUploadRequest(c.public, c.private, c.canonical, c.path, "01PDF")
+		if c.refused {
+			if refusal == nil || refusal.Code != "INVALID_REQUEST" || refusal.Message != "Nothing to change." ||
+				refusal.Fix != "Pass --public, --private, --path <path> or --canonical <url>, such as: whisk uploads set 01PDF --canonical https://example.com/spec-sheet.pdf" {
+				t.Errorf("%s: %+v", c.name, refusal)
+			}
+			continue
+		}
+		if refusal != nil || req.Visibility != c.visibility || req.Canonical != c.canonical || req.Path != c.path {
+			t.Errorf("%s: %+v %+v", c.name, req, refusal)
+		}
 	}
-	if body := st.bodies[route][0]; body["canonical"] != "https://example.com/spec.pdf" || body["visibility"] != nil {
-		t.Errorf("sent %v", body)
-	}
-	if r := runRemote(t, dir, srv.URL, nil, "uploads", "set", "01PDF", "--public", "--canonical", ""); r.Code != 0 {
-		t.Fatalf("public, no canonical: %+v", r)
-	}
-	if body := st.bodies[route][1]; body["canonical"] != "" || body["visibility"] != "public" {
-		t.Errorf("sent %v", body)
-	}
-	if r := runRemote(t, dir, srv.URL, nil, "uploads", "set", "01PDF", "--path", "/specs/spec.pdf"); r.Code != 0 {
-		t.Fatalf("path: %+v", r)
-	}
-	if body := st.bodies[route][2]; body["path"] != "/specs/spec.pdf" || body["canonical"] != nil {
-		t.Errorf("sent %v", body)
-	}
-	if r := runRemote(t, dir, srv.URL, nil, "uploads", "set", "01PDF", "--json"); r.Code == 0 || errCode(r) != "INVALID_REQUEST" || len(st.bodies[route]) != 3 {
-		t.Errorf("nothing to change: %+v", r)
+	if changedString(false, "x") != nil || *changedString(true, "") != "" || *changedString(true, "x") != "x" {
+		t.Error("changedString")
 	}
 }

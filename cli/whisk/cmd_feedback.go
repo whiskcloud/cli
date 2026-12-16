@@ -2,129 +2,22 @@ package whisk
 
 import (
 	"fmt"
-	"io"
-	"runtime"
+	"slices"
 	"strings"
+	"time"
 
-	"github.com/spf13/cobra"
+	"github.com/samber/lo"
 
 	"github.com/whisk-run/cli/internal/api"
 	"github.com/whisk-run/cli/internal/config"
 	"github.com/whisk-run/cli/internal/output"
-	"github.com/whisk-run/contract/endpoints"
 )
-
-func feedbackCmd(s *session) *cobra.Command {
-	var f feedbackFlags
-	root := &cobra.Command{
-		Use:   `feedback "<what happened>" [--kind bug|difficulty|idea|praise] [--code CODE] [--command "whisk deploy"]`,
-		Short: "Tell the Whisk team what got in your way; every piece is read",
-		Long:  feedbackLong,
-		Args:  cobra.ArbitraryArgs,
-		RunE:  func(cmd *cobra.Command, args []string) error { return sendFeedback(s, f, args) },
-	}
-	f.bind(root)
-
-	var sf feedbackFlags
-	send := &cobra.Command{
-		Use:   `send "<what happened>" [--kind bug|difficulty|idea|praise] [--code CODE] [--command "whisk deploy"]`,
-		Short: "Tell the Whisk team what got in your way; every piece is read",
-		Long:  feedbackLong,
-		Args:  cobra.ArbitraryArgs,
-		RunE:  func(cmd *cobra.Command, args []string) error { return sendFeedback(s, sf, args) },
-	}
-	sf.bind(send)
-
-	var q api.FeedbackQuery
-	list := &cobra.Command{
-		Use:   "list [--status open|resolved|all] [--kind bug] [--org slug] [--limit 50] [--cursor id]",
-		Short: "See the feedback you and your org sent, where each stands and what the Whisk team said",
-		Long:  feedbackListLong,
-		Args:  cobra.NoArgs,
-		RunE: func(cmd *cobra.Command, args []string) error {
-			client, _, err := s.client()
-			if err != nil {
-				return err
-			}
-			q.Org = s.orgFlag
-			page, err := client.ListOwnFeedback(s.ctx, q)
-			if err != nil {
-				return wrap(err)
-			}
-			s.printer.Result(map[string]any{"items": page.Items, "next_cursor": page.NextCursor}, func(w io.Writer) {
-				if len(page.Items) == 0 {
-					fmt.Fprintln(w, "No feedback from you or your org matches. Send some with whisk feedback \"...\".")
-					return
-				}
-				s.printer.Table(w, []string{"ID", "WHEN", "KIND", "STATUS", "WHERE", "FROM", "MESSAGE"}, ownFeedbackRows(page.Items))
-				for _, f := range page.Items {
-					if f.Note != "" {
-						fmt.Fprintf(w, "%s, from the Whisk team: %s\n", f.ID, strings.Join(strings.Fields(f.Note), " "))
-					}
-				}
-				if page.NextCursor != "" {
-					fmt.Fprintf(w, "More with --cursor %s. ", page.NextCursor)
-				}
-				fmt.Fprintln(w, "whisk feedback show <id> prints one in full.")
-			})
-			return nil
-		},
-	}
-	list.Flags().StringVar(&q.Status, "status", "", "open, resolved or all (default all)")
-	list.Flags().StringVar(&q.Kind, "kind", "", "bug, difficulty, idea or praise")
-	list.Flags().IntVar(&q.Limit, "limit", 0, "how many, up to 200 (default 50)")
-	list.Flags().StringVar(&q.Cursor, "cursor", "", "the next_cursor of the previous page")
-
-	show := &cobra.Command{
-		Use:   "show <id>",
-		Short: "See one piece of feedback you sent: where it stands and what the Whisk team said",
-		Args:  cobra.ExactArgs(1),
-		RunE:  func(cmd *cobra.Command, args []string) error { return showFeedback(s, strings.TrimSpace(args[0])) },
-	}
-
-	root.AddCommand(send, list, show)
-	root.AddCommand(privateFeedbackCmds(s, list, &q)...)
-	return root
-}
 
 const feedbackListLong = `Lists the feedback you sent and the feedback sent about your org, newest first, open and
 resolved alike: its status, and the Whisk team's note on what changed when there is one. Signed
 in as an agent token, it is what that token sent and what was sent about its org's apps that the
 token reaches. Check it at the start of a session: a resolved piece usually means the thing that
 got in your way is fixed, and the note says how.`
-
-func showFeedback(s *session, id string) error {
-	client, _, err := s.client()
-	if err != nil {
-		client = s.anonymousClient()
-	}
-	f, err := api.Call(s.ctx, client, endpoints.ShowFeedback, id)
-	if err != nil && client.Token != "" && isAuthFailure(err) {
-		f, err = api.Call(s.ctx, s.anonymousClient(), endpoints.ShowFeedback, id)
-	}
-	if err != nil {
-		return wrap(err)
-	}
-	s.printer.Result(map[string]any{"id": f.ID, "kind": f.Kind, "message": f.Message, "status": f.Status, "org": f.Org, "app": f.App,
-		"sent_by_you": f.SentByYou, "context": f.Context, "redacted": f.Redacted, "created_at": f.CreatedAt, "resolved_at": f.ResolvedAt,
-		"note": f.Note}, func(w io.Writer) {
-		fmt.Fprintf(w, "Feedback %s, a %s sent %s", f.ID, f.Kind, at(f.CreatedAt))
-		if where := feedbackWhere(f.Org, f.App); where != "" {
-			fmt.Fprintf(w, " about %s", where)
-		}
-		fmt.Fprintf(w, ", is %s", f.Status)
-		if f.ResolvedAt != nil {
-			fmt.Fprintf(w, " (resolved %s)", at(*f.ResolvedAt))
-		}
-		fmt.Fprintf(w, ".\n\n%s\n", f.Message)
-		if f.Note != "" {
-			fmt.Fprintf(w, "\nFrom the Whisk team: %s\n", f.Note)
-		} else if f.Status == "open" {
-			fmt.Fprintln(w, "\nThe Whisk team has not resolved it yet.")
-		}
-	})
-	return nil
-}
 
 const feedbackLong = `Sends feedback to the Whisk team: a bug, something that was hard, an idea, or something that
 worked well. Whisk is built for coding agents, and this is how it gets better, so send it
@@ -142,56 +35,14 @@ type feedbackFlags struct {
 	command string
 }
 
-func (f *feedbackFlags) bind(cmd *cobra.Command) {
-	cmd.Flags().StringVar(&f.kind, "kind", "", "bug, difficulty (default), idea or praise")
-	cmd.Flags().StringVar(&f.code, "code", "", "the error code you met, such as HEALTH_CHECK_FAILED")
-	cmd.Flags().StringVar(&f.command, "command", "", `the command you ran, such as "whisk deploy"`)
+func feedbackReadsStdin(args []string) bool {
+	return strings.TrimSpace(strings.Join(args, " ")) == "-"
 }
 
-func sendFeedback(s *session, f feedbackFlags, args []string) error {
-	msg, err := feedbackMessage(args, s.env.Stdin)
-	if err != nil {
-		return err
-	}
-	in := api.FeedbackInput{Kind: f.kind, Message: msg, Context: feedbackContext(f, Version, runtime.GOOS, runtime.GOARCH, s.env.Getenv("WHISK_AGENT"))}
-	if b, ok, _ := config.LoadBinding(s.env.Dir); ok {
-		in.Org, in.App = b.Org, b.App
-	}
-	if s.orgFlag != "" {
-		in.Org = s.orgFlag
-	}
-	if s.appFlag != "" {
-		in.App = s.appFlag
-	}
-	client, _, err := s.client()
-	if err != nil {
-		client = s.anonymousClient()
-	}
-	receipt, err := client.SendFeedback(s.ctx, in)
-	if err != nil && client.Token != "" && isAuthFailure(err) {
-		receipt, err = s.anonymousClient().SendFeedback(s.ctx, in)
-	}
-	if err != nil {
-		return wrap(err)
-	}
-	s.printer.Result(map[string]any{"id": receipt.ID, "kind": receipt.Kind, "org": receipt.Org, "app": receipt.App,
-		"redacted": receipt.Redacted, "created_at": receipt.CreatedAt, "message": receipt.Message}, func(w io.Writer) {
-		fmt.Fprintf(w, "%s (feedback %s)\n", receipt.Message, receipt.ID)
-		if receipt.Redacted > 0 {
-			fmt.Fprintf(w, "%d value%s that looked like credentials %s masked before it was stored.\n", receipt.Redacted, plural(receipt.Redacted), wasWere(receipt.Redacted))
-		}
-	})
-	return nil
-}
-
-func feedbackMessage(args []string, stdin io.Reader) (string, error) {
+func feedbackMessage(args []string, stdin []byte) (string, *output.Error) {
 	msg := strings.TrimSpace(strings.Join(args, " "))
-	if msg == "-" {
-		b, err := io.ReadAll(io.LimitReader(stdin, 64<<10))
-		if err != nil {
-			return "", err
-		}
-		msg = strings.TrimSpace(string(decodeText(b)))
+	if feedbackReadsStdin(args) {
+		msg = strings.TrimSpace(string(decodeText(stdin)))
 	}
 	if msg == "" {
 		return "", output.New("INVALID_REQUEST", "Feedback needs a message.",
@@ -201,13 +52,59 @@ func feedbackMessage(args []string, stdin io.Reader) (string, error) {
 }
 
 func feedbackContext(f feedbackFlags, version, goos, arch, agent string) map[string]string {
-	ctx := map[string]string{"cli_version": version, "os": goos, "arch": arch}
-	for k, v := range map[string]string{"agent": agent, "code": strings.ToUpper(strings.TrimSpace(f.code)), "command": strings.TrimSpace(f.command)} {
-		if v != "" {
-			ctx[k] = v
-		}
+	entries := []lo.Entry[string, string]{
+		{Key: "cli_version", Value: version}, {Key: "os", Value: goos}, {Key: "arch", Value: arch},
+		{Key: "agent", Value: agent}, {Key: "code", Value: strings.ToUpper(strings.TrimSpace(f.code))}, {Key: "command", Value: strings.TrimSpace(f.command)},
 	}
-	return ctx
+	return lo.FromEntries(lo.Filter(entries, func(e lo.Entry[string, string], _ int) bool {
+		return e.Value != "" || slices.Contains([]string{"cli_version", "os", "arch"}, e.Key)
+	}))
+}
+
+func buildFeedbackInput(msg string, f feedbackFlags, b config.Binding, bound bool, orgFlag, appFlag, agent, version, goos, arch string) api.FeedbackInput {
+	org, app := feedbackTarget(b, bound, orgFlag, appFlag)
+	return api.FeedbackInput{Kind: f.kind, Message: msg, Org: org, App: app, Context: feedbackContext(f, version, goos, arch, agent)}
+}
+
+func feedbackTarget(b config.Binding, bound bool, orgFlag, appFlag string) (string, string) {
+	return lo.Ternary(orgFlag != "", orgFlag, lo.Ternary(bound, b.Org, "")), lo.Ternary(appFlag != "", appFlag, lo.Ternary(bound, b.App, ""))
+}
+
+func feedbackQuery(q api.FeedbackQuery, org string) api.FeedbackQuery {
+	return api.FeedbackQuery{Status: q.Status, Kind: q.Kind, Org: org, Cursor: q.Cursor, Limit: q.Limit}
+}
+
+func retryAnonymously(hasToken bool, err error) bool {
+	return hasToken && err != nil && isAuthFailure(err)
+}
+
+func renderFeedbackReceipt(r api.FeedbackReceipt) []string {
+	return lo.Compact([]string{
+		fmt.Sprintf("%s (feedback %s)", r.Message, r.ID),
+		lo.Ternary(r.Redacted > 0, fmt.Sprintf("%d value%s that looked like credentials %s masked before it was stored.", r.Redacted, plural(r.Redacted), wasWere(r.Redacted)), ""),
+	})
+}
+
+func renderOwnFeedback(loc *time.Location, page api.OwnFeedbackPage) tabledText {
+	if len(page.Items) == 0 {
+		return tabledText{Before: "No feedback from you or your org matches. Send some with whisk feedback \"...\".\n"}
+	}
+	notes := lo.FilterMap(page.Items, func(f api.OwnFeedback, _ int) (string, bool) {
+		return fmt.Sprintf("%s, from the Whisk team: %s\n", f.ID, strings.Join(strings.Fields(f.Note), " ")), f.Note != ""
+	})
+	more := lo.Ternary(page.NextCursor != "", "More with --cursor "+page.NextCursor+". ", "")
+	return tabledText{
+		Header: []string{"ID", "WHEN", "KIND", "STATUS", "WHERE", "FROM", "MESSAGE"},
+		Rows:   ownFeedbackRows(loc, page.Items),
+		After:  strings.Join(notes, "") + more + "whisk feedback show <id> prints one in full.\n",
+	}
+}
+
+func renderFeedback(loc *time.Location, f api.OwnFeedback) string {
+	where := lo.Ternary(feedbackWhere(f.Org, f.App) != "", " about "+feedbackWhere(f.Org, f.App), "")
+	resolved := lo.Ternary(f.ResolvedAt != nil, " (resolved "+inZone(loc, f.ResolvedAt)+")", "")
+	closing := lo.Ternary(f.Note != "", "\nFrom the Whisk team: "+f.Note+"\n", lo.Ternary(f.Status == "open", "\nThe Whisk team has not resolved it yet.\n", ""))
+	return fmt.Sprintf("Feedback %s, a %s sent %s%s, is %s%s.\n\n%s\n%s", f.ID, f.Kind, inZone(loc, &f.CreatedAt), where, f.Status, resolved, f.Message, closing)
 }
 
 func isAuthFailure(err error) bool {
@@ -226,16 +123,11 @@ func feedbackWhere(org, app string) string {
 	return org
 }
 
-func ownFeedbackRows(items []api.OwnFeedback) [][]string {
-	rows := make([][]string, len(items))
-	for i, f := range items {
-		from := "your org"
-		if f.SentByYou {
-			from = "you"
-		}
-		rows[i] = []string{f.ID, at(f.CreatedAt), string(f.Kind), string(f.Status), orDash(feedbackWhere(f.Org, f.App)), from, truncate(strings.Join(strings.Fields(f.Message), " "), 60)}
-	}
-	return rows
+func ownFeedbackRows(loc *time.Location, items []api.OwnFeedback) [][]string {
+	return lo.Map(items, func(f api.OwnFeedback, _ int) []string {
+		return []string{f.ID, inZone(loc, &f.CreatedAt), string(f.Kind), string(f.Status), orDash(feedbackWhere(f.Org, f.App)), lo.Ternary(f.SentByYou, "you", "your org"),
+			truncate(strings.Join(strings.Fields(f.Message), " "), 60)}
+	})
 }
 
 func plural(n int) string {

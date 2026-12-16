@@ -1,14 +1,11 @@
 package whisk
 
 import (
-	"encoding/json"
-	"net/http"
-	"net/http/httptest"
-	"os"
-	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
+	"github.com/whisk-run/cli/internal/api"
 	"github.com/whisk-run/cli/internal/config"
 )
 
@@ -39,60 +36,82 @@ func TestRenameManifest(t *testing.T) {
 	}
 }
 
-func TestAppsRename(t *testing.T) {
-	var asked string
-	mux := http.NewServeMux()
-	mux.HandleFunc("GET /v1/orgs/acme/apps/{app}", func(w http.ResponseWriter, r *http.Request) {
-		_ = json.NewEncoder(w).Encode(map[string]any{"id": "app_1", "slug": "crm", "hostname": "crm.acme.whisk.page", "status": "active"})
-	})
-	mux.HandleFunc("POST /v1/orgs/acme/apps/{app}/rename", func(w http.ResponseWriter, r *http.Request) {
-		var in struct {
-			Slug string `json:"slug"`
+func TestSlugVerdict(t *testing.T) {
+	cases := []struct {
+		raw, want string
+		ok        bool
+	}{
+		{"sales", "sales", true},
+		{"  Sales  ", "sales", true},
+		{"Not A Slug", "not a slug", false},
+		{"ab", "ab", false},
+		{"double--hyphen", "double--hyphen", false},
+	}
+	for _, c := range cases {
+		got, e := slugVerdict(c.raw)
+		if got != c.want || c.ok != (e == nil) || e != nil && e.Code != "INVALID_REQUEST" {
+			t.Errorf("slugVerdict(%q) = %q, %+v", c.raw, got, e)
 		}
-		_ = json.NewDecoder(r.Body).Decode(&in)
-		if in.Slug == "billing" {
-			w.WriteHeader(http.StatusBadRequest)
-			_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]any{"code": "INVALID_REQUEST", "message": "This business already has an app called billing.", "fix": "Choose another slug."}})
-			return
-		}
-		asked = r.PathValue("app") + " " + in.Slug
-		_ = json.NewEncoder(w).Encode(map[string]any{"id": "app_1", "slug": in.Slug, "hostname": in.Slug + ".acme.whisk.page", "status": "active"})
-	})
-	srv := httptest.NewServer(mux)
-	defer srv.Close()
-	dir := boundDir(t, srv.URL)
-	must(t, os.WriteFile(filepath.Join(dir, "whisk.yaml"), []byte("name: crm # the address\nruntime: go\n"), 0o644))
+	}
+}
 
-	r := runRemote(t, dir, srv.URL, nil, "apps", "rename", "Not A Slug")
-	if r.Code == 0 || !strings.Contains(r.Stdout+r.Stderr, "INVALID_REQUEST") || asked != "" {
-		t.Fatalf("a bad slug is refused before any call: %+v", r)
+func TestRebindPlan(t *testing.T) {
+	mine := config.Binding{Org: "acme", App: "crm", API: "https://api"}
+	cases := []struct {
+		name  string
+		b     config.Binding
+		bound bool
+		want  bool
+	}{
+		{"the app's slug", mine, true, true},
+		{"the app's id", config.Binding{Org: "acme", App: "app_1", API: "https://api"}, true, true},
+		{"another app", config.Binding{Org: "acme", App: "billing", API: "https://api"}, true, false},
+		{"another org", config.Binding{Org: "other", App: "crm"}, true, false},
+		{"no binding", config.Binding{}, false, false},
+		{"a binding that was not read", mine, false, false},
 	}
-	r = runRemote(t, dir, srv.URL, nil, "apps", "rename", "billing", "--json")
-	if r.Code == 0 || !strings.Contains(r.Stdout+r.Stderr, "already has an app called billing") {
-		t.Fatalf("the platform's refusal passes through: %+v", r)
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			next, rebind := rebindPlan(c.b, c.bound, "acme", "crm", "app_1", "sales")
+			if rebind != c.want {
+				t.Fatalf("rebind = %v, want %v", rebind, c.want)
+			}
+			if rebind && next != (config.Binding{Org: c.b.Org, App: "sales", API: c.b.API}) || !rebind && next != c.b {
+				t.Errorf("next binding %+v", next)
+			}
+		})
 	}
-	if b, _, _ := config.LoadBinding(dir); b.App != "crm" {
-		t.Fatalf("a refused rename leaves the binding: %+v", b)
-	}
+}
 
-	r = runRemote(t, dir, srv.URL, nil, "apps", "rename", "sales", "--json")
-	if r.Code != 0 || asked != "app_1 sales" || r.JSON["renamed"] != true || r.JSON["binding_updated"] != true || r.JSON["manifest_updated"] != true || r.JSON["old_url"] != "https://crm.acme.whisk.page" {
-		t.Fatalf("apps rename: %+v", r)
+func TestRenameSummaryAndResult(t *testing.T) {
+	before := api.App{ID: "app_1", Slug: "crm", Hostname: "crm.acme.whisk.page"}
+	after := api.App{ID: "app_1", Slug: "sales", Hostname: "sales.acme.whisk.page"}
+	renamed := "Renamed acme/crm to acme/sales: https://sales.acme.whisk.page"
+	sends := "https://crm.acme.whisk.page now sends visitors there, and crm still finds the app until another app takes the name."
+	cases := []struct {
+		name          string
+		after         api.App
+		rebound, made bool
+		want          []string
+	}{
+		{"already named", before, true, true, []string{"acme/crm already has that name: https://crm.acme.whisk.page"}},
+		{"renamed, nothing here", after, false, false, []string{renamed, sends}},
+		{"binding only", after, true, false, []string{renamed, sends, "Updated .whisk/app.json here; commit them."}},
+		{"manifest only", after, false, true, []string{renamed, sends, "Updated whisk.yaml here; commit them."}},
+		{"both", after, true, true, []string{renamed, sends, "Updated .whisk/app.json and whisk.yaml here; commit them."}},
 	}
-	if b, _, _ := config.LoadBinding(dir); b.Org != "acme" || b.App != "sales" {
-		t.Fatalf("the directory is rebound: %+v", b)
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if got := renameSummary("acme", before, c.after, c.rebound, c.made); !slices.Equal(got, c.want) {
+				t.Errorf("summary %q, want %q", got, c.want)
+			}
+		})
 	}
-	if src, _ := os.ReadFile(filepath.Join(dir, "whisk.yaml")); string(src) != "name: sales # the address\nruntime: go\n" {
-		t.Fatalf("whisk.yaml names the new slug: %q", src)
+	got := renameResult("acme", before, after, true, false)
+	if got["renamed"] != true || got["binding_updated"] != true || got["manifest_updated"] != false || got["old_url"] != "https://crm.acme.whisk.page" || got["from"] != "crm" || got["org"] != "acme" {
+		t.Errorf("result %v", got)
 	}
-
-	other := t.TempDir()
-	must(t, config.SaveBinding(other, config.Binding{Org: "acme", App: "billing", API: srv.URL}))
-	r = runRemote(t, other, srv.URL, nil, "apps", "rename", "deals", "--app", "crm", "--org", "acme")
-	if r.Code != 0 || !strings.Contains(r.Stdout, "Renamed acme/crm to acme/deals") || !strings.Contains(r.Stdout, "now sends visitors there") {
-		t.Fatalf("apps rename by flag: %+v", r)
-	}
-	if b, _, _ := config.LoadBinding(other); b.App != "billing" {
-		t.Fatalf("another app's binding is left alone: %+v", b)
+	if got := renameResult("acme", before, before, false, false); got["renamed"] != false {
+		t.Errorf("result for an unchanged name: %v", got)
 	}
 }

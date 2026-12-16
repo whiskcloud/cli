@@ -1,66 +1,88 @@
 package whisk
 
 import (
-	"net/http"
-	"net/http/httptest"
-	"strings"
+	"reflect"
 	"testing"
+	"time"
+
+	"github.com/whisk-run/contract/apitypes"
 )
 
-func TestEmailStatus(t *testing.T) {
-	var asked []string
-	mux := http.NewServeMux()
-	mux.HandleFunc("GET /v1/orgs/acme/apps/crm/email/sends/{id}", func(w http.ResponseWriter, r *http.Request) {
-		asked = append(asked, r.URL.EscapedPath())
-		switch r.PathValue("id") {
-		case "re_bounced":
-			writeJSON(w, 200, map[string]any{"id": "re_bounced", "status": "bounced", "detail": "Permanent 550 no such user",
-				"updated_at": "2026-10-16T09:02:00Z", "events": []any{
-					map[string]any{"status": "sent", "at": "2026-10-16T09:00:00Z"},
-					map[string]any{"status": "bounced", "at": "2026-10-16T09:02:00Z"}}})
-		case "01ABC@mail.acme.example":
-			writeJSON(w, 200, map[string]any{"id": "01ABC@mail.acme.example", "status": "delivered", "detail": "",
-				"updated_at": "2026-10-16T09:01:00Z", "events": []any{
-					map[string]any{"status": "sent", "at": "2026-10-16T09:00:00Z"},
-					map[string]any{"status": "delivered", "at": "2026-10-16T09:01:00Z"}}})
-		default:
-			writeJSON(w, 404, map[string]any{"error": map[string]any{"code": "EMAIL_SEND_NOT_FOUND",
-				"message": "crm sent no message with id " + r.PathValue("id") + " in the last 30 days.",
-				"fix":     "Send the id the app's POST …/email/send answered, with the token of the app that sent it, within 30 days of sending."}})
+func TestHeldEmailBlocks(t *testing.T) {
+	at := time.Date(2026, 12, 4, 3, 0, 0, 0, time.UTC)
+	m := apitypes.HeldEmail{ID: "01HELD", Environment: "preview:shop", Held: []string{"buyer@example.com", "b@example.com"},
+		From: "Acme <crm.acme@whisk.page>", Subject: "123456 is your sign-in code", Text: "Your code is 123456", HTML: "<p>x</p>", KeptAt: at}
+	head := "From:    Acme <crm.acme@whisk.page>\nTo:      buyer@example.com, b@example.com (held, not sent)\nSubject: 123456 is your sign-in code\nPreview: preview:shop, 2026-12-04 03:00:00"
+	withAttachments := m
+	withAttachments.Attachments = 1
+	noText := m
+	noText.Text = ""
+	for _, c := range []struct {
+		name string
+		m    apitypes.HeldEmail
+		html bool
+		want []reportBlock
+	}{
+		{"text", m, false, []reportBlock{{Text: head}, {Gap: true, Text: "Your code is 123456"}}},
+		{"html", m, true, []reportBlock{{Text: head}, {Gap: true, Text: "<p>x</p>"}}},
+		{"html only falls back", noText, false, []reportBlock{{Text: head}, {Gap: true, Text: "<p>x</p>"}}},
+		{"attachments", withAttachments, false, []reportBlock{{Text: head + "\nAttachments: 1, not kept"}, {Gap: true, Text: "Your code is 123456"}}},
+	} {
+		if got := heldEmailBlocks(c.m, c.html, time.UTC); !reflect.DeepEqual(got, c.want) {
+			t.Errorf("%s: %#v", c.name, got)
 		}
-	})
-	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-		t.Errorf("unexpected %s %s", r.Method, r.URL.Path)
-		writeJSON(w, 404, map[string]any{"error": map[string]any{"code": "NOT_FOUND", "message": r.URL.Path, "fix": "check the path"}})
-	})
-	srv := httptest.NewServer(mux)
-	defer srv.Close()
-	dir := boundDir(t, srv.URL)
+	}
+}
 
-	r := runRemote(t, dir, srv.URL, nil, "email", "status", "re_bounced")
-	if r.Code != 0 || !strings.Contains(r.Stdout, "bounced: the receiving server refused it") || !strings.Contains(r.Stdout, "Detail: Permanent 550 no such user") ||
-		!strings.Contains(r.Stdout, "STATUS") || strings.Count(r.Stdout, "\n") < 5 {
-		t.Errorf("for a person: %+v", r)
+func TestHeldEmailsBlocks(t *testing.T) {
+	at := time.Date(2026, 12, 4, 3, 0, 0, 0, time.UTC)
+	item := apitypes.HeldEmail{ID: "01HELD", Environment: "preview:shop", Held: []string{"a@example.com"}, Subject: "Hi", KeptAt: at}
+	for _, c := range []struct {
+		name  string
+		items []apitypes.HeldEmail
+		want  []reportBlock
+	}{
+		{"none", nil, []reportBlock{{Text: "No preview has held any mail in the last 7 days."}}},
+		{"some", []apitypes.HeldEmail{item}, []reportBlock{
+			{Header: []string{"ID", "HELD", "PREVIEW", "TO", "SUBJECT"}, Rows: [][]string{{"01HELD", "2026-12-04 03:00:00", "preview:shop", "a@example.com", "Hi"}}},
+			{Gap: true, Text: "Open one with whisk email held <id>."}}},
+	} {
+		if got := heldEmailsBlocks(c.items, time.UTC); !reflect.DeepEqual(got, c.want) {
+			t.Errorf("%s: %#v", c.name, got)
+		}
 	}
+}
 
-	r = runRemote(t, dir, srv.URL, nil, "email", "status", "01ABC@mail.acme.example", "--json")
-	send, _ := r.JSON["send"].(map[string]any)
-	if r.Code != 0 || r.JSON["org"] != "acme" || r.JSON["app"] != "crm" || send["status"] != "delivered" || len(send["events"].([]any)) != 2 {
-		t.Errorf("--json: %+v", r)
+func TestEmailSendBlocks(t *testing.T) {
+	at := time.Date(2026, 10, 16, 9, 0, 0, 0, time.UTC)
+	events := []apitypes.EmailSendEvent{{Status: apitypes.EmailSendSent, At: at}, {Status: apitypes.EmailSendBounced, At: at.Add(2 * time.Minute)}}
+	table := reportBlock{Gap: true, Header: []string{"AT", "STATUS"}, Rows: [][]string{{"2026-10-16 09:00:00", "sent"}, {"2026-10-16 09:02:00", "bounced"}}}
+	for _, c := range []struct {
+		name string
+		send apitypes.EmailSend
+		want []reportBlock
+	}{
+		{"bounced with detail", apitypes.EmailSend{ID: "re_1", Status: apitypes.EmailSendBounced, Detail: "Permanent 550", Events: events},
+			[]reportBlock{{Text: "re_1 bounced: the receiving server refused it; stop mailing this address\nDetail: Permanent 550"}, table}},
+		{"delivered no detail", apitypes.EmailSend{ID: "re_2", Status: apitypes.EmailSendDelivered, Events: events},
+			[]reportBlock{{Text: "re_2 delivered: the receiving server accepted it (inbox or spam folder cannot be known)"}, table}},
+		{"unknown status no events", apitypes.EmailSend{ID: "re_3", Status: "odd"},
+			[]reportBlock{{Text: "re_3 odd"}}},
+	} {
+		if got := emailSendBlocks(c.send, time.UTC); !reflect.DeepEqual(got, c.want) {
+			t.Errorf("%s: %#v", c.name, got)
+		}
 	}
-	r = runRemote(t, dir, srv.URL, nil, "email", "status", "01ABC@mail.acme.example")
-	if !strings.Contains(r.Stdout, "inbox or spam folder cannot be known") || strings.Contains(r.Stdout, "Detail:") {
-		t.Errorf("a delivered message with no detail: %+v", r)
-	}
+}
 
-	r = runRemote(t, dir, srv.URL, nil, "email", "status", "re_nothing", "--json")
-	if r.Code == 0 || errCode(r) != "EMAIL_SEND_NOT_FOUND" {
-		t.Errorf("an unknown id: %+v", r)
-	}
-	if r := runRemote(t, dir, srv.URL, nil, "email", "status"); r.Code == 0 {
-		t.Errorf("no id: %+v", r)
-	}
-	if len(asked) != 4 || asked[1] != "/v1/orgs/acme/apps/crm/email/sends/01ABC@mail.acme.example" {
-		t.Errorf("asked %v", asked)
+func TestHeldTarget(t *testing.T) {
+	for _, c := range []struct {
+		args []string
+		id   string
+		one  bool
+	}{{nil, "", false}, {[]string{"01HELD"}, "01HELD", true}} {
+		if id, one := heldTarget(c.args); id != c.id || one != c.one {
+			t.Errorf("%v: %q %v", c.args, id, one)
+		}
 	}
 }

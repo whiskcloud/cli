@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -97,5 +98,50 @@ func TestReplacedBy(t *testing.T) {
 		if got := replacedBy(c.allOrgs, c.current, "https://api.whisk.run", held); !slices.Equal(got, c.want) {
 			t.Errorf("%s: %v, want %v", c.name, got, c.want)
 		}
+	}
+}
+
+func TestProfileAfterLogin(t *testing.T) {
+	for _, c := range []struct {
+		name         string
+		loaded       bool
+		cfgProfile   string
+		current      string
+		lookupOK     bool
+		stillHeld    bool
+		check, moves bool
+	}{
+		{"the computer's profile is the one just signed in", true, "jane", "jane", false, false, false, false},
+		{"another profile that is still signed in", true, "default", "jane", true, true, true, false},
+		{"the default was replaced", true, "default", "jane", true, false, true, true},
+		{"the store could not be asked", true, "default", "jane", false, false, true, false},
+		{"the config could not be read", false, "", "jane", true, false, false, false},
+	} {
+		check := heldCheckNeeded(c.loaded, c.cfgProfile, c.current)
+		if check != c.check || (check && profileMoves(c.lookupOK, c.stillHeld) != c.moves) {
+			t.Errorf("%s: check %v moves %v", c.name, check, profileMoves(c.lookupOK, c.stillHeld))
+		}
+	}
+	cfg := config.Config{API: "https://api.whisk.run", Profile: "default", Telemetry: true, Dashboard: "d"}
+	if got := withProfile(cfg, "jane"); got.Profile != "jane" || got.API != cfg.API || !got.Telemetry || got.Dashboard != "d" || cfg.Profile != "default" {
+		t.Errorf("%+v %+v", got, cfg)
+	}
+}
+
+func TestHeldCredentials(t *testing.T) {
+	store := map[string]config.Credential{"a": {Token: "1"}, "b": {Token: "2"}}
+	lookup := func(name string) (config.Credential, bool, error) {
+		if name == "broken" {
+			return config.Credential{}, false, errors.New("keychain locked")
+		}
+		c, ok := store[name]
+		return c, ok, nil
+	}
+	got := heldCredentials([]string{"a", "gone", "broken", "b"}, lookup)
+	if len(got) != 2 || got["a"].Token != "1" || got["b"].Token != "2" {
+		t.Errorf("%v", got)
+	}
+	if len(heldCredentials(nil, lookup)) != 0 {
+		t.Error("nothing held")
 	}
 }

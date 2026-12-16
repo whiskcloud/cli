@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -16,136 +17,6 @@ import (
 	"github.com/whisk-run/cli/internal/config"
 )
 
-func mcpSession(t *testing.T, lines ...string) []map[string]any {
-	t.Helper()
-	var out, errb bytes.Buffer
-	env := Env{Stdout: &out, Stderr: &errb, Dir: t.TempDir(), ConfigDir: t.TempDir(), Store: &memStore{m: map[string]config.Credential{}}, Getenv: func(string) string { return "" }}
-	srv := newMCPServer(env, true)
-	if err := srv.serve(context.Background(), strings.NewReader(strings.Join(lines, "\n")+"\n"), &out); err != nil {
-		t.Fatal(err)
-	}
-	return byID(t, out.String())
-}
-
-func rpcResult(t *testing.T, m map[string]any) map[string]any {
-	t.Helper()
-	if m["error"] != nil {
-		t.Fatalf("error answer: %v", m["error"])
-	}
-	r, ok := m["result"].(map[string]any)
-	if !ok {
-		t.Fatalf("no result: %v", m)
-	}
-	return r
-}
-
-func TestMCPInitializeAndResources(t *testing.T) {
-	answers := mcpSession(t,
-		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"0"}}}`,
-		`{"jsonrpc":"2.0","method":"notifications/initialized"}`,
-		`{"jsonrpc":"2.0","id":2,"method":"resources/list"}`,
-		`{"jsonrpc":"2.0","id":3,"method":"resources/read","params":{"uri":"whisk://contract/SKILL.md"}}`,
-		`{"jsonrpc":"2.0","id":4,"method":"resources/read","params":{"uri":"whisk://errors/NEEDS_HUMAN"}}`,
-		`{"jsonrpc":"2.0","id":5,"method":"resources/read","params":{"uri":"whisk://nope"}}`,
-		`{"jsonrpc":"2.0","id":6,"method":"no/such"}`,
-		`this is not json`,
-	)
-	if len(answers) != 7 {
-		t.Fatalf("expected 7 answers (the notification gets none), got %d: %v", len(answers), answers)
-	}
-	init := rpcResult(t, answers[0])
-	if init["protocolVersion"] != mcpProtocolVersion || init["serverInfo"].(map[string]any)["name"] != "whisk" {
-		t.Fatalf("initialize: %v", init)
-	}
-	if answers[0]["id"] != float64(1) {
-		t.Fatalf("id echoed: %v", answers[0]["id"])
-	}
-	list := rpcResult(t, answers[1])["resources"].([]any)
-	uris := map[string]bool{}
-	for _, r := range list {
-		uris[r.(map[string]any)["uri"].(string)] = true
-	}
-	for _, want := range []string{"whisk://contract/SKILL.md", "whisk://contract/errors.md", "whisk://contract/doctor-rules.md", "whisk://contract/headers.md", "whisk://contract/environment.md", "whisk://contract/whisk.schema.json", "whisk://contract/graph.schema.json", "whisk://contract/webhook-presets.yaml", "whisk://contract/workflows.md", "whisk://errors/NEEDS_HUMAN", "whisk://errors/BUILD_FAILED"} {
-		if !uris[want] {
-			t.Errorf("resource %s missing", want)
-		}
-	}
-	skill := rpcResult(t, answers[2])["contents"].([]any)[0].(map[string]any)
-	if skill["mimeType"] != "text/markdown" || !strings.Contains(skill["text"].(string), "whisk") {
-		t.Fatalf("SKILL.md: %v", skill)
-	}
-	needs := rpcResult(t, answers[3])["contents"].([]any)[0].(map[string]any)
-	if !strings.Contains(needs["text"].(string), "Status: - · Surface: cli") {
-		t.Fatalf("NEEDS_HUMAN section: %v", needs)
-	}
-	if answers[4]["error"] == nil || answers[5]["error"].(map[string]any)["code"] != float64(rpcMethodNotFound) {
-		t.Fatalf("errors: %v %v", answers[4], answers[5])
-	}
-	if answers[6]["error"].(map[string]any)["code"] != float64(rpcParseError) {
-		t.Fatalf("parse error: %v", answers[6])
-	}
-}
-
-func TestMCPTools(t *testing.T) {
-	answers := mcpSession(t,
-		`{"jsonrpc":"2.0","id":1,"method":"tools/list"}`,
-		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"version","arguments":{}}}`,
-		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"errors","arguments":{"args":["NEEDS_HUMAN"]}}}`,
-		`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"whoami","arguments":{}}}`,
-		`{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"version","arguments":{"bogus":1}}}`,
-		`{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"no_such_tool"}}`,
-	)
-	tools := rpcResult(t, answers[0])["tools"].([]any)
-	byName := map[string]map[string]any{}
-	for _, tl := range tools {
-		m := tl.(map[string]any)
-		byName[m["name"].(string)] = m
-	}
-	for _, want := range []string{"version", "doctor", "deploy", "runs_replay", "runs_cancel", "customers_invite", "db_url", "restore", "tokens_revoke", "update"} {
-		if byName[want] == nil {
-			t.Errorf("tool %s missing", want)
-		}
-	}
-	for _, no := range []string{"mcp", "completion", "help", "dev", "db_shell", "dev_tunnel"} {
-		if byName[no] != nil {
-			t.Errorf("tool %s should not be offered", no)
-		}
-	}
-	props := byName["deploy"]["inputSchema"].(map[string]any)["properties"].(map[string]any)
-	if props["args"] == nil || props["env"].(map[string]any)["type"] != "string" || props["force"].(map[string]any)["type"] != "boolean" || props["org"] == nil {
-		t.Fatalf("deploy schema: %v", props)
-	}
-	if props["json"] != nil {
-		t.Fatal("--json is not a tool argument; the server always passes it")
-	}
-	scopes := byName["agent-token_create"]["inputSchema"].(map[string]any)["properties"].(map[string]any)["scopes"].(map[string]any)
-	if scopes["type"] != "array" {
-		t.Fatalf("scopes schema: %v", scopes)
-	}
-
-	version := rpcResult(t, answers[1])
-	text := version["content"].([]any)[0].(map[string]any)["text"].(string)
-	var body map[string]any
-	if err := json.Unmarshal([]byte(text), &body); err != nil || body["whisk_cli"] != "dev" || version["isError"] != false {
-		t.Fatalf("version call: %v (%v)", text, err)
-	}
-	errs := rpcResult(t, answers[2])
-	if !strings.Contains(errs["content"].([]any)[0].(map[string]any)["text"].(string), `"code":"NEEDS_HUMAN"`) {
-		t.Fatalf("errors call: %v", errs)
-	}
-	whoami := rpcResult(t, answers[3])
-	if whoami["isError"] != true || !strings.Contains(whoami["content"].([]any)[0].(map[string]any)["text"].(string), "AUTH_REQUIRED") || whoami["_meta"].(map[string]any)["exit_code"] != float64(4) {
-		t.Fatalf("whoami without a token: %v", whoami)
-	}
-	bogus := rpcResult(t, answers[4])
-	if bogus["isError"] != true || !strings.Contains(bogus["content"].([]any)[0].(map[string]any)["text"].(string), "bogus") {
-		t.Fatalf("unknown argument: %v", bogus)
-	}
-	if answers[5]["error"] == nil {
-		t.Fatalf("unknown tool: %v", answers[5])
-	}
-}
-
 func TestToolArgv(t *testing.T) {
 	tl := mcpTool{path: []string{"runs", "list"}, flagTypes: map[string]string{"function": "string", "since": "string", "verbose": "bool", "scopes": "list"}}
 	argv, err := toolArgv(tl, map[string]any{"function": "nightly", "verbose": true, "scopes": []any{"a", "b"}, "args": []any{"x"}})
@@ -153,8 +24,35 @@ func TestToolArgv(t *testing.T) {
 	if strings.Join(argv, " ") != "runs list --function=nightly --scopes=a --scopes=b --verbose --json -- x" {
 		t.Fatalf("argv %q", strings.Join(argv, " "))
 	}
-	if _, err := toolArgv(tl, map[string]any{"verbose": "yes"}); err == nil {
-		t.Fatal("a string for a bool should be refused")
+	for name, args := range map[string]map[string]any{
+		"a string for a bool":      {"verbose": "yes"},
+		"a string for a list":      {"scopes": "a"},
+		"a flag the command lacks": {"bogus": 1},
+		"args that are not a list": {"args": "x"},
+	} {
+		if _, err := toolArgv(tl, args); err == nil {
+			t.Errorf("%s should be refused", name)
+		}
+	}
+	deploy := mcpTool{path: []string{"deploy"}, flagTypes: map[string]string{"no-wait": "bool", "force": "bool"}}
+	for _, c := range []struct {
+		name string
+		args map[string]any
+		want string
+	}{
+		{"deploy does not wait by default", map[string]any{}, "deploy --no-wait --json --"},
+		{"waiting is asked for", map[string]any{"no-wait": false}, "deploy --json --"},
+		{"not waiting is asked for", map[string]any{"no-wait": true}, "deploy --no-wait --json --"},
+		{"other flags keep the default", map[string]any{"force": true}, "deploy --force --no-wait --json --"},
+	} {
+		argv, err := toolArgv(deploy, c.args)
+		if err != nil || strings.Join(argv, " ") != c.want {
+			t.Errorf("%s: %q %v, want %q", c.name, argv, err, c.want)
+		}
+	}
+	other := mcpTool{path: []string{"logs"}, flagTypes: map[string]string{"no-wait": "bool"}}
+	if argv, _ := toolArgv(other, map[string]any{}); strings.Contains(strings.Join(argv, " "), "--no-wait") {
+		t.Errorf("a command that does not deploy was told not to wait: %q", argv)
 	}
 }
 
@@ -235,26 +133,6 @@ func TestMCPLongCallDoesNotBlock(t *testing.T) {
 	}
 }
 
-func TestMCPDeployDoesNotWaitByDefault(t *testing.T) {
-	tools := mcpTools(newRoot(&session{env: Env{}}))
-	var deploy mcpTool
-	for _, tl := range tools {
-		if tl.Name == "deploy" {
-			deploy = tl
-		}
-	}
-	argv, err := toolArgv(deploy, map[string]any{})
-	must(t, err)
-	if !strings.Contains(strings.Join(argv, " "), "--no-wait") || !strings.Contains(deploy.Description, "deploys_info") {
-		t.Fatalf("deploy through MCP: %q, %q", argv, deploy.Description)
-	}
-	argv, err = toolArgv(deploy, map[string]any{"no-wait": false})
-	must(t, err)
-	if strings.Contains(strings.Join(argv, " "), "--no-wait") {
-		t.Fatalf("no-wait: false still added --no-wait: %q", argv)
-	}
-}
-
 func TestMCPCuratedByDefault(t *testing.T) {
 	root := newRoot(&session{env: Env{}})
 	all := mcpToolsFor(root, true)
@@ -270,5 +148,178 @@ func TestMCPCuratedByDefault(t *testing.T) {
 	}
 	if len(curated) != len(mcpCurated) || len(curated) > 30 || len(all) <= len(curated) {
 		t.Fatalf("curated %d of %d, all %d", len(curated), len(mcpCurated), len(all))
+	}
+}
+
+func planOf(line string, tools []mcpTool) rpcPlan {
+	return rpcPlanOf(json.Unmarshal, []byte(line), mcpResources(), tools, "9.9")
+}
+
+func asMap(t *testing.T, v any) map[string]any {
+	t.Helper()
+	m, ok := v.(map[string]any)
+	if !ok {
+		t.Fatalf("not a map: %#v", v)
+	}
+	return m
+}
+
+func TestRPCPlanAnswers(t *testing.T) {
+	tools := mcpToolsFor(newRoot(&session{env: Env{}}), true)
+	init := planOf(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}`, tools)
+	result := asMap(t, init.Response.Result)
+	if !init.Answer || init.Call != nil || string(init.ID) != "1" || string(init.Response.ID) != "1" || result["protocolVersion"] != mcpProtocolVersion ||
+		asMap(t, result["serverInfo"])["name"] != "whisk" || asMap(t, result["serverInfo"])["version"] != "9.9" || result["instructions"] != mcpInstructions {
+		t.Errorf("initialize: %+v", init)
+	}
+	if ping := planOf(`{"jsonrpc":"2.0","id":"a","method":"ping"}`, tools); !ping.Answer || string(ping.Response.ID) != `"a"` || len(asMap(t, ping.Response.Result)) != 0 {
+		t.Errorf("ping: %+v", ping)
+	}
+	if tpl := planOf(`{"jsonrpc":"2.0","id":2,"method":"resources/templates/list"}`, tools); !tpl.Answer || asMap(t, tpl.Response.Result)["resourceTemplates"] == nil {
+		t.Errorf("templates: %+v", tpl)
+	}
+	for _, line := range []string{
+		`{"jsonrpc":"2.0","method":"notifications/initialized"}`,
+		`{"jsonrpc":"2.0","id":3,"method":"notifications/cancelled"}`,
+		`{"jsonrpc":"2.0","method":"ping"}`,
+		`{"method":"ping"}`,
+		`{"jsonrpc":"2.0","method":"no/such"}`,
+	} {
+		if p := planOf(line, tools); p.Answer || p.Call != nil {
+			t.Errorf("%s should get no answer: %+v", line, p)
+		}
+	}
+	for _, c := range []struct {
+		name, line string
+		code       int
+	}{
+		{"not JSON", `this is not json`, rpcParseError},
+		{"no version", `{"id":4,"method":"ping"}`, rpcInvalidRequest},
+		{"no method", `{"jsonrpc":"2.0","id":4}`, rpcInvalidRequest},
+		{"an unknown method", `{"jsonrpc":"2.0","id":6,"method":"no/such"}`, rpcMethodNotFound},
+		{"a read with no uri", `{"jsonrpc":"2.0","id":7,"method":"resources/read","params":{}}`, rpcInvalidParams},
+		{"a read of nothing", `{"jsonrpc":"2.0","id":8,"method":"resources/read","params":{"uri":"whisk://nope"}}`, -32002},
+		{"a call with no name", `{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{}}`, rpcInvalidParams},
+		{"an unknown tool", `{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"no_such_tool"}}`, rpcInvalidParams},
+	} {
+		p := planOf(c.line, tools)
+		if !p.Answer || p.Call != nil || p.Response.Error == nil || p.Response.Error.Code != c.code || p.Response.Result != nil {
+			t.Errorf("%s: %+v", c.name, p)
+		}
+	}
+	if p := planOf(`this is not json`, tools); string(p.Response.ID) != "null" {
+		t.Errorf("a parse error is answered to null: %s", p.Response.ID)
+	}
+	if p := planOf(`{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"no_such_tool"}}`, tools); p.Response.Error.Data.(map[string]any)["name"] != "no_such_tool" {
+		t.Errorf("%+v", p.Response.Error)
+	}
+}
+
+func TestRPCPlanResourcesAndTools(t *testing.T) {
+	tools := mcpToolsFor(newRoot(&session{env: Env{}}), true)
+	list := asMap(t, planOf(`{"jsonrpc":"2.0","id":2,"method":"resources/list"}`, tools).Response.Result)["resources"].([]mcpResource)
+	uris := map[string]bool{}
+	for _, r := range list {
+		uris[r.URI] = true
+	}
+	for _, want := range []string{"whisk://contract/SKILL.md", "whisk://contract/errors.md", "whisk://contract/doctor-rules.md", "whisk://contract/headers.md", "whisk://contract/environment.md", "whisk://contract/whisk.schema.json", "whisk://contract/graph.schema.json", "whisk://contract/webhook-presets.yaml", "whisk://contract/workflows.md", "whisk://errors/NEEDS_HUMAN", "whisk://errors/BUILD_FAILED"} {
+		if !uris[want] {
+			t.Errorf("resource %s missing", want)
+		}
+	}
+	skill := asMap(t, planOf(`{"jsonrpc":"2.0","id":3,"method":"resources/read","params":{"uri":"whisk://contract/SKILL.md"}}`, tools).Response.Result)["contents"].([]map[string]any)[0]
+	if skill["mimeType"] != "text/markdown" || !strings.Contains(skill["text"].(string), "whisk") || skill["uri"] != "whisk://contract/SKILL.md" {
+		t.Errorf("SKILL.md: %v", skill)
+	}
+	needs := asMap(t, planOf(`{"jsonrpc":"2.0","id":4,"method":"resources/read","params":{"uri":"whisk://errors/NEEDS_HUMAN"}}`, tools).Response.Result)["contents"].([]map[string]any)[0]
+	if !strings.Contains(needs["text"].(string), "Status: - · Surface: cli") {
+		t.Errorf("NEEDS_HUMAN section: %v", needs)
+	}
+
+	listed := asMap(t, planOf(`{"jsonrpc":"2.0","id":1,"method":"tools/list"}`, tools).Response.Result)["tools"].([]mcpTool)
+	byName := map[string]mcpTool{}
+	for _, tl := range listed {
+		byName[tl.Name] = tl
+	}
+	for _, want := range []string{"version", "doctor", "deploy", "runs_replay", "runs_cancel", "customers_invite", "db_url", "restore", "tokens_revoke", "update"} {
+		if _, ok := byName[want]; !ok {
+			t.Errorf("tool %s missing", want)
+		}
+	}
+	for _, no := range []string{"mcp", "completion", "help", "dev", "db_shell", "dev_tunnel"} {
+		if _, ok := byName[no]; ok {
+			t.Errorf("tool %s should not be offered", no)
+		}
+	}
+	props := byName["deploy"].InputSchema["properties"].(map[string]any)
+	if props["args"] == nil || props["env"].(map[string]any)["type"] != "string" || props["force"].(map[string]any)["type"] != "boolean" || props["org"] == nil {
+		t.Fatalf("deploy schema: %v", props)
+	}
+	if props["json"] != nil || props["quiet"] != nil || props["help"] != nil || props["follow"] != nil {
+		t.Fatal("--json, --quiet, --help and --follow are not tool arguments")
+	}
+	if byName["deploy"].InputSchema["additionalProperties"] != false || !strings.Contains(byName["deploy"].Description, "deploys_info") {
+		t.Errorf("deploy: %v", byName["deploy"].InputSchema)
+	}
+	if scopes := byName["agent-token_create"].InputSchema["properties"].(map[string]any)["scopes"].(map[string]any); scopes["type"] != "array" {
+		t.Fatalf("scopes schema: %v", scopes)
+	}
+	if byName["deploy"].flagTypes["no-wait"] != "bool" || byName["agent-token_create"].flagTypes["scopes"] != "list" {
+		t.Errorf("flag types: %v %v", byName["deploy"].flagTypes, byName["agent-token_create"].flagTypes)
+	}
+}
+
+func TestRPCPlanToolCall(t *testing.T) {
+	tools := []mcpTool{{Name: "version", path: []string{"version"}}}
+	p := planOf(`{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"version","arguments":{"x":1},"_meta":{"progressToken":"p1"}}}`, tools)
+	if !p.Answer || p.Call == nil || p.Call.Tool.Name != "version" || p.Call.Args["x"] != float64(1) || p.Call.Token != "p1" || p.Response.Error != nil {
+		t.Fatalf("%+v", p)
+	}
+	if got := withToolResult(p, map[string]any{"isError": false}); string(got.ID) != "5" || got.JSONRPC != "2.0" || got.Error != nil || got.Result.(map[string]any)["isError"] != false {
+		t.Errorf("%+v", got)
+	}
+	quiet := planOf(`{"jsonrpc":"2.0","method":"tools/call","params":{"name":"version"}}`, tools)
+	if quiet.Answer || quiet.Call == nil || quiet.Call.Token != nil {
+		t.Errorf("a call with no id runs and is not answered: %+v", quiet)
+	}
+	note := progressNote("p1", 2, "Waiting for the human")
+	if note["method"] != "notifications/progress" || asMap(t, note["params"])["progressToken"] != "p1" || asMap(t, note["params"])["progress"] != 2 || asMap(t, note["params"])["message"] != "Waiting for the human" {
+		t.Errorf("%v", note)
+	}
+}
+
+func TestToolResult(t *testing.T) {
+	for _, c := range []struct {
+		name           string
+		code           int
+		stdout, stderr string
+		text           string
+		isError        bool
+	}{
+		{"output", 0, "{\"whisk_cli\":\"dev\"}\n", "", `{"whisk_cli":"dev"}`, false},
+		{"output wins over the log", 0, "out\n", "progress\n", "out", false},
+		{"an error is on stdout in JSON", 4, "{\"error\":{\"code\":\"AUTH_REQUIRED\"}}\n", "", `{"error":{"code":"AUTH_REQUIRED"}}`, true},
+		{"the log when stdout is empty", 4, "  \n", " AUTH_REQUIRED \n", "AUTH_REQUIRED", true},
+		{"nothing at all", 1, "", "", "", true},
+	} {
+		got := toolResult(c.code, c.stdout, c.stderr, []string{"whoami", "--json"})
+		content := got["content"].([]map[string]any)
+		meta := got["_meta"].(map[string]any)
+		if got["isError"] != c.isError || content[0]["text"] != c.text || content[0]["type"] != "text" || meta["exit_code"] != c.code || strings.Join(meta["argv"].([]string), " ") != "whisk whoami --json" {
+			t.Errorf("%s: %+v", c.name, got)
+		}
+	}
+	failure := toolFailure(errors.New("bogus is not a flag of whisk version"))
+	if failure["isError"] != true || failure["content"].([]map[string]any)[0]["text"] != "bogus is not a flag of whisk version" {
+		t.Errorf("%v", failure)
+	}
+	env := Env{Dir: "/w", ConfigDir: "/c", GOOS: "linux", IsTerminal: true, Stdin: strings.NewReader("in")}
+	var out, errb bytes.Buffer
+	got := toolEnv(env, &out, &errb)
+	if got.IsTerminal || got.Dir != "/w" || got.ConfigDir != "/c" || got.GOOS != "linux" || got.Stdout != &out || got.Stderr != &errb {
+		t.Errorf("%+v", got)
+	}
+	if b, _ := io.ReadAll(got.Stdin); len(b) != 0 {
+		t.Errorf("a tool call reads no input: %q", b)
 	}
 }

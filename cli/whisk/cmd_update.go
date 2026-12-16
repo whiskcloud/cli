@@ -2,9 +2,7 @@ package whisk
 
 import (
 	"context"
-	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -12,99 +10,98 @@ import (
 	"strings"
 	"time"
 
-	"github.com/spf13/cobra"
+	"github.com/samber/lo"
 
-	"github.com/whisk-run/cli/internal/api"
 	"github.com/whisk-run/cli/internal/output"
 	"github.com/whisk-run/cli/internal/release"
 	"github.com/whisk-run/contract/run"
-	"github.com/whisk-run/contract/run/runhttp"
 )
 
-func updateCmd(s *session) *cobra.Command {
-	var check, force bool
-	c := &cobra.Command{
-		Use:   "update [--check] [--force]",
-		Short: "Self-update from the platform, with checksum and signature verification",
-		Args:  cobra.NoArgs,
-		RunE: func(cmd *cobra.Command, args []string) error {
-			base := s.releaseBase()
-			served, err := s.fetchText(base + "/VERSION")
-			if err != nil {
-				return err
-			}
-			served = strings.TrimSpace(served)
-			exe, err := s.executable()
-			if err != nil {
-				return err
-			}
-			result := map[string]any{"current": Version, "latest": served, "path": exe, "signature": signatureState()}
-			if !release.Newer(Version, served) && !force {
-				result["updated"] = false
-				s.printer.Result(result, func(w io.Writer) {
-					fmt.Fprintf(w, "whisk %s is up to date (%s).\n", Version, signatureState())
-				})
-				return nil
-			}
-			if check {
-				result["updated"] = false
-				result["available"] = true
-				s.printer.Result(result, func(w io.Writer) {
-					fmt.Fprintf(w, "whisk %s is available (running %s). Run whisk update to install it.\n", served, Version)
-				})
-				return nil
-			}
-			if sourceBuild {
-				return output.New("UPDATE_FAILED", "This whisk was built from Whisk's own source; the platform serves the public build, which would replace it.",
-					"Build it again from the repository with make cli.", map[string]any{"served": served, "current": Version})
-			}
-			sums, err := s.fetchText(base + "/SHA256SUMS")
-			if err != nil {
-				return err
-			}
-			signed, err := s.verifySums(base, []byte(sums))
-			if err != nil {
-				return err
-			}
-			stamp, stamped := release.ParseStamp(sums)
-			switch release.CheckStamp(releasedAt(), signed, stamp, stamped, force) {
-			case release.RefuseUnstamped:
-				return output.New("UPDATE_FAILED", "The signed release does not say which version it is or when it was built, so it could be an old release served again.", "Do not install it; the whisk you have keeps working. Report it with whisk feedback --kind bug --code UPDATE_FAILED so the release is rebuilt.", map[string]any{"url": base + "/SHA256SUMS"})
-			case release.RefuseOlder:
-				return output.New("UPDATE_FAILED", fmt.Sprintf("The platform serves whisk %s, built before this one (%s); installing it would go back to an older version.", stamp.Version, Version),
-					"Keep this version. If you mean to go back, run whisk update --force.", map[string]any{"served": stamp.Version, "current": Version})
-			}
-			if stamped {
-				served = stamp.Version
-				result["latest"] = served
-			}
-			name := release.AssetName(runtime.GOOS, runtime.GOARCH)
-			want, ok := release.ParseSums(sums)[name]
-			if !ok {
-				return output.New("UPDATE_FAILED", fmt.Sprintf("SHA256SUMS at %s has no entry for %s.", base, name), "The release was built without this platform; the whisk you have keeps working. Report it with whisk feedback --kind bug --code UPDATE_FAILED.", map[string]any{"asset": name})
-			}
-			s.printer.Progress("downloading %s %s", name, served)
-			data, err := s.fetchBytes(base + "/" + name)
-			if err != nil {
-				return err
-			}
-			if got := release.Digest(data); got != want {
-				return output.New("UPDATE_FAILED", fmt.Sprintf("The downloaded %s does not match SHA256SUMS.", name), "Run whisk update again; if it fails the same way the release on the platform is inconsistent: do not install it, and report it with whisk feedback --kind bug --code UPDATE_FAILED.", map[string]any{"asset": name, "want": want, "got": got})
-			}
-			if err := s.install(exe, data, served); err != nil {
-				return err
-			}
-			result["updated"] = true
-			result["signature_verified"] = signed
-			s.printer.Result(result, func(w io.Writer) {
-				fmt.Fprintf(w, "Updated whisk %s → %s at %s (checksum ok, %s).\n", Version, served, exe, signatureWords(signed))
-			})
-			return nil
-		},
+type updatePlan struct{ UpToDate, Available bool }
+
+func updateAction(current, served string, force, check, source bool) (updatePlan, *output.Error) {
+	switch {
+	case !release.Newer(current, served) && !force:
+		return updatePlan{UpToDate: true}, nil
+	case check:
+		return updatePlan{Available: true}, nil
+	case source:
+		return updatePlan{}, output.New("UPDATE_FAILED", "This whisk was built from Whisk's own source; the platform serves the public build, which would replace it.",
+			"Build it again from the repository with make cli.", map[string]any{"served": served, "current": current})
 	}
-	c.Flags().BoolVar(&check, "check", false, "report whether an update exists without installing it")
-	c.Flags().BoolVar(&force, "force", false, "reinstall even when the versions match, or go back to an older release")
-	return c
+	return updatePlan{}, nil
+}
+
+func updateResult(current, served, exe, signature string) map[string]any {
+	return map[string]any{"current": current, "latest": served, "path": exe, "signature": signature}
+}
+
+func signatureRefusal(base string, sigFound bool, verifyErr error) *output.Error {
+	switch {
+	case !sigFound:
+		return output.New("UPDATE_FAILED", "The platform serves no SHA256SUMS.sig, and this build requires a signed release.", "Do not install an unsigned release; the whisk you have keeps working. Report it with whisk feedback --kind bug --code UPDATE_FAILED.", map[string]any{"url": base + "/SHA256SUMS.sig"})
+	case verifyErr != nil:
+		return output.New("UPDATE_FAILED", "The release is not signed by the keys this build trusts: "+verifyErr.Error(), "Do not install it. If the key was rotated, reinstall with the install script from https://github.com/Whisk-Hosting/cli/releases/latest/download/install.sh (install.ps1 on Windows); otherwise report it with whisk feedback --kind bug --code UPDATE_FAILED.", map[string]any{"url": base + "/SHA256SUMS.sig"})
+	}
+	return nil
+}
+
+func needsMLDSA(prior error, key string) bool { return prior == nil && key != "" }
+
+func stampRefusal(base string, r release.Refusal, stamp release.Stamp, current string) *output.Error {
+	switch r {
+	case release.RefuseUnstamped:
+		return output.New("UPDATE_FAILED", "The signed release does not say which version it is or when it was built, so it could be an old release served again.", "Do not install it; the whisk you have keeps working. Report it with whisk feedback --kind bug --code UPDATE_FAILED so the release is rebuilt.", map[string]any{"url": base + "/SHA256SUMS"})
+	case release.RefuseOlder:
+		return output.New("UPDATE_FAILED", fmt.Sprintf("The platform serves whisk %s, built before this one (%s); installing it would go back to an older version.", stamp.Version, current),
+			"Keep this version. If you mean to go back, run whisk update --force.", map[string]any{"served": stamp.Version, "current": current})
+	}
+	return nil
+}
+
+func namedVersion(served string, stamp release.Stamp, stamped bool) string {
+	return lo.Ternary(stamped, stamp.Version, served)
+}
+
+func wantedDigest(base, sums, name string) (string, *output.Error) {
+	want, ok := release.ParseSums(sums)[name]
+	if !ok {
+		return "", output.New("UPDATE_FAILED", fmt.Sprintf("SHA256SUMS at %s has no entry for %s.", base, name), "The release was built without this platform; the whisk you have keeps working. Report it with whisk feedback --kind bug --code UPDATE_FAILED.", map[string]any{"asset": name})
+	}
+	return want, nil
+}
+
+func digestMismatch(name, want string, data []byte) *output.Error {
+	got := release.Digest(data)
+	if got == want {
+		return nil
+	}
+	return output.New("UPDATE_FAILED", fmt.Sprintf("The downloaded %s does not match SHA256SUMS.", name), "Run whisk update again; if it fails the same way the release on the platform is inconsistent: do not install it, and report it with whisk feedback --kind bug --code UPDATE_FAILED.", map[string]any{"asset": name, "want": want, "got": got})
+}
+
+func insecureRelease(url string, secure bool) *output.Error {
+	if secure {
+		return nil
+	}
+	return output.New("UPDATE_FAILED", "Releases are fetched only over https, and "+url+" is not.", "Point WHISK_RELEASE_URL (or WHISK_API) at an https address, then run whisk update again.", map[string]any{"url": url})
+}
+
+func releaseUnreachable(url string, err error) *output.Error {
+	return output.New("PLATFORM_UNAVAILABLE", "The release could not be fetched from "+url+": "+err.Error(), "Retry with backoff. WHISK_RELEASE_URL overrides where releases come from.", nil)
+}
+
+func releaseBodyWanted(status int) bool { return status == http.StatusOK }
+
+func releaseFetchError(url string, status int, readErr error) *output.Error {
+	switch {
+	case status == http.StatusNotFound:
+		return output.New("NOT_FOUND", url+" is not served by the platform.", "No CLI release is served there yet; the whisk you have keeps working. Report it with whisk feedback --kind bug --code UPDATE_FAILED.", map[string]any{"url": url})
+	case status != http.StatusOK:
+		return output.New("UPDATE_FAILED", fmt.Sprintf("%s answered HTTP %d.", url, status), "Retry; if it persists, report it with whisk feedback --kind bug --code UPDATE_FAILED.", map[string]any{"url": url, "status": status})
+	case readErr != nil:
+		return output.New("PLATFORM_UNAVAILABLE", "The download of "+url+" was cut off: "+readErr.Error(), "Retry with backoff. WHISK_RELEASE_URL overrides where releases come from.", map[string]any{"url": url})
+	}
+	return nil
 }
 
 func releasedAt() int64 {
@@ -150,66 +147,9 @@ func signatureWords(signed bool) string {
 	return "signature unverified: this build embeds no release key"
 }
 
-func (s *session) verifySums(base string, sums []byte) (bool, error) {
-	if ReleasePublicKey == "" {
-		s.printer.Progress("this build embeds no release key; verifying the checksum only")
-		return false, nil
-	}
-	sig, err := s.fetchText(base + "/SHA256SUMS.sig")
-	if err != nil {
-		var e *output.Error
-		if errors.As(err, &e) && e.Code == "NOT_FOUND" {
-			return false, output.New("UPDATE_FAILED", "The platform serves no SHA256SUMS.sig, and this build requires a signed release.", "Do not install an unsigned release; the whisk you have keeps working. Report it with whisk feedback --kind bug --code UPDATE_FAILED.", map[string]any{"url": base + "/SHA256SUMS.sig"})
-		}
-		return false, err
-	}
-	ok, err := release.Verify(ReleasePublicKey, sums, sig)
-	if err == nil && ReleasePublicKeyMLDSA != "" {
-		err = release.VerifyMLDSA(ReleasePublicKeyMLDSA, sums)
-	}
-	if err != nil {
-		return false, output.New("UPDATE_FAILED", "The release is not signed by the keys this build trusts: "+err.Error(), "Do not install it. If the key was rotated, reinstall with the install script from https://github.com/Whisk-Hosting/cli/releases/latest/download/install.sh (install.ps1 on Windows); otherwise report it with whisk feedback --kind bug --code UPDATE_FAILED.", map[string]any{"url": base + "/SHA256SUMS.sig"})
-	}
-	return ok, nil
-}
-
 func releaseAddress(raw string) bool { return webAddress(raw) }
 
-func (s *session) fetchText(url string) (string, error) {
-	b, err := s.fetchBytes(url)
-	return string(b), err
-}
-
 const releaseFetch = 5 * time.Minute
-
-func (s *session) fetchBytes(url string) ([]byte, error) {
-	req, err := http.NewRequestWithContext(s.ctx, http.MethodGet, url, nil)
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("User-Agent", "whisk-cli/"+Version+" ("+runtime.GOOS+")")
-	if !releaseAddress(url) {
-		return nil, output.New("UPDATE_FAILED", "Releases are fetched only over https, and "+url+" is not.", "Point WHISK_RELEASE_URL (or WHISK_API) at an https address, then run whisk update again.", map[string]any{"url": url})
-	}
-	client := runhttp.Client(releaseFetch)
-	client.CheckRedirect = api.SafeRedirect
-	resp, err := client.Do(req)
-	if err != nil {
-		return nil, output.New("PLATFORM_UNAVAILABLE", "The release could not be fetched from "+url+": "+err.Error(), "Retry with backoff. WHISK_RELEASE_URL overrides where releases come from.", nil)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode == http.StatusNotFound {
-		return nil, output.New("NOT_FOUND", url+" is not served by the platform.", "No CLI release is served there yet; the whisk you have keeps working. Report it with whisk feedback --kind bug --code UPDATE_FAILED.", map[string]any{"url": url})
-	}
-	if resp.StatusCode != http.StatusOK {
-		return nil, output.New("UPDATE_FAILED", fmt.Sprintf("%s answered HTTP %d.", url, resp.StatusCode), "Retry; if it persists, report it with whisk feedback --kind bug --code UPDATE_FAILED.", map[string]any{"url": url, "status": resp.StatusCode})
-	}
-	b, err := io.ReadAll(io.LimitReader(resp.Body, 256<<20))
-	if err != nil {
-		return nil, output.New("PLATFORM_UNAVAILABLE", "The download of "+url+" was cut off: "+err.Error(), "Retry with backoff. WHISK_RELEASE_URL overrides where releases come from.", map[string]any{"url": url})
-	}
-	return b, nil
-}
 
 const tryRun = 60 * time.Second
 

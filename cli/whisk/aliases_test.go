@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -51,19 +52,26 @@ func TestWordsAgentsReachFor(t *testing.T) {
 	}
 }
 
-func TestLookupAliasesNeverShadow(t *testing.T) {
-	root := newRoot(&session{ctx: context.Background()})
-	seen := map[string]string{}
-	for _, g := range root.Commands() {
-		for _, sub := range g.Commands() {
-			for _, n := range append([]string{sub.Name()}, sub.Aliases...) {
-				key := g.Name() + " " + n
-				if prev, ok := seen[key]; ok {
-					t.Errorf("whisk %s names both %s and %s", key, prev, sub.Name())
-				}
-				seen[key] = sub.Name()
+func TestLookupAliasesFor(t *testing.T) {
+	cases := []struct {
+		name     string
+		sub      string
+		siblings []string
+		want     []string
+	}{
+		{"alone", "info", []string{"info"}, []string{"show", "get"}},
+		{"sibling already has show and get", "info", []string{"info", "show", "get"}, nil},
+		{"sibling aliased get", "info", []string{"info", "list", "get"}, []string{"show"}},
+		{"show takes the others", "show", []string{"show", "list"}, []string{"info", "get"}},
+		{"no sibling named", "info", nil, []string{"info", "show", "get"}},
+		{"sub not a lookup name", "list", []string{"list", "info"}, nil},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if got := lookupAliasesFor(c.sub, c.siblings); !slices.Equal(got, c.want) {
+				t.Errorf("lookupAliasesFor(%q, %v) = %v, want %v", c.sub, c.siblings, got, c.want)
 			}
-		}
+		})
 	}
 }
 

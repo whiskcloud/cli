@@ -2,22 +2,17 @@ package whisk
 
 import (
 	"fmt"
-	"io"
 	"strings"
 	"time"
 
-	"github.com/whisk-run/cli/internal/api"
-
+	"github.com/samber/lo"
 	"github.com/spf13/cobra"
 
-	"github.com/whisk-run/cli/internal/output"
 	"github.com/whisk-run/contract/apitypes"
-	"github.com/whisk-run/contract/endpoints"
 )
 
-func emailCmd(s *session) *cobra.Command {
-	email := &cobra.Command{Use: "email", Short: "The mail the app sends"}
-	status := &cobra.Command{
+func emailStatusCommand(run func(*cobra.Command, []string) error) *cobra.Command {
+	return &cobra.Command{
 		Use:   "status <id>",
 		Short: "What became of a message the app sent: sent, delayed, delivered, failed, bounced or complained",
 		Long: `Reads what became of a message by the id POST .../email/send answered, for the bound app:
@@ -26,27 +21,12 @@ time. delivered means the receiving server accepted the message; whether it went
 the spam folder cannot be known, and only a complaint (the recipient marked it as spam) is
 reported. A message's delivery is kept 30 days.`,
 		Args: cobra.ExactArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			client, org, app, err := s.appClient()
-			if err != nil {
-				return err
-			}
-			send, err := api.Call(s.ctx, client, endpoints.GetEmailSend, org, app, args[0])
-			if err != nil {
-				return wrap(err)
-			}
-			s.printer.Result(map[string]any{"org": org, "app": app, "send": send}, func(w io.Writer) { printEmailSend(s.printer, w, send) })
-			return nil
-		},
+		RunE: run,
 	}
-	email.AddCommand(status, emailHeldCmd(s), emailDomainsCmd(s))
-	return email
 }
 
-func emailHeldCmd(s *session) *cobra.Command {
-	var env string
-	var html bool
-	cmd := &cobra.Command{
+func emailHeldCommand(run func(*cobra.Command, []string) error) *cobra.Command {
+	return &cobra.Command{
 		Use:   "held [id]",
 		Short: "The mail the app's previews held from everyone outside the team, or one message opened",
 		Long: `A preview sends email only to the business's members. A message to anyone else is held: not
@@ -55,56 +35,29 @@ order email can be read without mailing a customer. With no id it lists them, ne
 (--env narrows to one preview); with an id it shows the message, its text, or its HTML with
 --html.`,
 		Args: cobra.MaximumNArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			client, org, app, err := s.appClient()
-			if err != nil {
-				return err
-			}
-			if len(args) == 1 {
-				m, err := api.Call(s.ctx, client, endpoints.GetHeldEmail, org, app, args[0])
-				if err != nil {
-					return wrap(err)
-				}
-				s.printer.Result(map[string]any{"org": org, "app": app, "email": m}, func(w io.Writer) { printHeldEmail(w, m, html) })
-				return nil
-			}
-			list, err := api.Send(s.ctx, client, endpoints.ListHeldEmails, endpoints.HeldEmailsQuery{Env: env}, org, app)
-			if err != nil {
-				return wrap(err)
-			}
-			s.printer.Result(map[string]any{"org": org, "app": app, "emails": list.Items}, func(w io.Writer) { printHeldEmails(s.printer, w, list.Items) })
-			return nil
-		},
+		RunE: run,
 	}
-	cmd.Flags().StringVar(&env, "env", "", "one preview's held mail, by its environment name (preview:<branch>)")
-	cmd.Flags().BoolVar(&html, "html", false, "show the message's HTML instead of its text")
-	return cmd
 }
 
-func printHeldEmails(p output.Printer, w io.Writer, items []apitypes.HeldEmail) {
-	if len(items) == 0 {
-		fmt.Fprintln(w, "No preview has held any mail in the last 7 days.")
-		return
-	}
-	rows := make([][]string, len(items))
-	for i, m := range items {
-		rows[i] = []string{m.ID, m.KeptAt.Local().Format(time.DateTime), m.Environment, strings.Join(m.Held, ", "), m.Subject}
-	}
-	p.Table(w, []string{"ID", "HELD", "PREVIEW", "TO", "SUBJECT"}, rows)
-	fmt.Fprintln(w, "\nOpen one with whisk email held <id>.")
+func heldTarget(args []string) (string, bool) {
+	return lo.FirstOr(args, ""), len(args) == 1
 }
 
-func printHeldEmail(w io.Writer, m apitypes.HeldEmail, html bool) {
-	fmt.Fprintf(w, "From:    %s\nTo:      %s (held, not sent)\nSubject: %s\nPreview: %s, %s\n", m.From, strings.Join(m.Held, ", "),
-		m.Subject, m.Environment, m.KeptAt.Local().Format(time.DateTime))
-	if m.Attachments > 0 {
-		fmt.Fprintf(w, "Attachments: %d, not kept\n", m.Attachments)
-	}
-	body := m.Text
-	if html || body == "" {
-		body = m.HTML
-	}
-	fmt.Fprintf(w, "\n%s\n", body)
+func heldEmailsBlocks(items []apitypes.HeldEmail, loc *time.Location) []reportBlock {
+	rows := lo.Map(items, func(m apitypes.HeldEmail, _ int) []string {
+		return []string{m.ID, m.KeptAt.In(loc).Format(time.DateTime), m.Environment, strings.Join(m.Held, ", "), m.Subject}
+	})
+	return lo.Ternary(len(items) == 0,
+		[]reportBlock{{Text: "No preview has held any mail in the last 7 days."}},
+		[]reportBlock{{Header: []string{"ID", "HELD", "PREVIEW", "TO", "SUBJECT"}, Rows: rows}, {Gap: true, Text: "Open one with whisk email held <id>."}})
+}
+
+func heldEmailBlocks(m apitypes.HeldEmail, html bool, loc *time.Location) []reportBlock {
+	head := fmt.Sprintf("From:    %s\nTo:      %s (held, not sent)\nSubject: %s\nPreview: %s, %s", m.From, strings.Join(m.Held, ", "),
+		m.Subject, m.Environment, m.KeptAt.In(loc).Format(time.DateTime))
+	attachments := lo.Ternary(m.Attachments > 0, fmt.Sprintf("\nAttachments: %d, not kept", m.Attachments), "")
+	body := lo.Ternary(html || m.Text == "", m.HTML, m.Text)
+	return []reportBlock{{Text: head + attachments}, {Gap: true, Text: body}}
 }
 
 var emailSendSays = map[apitypes.EmailSendStatus]string{
@@ -116,21 +69,14 @@ var emailSendSays = map[apitypes.EmailSendStatus]string{
 	apitypes.EmailSendComplained: "complained: the recipient marked it as spam; stop mailing this address",
 }
 
-func printEmailSend(p output.Printer, w io.Writer, send apitypes.EmailSend) {
-	says, ok := emailSendSays[send.Status]
-	if !ok {
-		says = string(send.Status)
-	}
-	fmt.Fprintf(w, "%s %s\n", send.ID, says)
-	if send.Detail != "" {
-		fmt.Fprintf(w, "Detail: %s\n", send.Detail)
-	}
-	rows := make([][]string, len(send.Events))
-	for i, e := range send.Events {
-		rows[i] = []string{e.At.Local().Format(time.DateTime), string(e.Status)}
-	}
-	if len(rows) > 0 {
-		fmt.Fprintln(w)
-		p.Table(w, []string{"AT", "STATUS"}, rows)
-	}
+func emailSendBlocks(send apitypes.EmailSend, loc *time.Location) []reportBlock {
+	says := lo.ValueOr(emailSendSays, send.Status, string(send.Status))
+	first := fmt.Sprintf("%s %s", send.ID, says)
+	detail := lo.Ternary(send.Detail != "", "\nDetail: "+send.Detail, "")
+	rows := lo.Map(send.Events, func(e apitypes.EmailSendEvent, _ int) []string {
+		return []string{e.At.In(loc).Format(time.DateTime), string(e.Status)}
+	})
+	return lo.Ternary(len(rows) == 0,
+		[]reportBlock{{Text: first + detail}},
+		[]reportBlock{{Text: first + detail}, {Gap: true, Header: []string{"AT", "STATUS"}, Rows: rows}})
 }

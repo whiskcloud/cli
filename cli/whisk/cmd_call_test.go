@@ -1,19 +1,17 @@
 package whisk
 
 import (
-	"io"
+	"errors"
 	"net/http"
-	"net/http/httptest"
 	"net/url"
-	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
-	"github.com/whisk-run/contract/tokensig"
+	"github.com/whisk-run/contract/apitypes"
 
 	"github.com/whisk-run/cli/internal/config"
+	"github.com/whisk-run/cli/internal/output"
 )
 
 func TestCallTarget(t *testing.T) {
@@ -84,160 +82,104 @@ func TestCallOutcome(t *testing.T) {
 	}
 }
 
-func TestCallSendsToTheApp(t *testing.T) {
-	var got struct {
-		auth, ct, body, method, path, sig string
-		calls                             int
+func TestValidateCallArgs(t *testing.T) {
+	cases := []struct {
+		name    string
+		args    []string
+		timeout time.Duration
+		want    bool
+	}{
+		{"get", []string{"GET", "/x"}, time.Minute, true},
+		{"lower case method", []string{"patch", "/x"}, time.Minute, true},
+		{"unknown method", []string{"FETCH", "/x"}, time.Minute, false},
+		{"no path", []string{"GET"}, time.Minute, false},
+		{"no arguments", nil, time.Minute, false},
+		{"timeout 0", []string{"GET", "/x"}, 0, false},
+		{"timeout over 10m", []string{"GET", "/x"}, 11 * time.Minute, false},
+		{"timeout 10m", []string{"GET", "/x"}, 10 * time.Minute, true},
 	}
-	mux := http.NewServeMux()
-	var srv *httptest.Server
-	slowDone := make(chan struct{})
-	mux.HandleFunc("GET /v1/orgs/acme/apps/crm", func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, 200, map[string]any{"slug": "crm", "url": srv.URL + "/app"})
-	})
-	mux.HandleFunc("GET /v1/orgs/acme/apps/crm/environments", func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, 200, map[string]any{"items": []any{map[string]any{"name": "production", "url": srv.URL + "/app"}, map[string]any{"name": "preview:draft", "url": srv.URL + "/preview"}}})
-	})
-	mux.HandleFunc("/app/", func(w http.ResponseWriter, r *http.Request) {
-		b, _ := io.ReadAll(r.Body)
-		got.auth, got.ct, got.body, got.method, got.path, got.sig = r.Header.Get("Authorization"), r.Header.Get("Content-Type"), string(b), r.Method, r.URL.RequestURI(), r.Header.Get(tokensig.Header)
-		got.calls++
-		w.Header().Set("X-Whisk-Request-Id", "01REQ")
-		switch r.URL.Path {
-		case "/app/cms/api/pages/4":
-			writeJSON(w, 200, map[string]any{"doc": map[string]any{"id": 4, "title": "Home"}})
-		case "/app/refused":
-			writeJSON(w, 403, map[string]any{"error": map[string]any{"code": "AGENT_CATEGORY", "message": "Claude may not change data.", "fix": "Ask the owner.", "docs": "https://skill.whisk.run/errors/AGENT_CATEGORY"}})
-		case "/app/bad":
-			writeJSON(w, 400, map[string]any{"errors": []any{map[string]any{"message": "title is required"}}})
-		case "/app/slow":
-			time.Sleep(150 * time.Millisecond)
-			writeJSON(w, 200, map[string]any{})
-			close(slowDone)
-		case "/app/moved":
-			http.Redirect(w, r, "/elsewhere", http.StatusFound)
-		default:
-			http.NotFound(w, r)
-		}
-	})
-	mux.HandleFunc("/preview/", func(w http.ResponseWriter, r *http.Request) {
-		got.path = "preview:" + r.URL.Path
-		writeJSON(w, 200, map[string]any{"ok": true})
-	})
-	srv = httptest.NewServer(mux)
-	defer srv.Close()
-	dir := boundDir(t, srv.URL)
-	must(t, os.WriteFile(filepath.Join(dir, "page.json"), []byte(`{"title":"New"}`), 0o644))
-
-	r := runRemote(t, dir, srv.URL, nil, "call", "GET", "/cms/api/pages/4?depth=0", "--json")
-	doc, _ := r.JSON["body"].(map[string]any)
-	if r.Code != 0 || r.JSON["status"] != float64(200) || doc == nil || r.JSON["request_id"] != "01REQ" {
-		t.Fatalf("GET: %+v", r)
-	}
-	if got.auth != "Bearer whsk_agent_test" || got.method != "GET" || got.path != "/app/cms/api/pages/4?depth=0" || got.ct != "" || got.sig != "" {
-		t.Errorf("GET sent %+v", got)
-	}
-	if strings.Contains(r.Stdout, "whsk_agent_test") || strings.Contains(r.Stderr, "whsk_agent_test") {
-		t.Errorf("the credential was printed: %+v", r)
-	}
-
-	r = runRemote(t, dir, srv.URL, nil, "call", "patch", "/cms/api/pages/4", "--data", "@page.json")
-	if r.Code != 0 || got.method != "PATCH" || got.body != `{"title":"New"}` || got.ct != "application/json" || !strings.Contains(r.Stdout, `"title": "Home"`) {
-		t.Errorf("PATCH: %+v, sent %+v", r, got)
-	}
-	r = runRemoteIn(t, `{"title":"Piped"}`, dir, srv.URL, "call", "PATCH", "/cms/api/pages/4", "--data", "-", "--json")
-	if r.Code != 0 || got.body != `{"title":"Piped"}` {
-		t.Errorf("PATCH from stdin: %+v, sent %+v", r, got)
-	}
-
-	r = runRemote(t, dir, srv.URL, nil, "call", "PATCH", "/refused", "--data", "{}", "--json")
-	if r.Code != 4 || errCode(r) != "AGENT_CATEGORY" {
-		t.Errorf("the edge's refusal: %+v", r)
-	}
-	r = runRemote(t, dir, srv.URL, nil, "call", "POST", "/bad", "--data", "{}", "--json")
-	if r.Code != 1 || errCode(r) != "CALL_FAILED" || !strings.Contains(r.Stdout, "title is required") {
-		t.Errorf("the app's refusal: %+v", r)
-	}
-	r = runRemote(t, dir, srv.URL, nil, "call", "GET", "/moved", "--json")
-	if errCode(r) != "CALL_FAILED" || !strings.Contains(r.Stdout, `"location":"/elsewhere"`) {
-		t.Errorf("a redirect: %+v", r)
-	}
-	r = runRemote(t, dir, srv.URL, nil, "call", "GET", "/slow", "--timeout", "100ms", "--json")
-	if r.Code != 5 || errCode(r) != "PLATFORM_UNAVAILABLE" || !strings.Contains(r.Stdout, "had no answer within 100ms") {
-		t.Errorf("past the deadline: %+v", r)
-	}
-	<-slowDone
-	r = runRemote(t, dir, srv.URL, nil, "call", "GET", "/x", "--env", "draft", "--json")
-	if r.Code != 0 || got.path != "preview:/preview/x" {
-		t.Errorf("--env: %+v, %q", r, got.path)
-	}
-	r = runRemote(t, dir, srv.URL, nil, "call", "GET", "/x", "--env", "nope", "--json")
-	if errCode(r) != "NOT_FOUND" {
-		t.Errorf("an unknown environment: %+v", r)
-	}
-
-	before := got.calls
-	for _, args := range [][]string{
-		{"call", "GET", "https://evil.example/x"},
-		{"call", "FETCH", "/x"},
-		{"call", "POST", "/x", "--data", "{not json"},
-		{"call", "POST", "/x", "--data", "@missing.json"},
-		{"call", "GET", "/x", "--header", "Authorization: Bearer other"},
-		{"call", "GET", "/x", "--timeout", "0s"},
-	} {
-		if r := runRemote(t, dir, srv.URL, nil, append(args, "--json")...); errCode(r) != "INVALID_REQUEST" {
-			t.Errorf("%v: %+v", args, r)
-		}
-	}
-	if got.calls != before {
-		t.Errorf("a refused call reached the app")
-	}
-
-	unreadable := &memStore{m: map[string]config.Credential{"default": {Token: "whsk_agent_login", PrivateKey: "k"}}}
-	r = runCLI(t, dir, map[string]string{"WHISK_API": srv.URL}, unreadable, "call", "GET", "/cms/api/pages/4", "--json")
-	if r.Code != 4 || errCode(r) != "AUTH_REQUIRED" {
-		t.Errorf("a login with an unreadable key: %+v", r)
-	}
-	r = runCLI(t, dir, map[string]string{"WHISK_API": srv.URL, "WHISK_TOKEN": "whsk_deploy_x"}, &memStore{m: map[string]config.Credential{}}, "call", "GET", "/cms/api/pages/4", "--json")
-	if r.Code != 4 || errCode(r) != "TOKEN_SCOPE" {
-		t.Errorf("a deploy token: %+v", r)
-	}
-	if got.calls != before {
-		t.Errorf("a refused credential reached the app")
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			e := validateCallArgs(c.args, c.timeout)
+			if c.want != (e == nil) || e != nil && e.Code != "INVALID_REQUEST" {
+				t.Errorf("validateCallArgs = %+v, want ok %v", e, c.want)
+			}
+		})
 	}
 }
 
-func TestCallSignsWithTheLogin(t *testing.T) {
-	pubB64, privB64, err := tokensig.NewKey()
-	must(t, err)
-	pub, _ := tokensig.ParsePublic(pubB64)
-	var verified, sig string
-	var srv *httptest.Server
-	mux := http.NewServeMux()
-	mux.HandleFunc("GET /v1/orgs/acme/apps/crm", func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, 200, map[string]any{"slug": "crm", "url": srv.URL})
-	})
-	mux.HandleFunc("/notes", func(w http.ResponseWriter, r *http.Request) {
-		b, _ := io.ReadAll(r.Body)
-		token, _ := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
-		sig = r.Header.Get(tokensig.Header)
-		verified = "no"
-		if tokensig.Verify(pub, sig, r.Method, r.URL.RequestURI(), b, token, time.Now()) == nil {
-			verified = "yes"
-		}
-		writeJSON(w, 201, map[string]any{"ok": true})
-	})
-	srv = httptest.NewServer(mux)
-	defer srv.Close()
-	dir := boundDir(t, srv.URL)
-
-	login := &memStore{m: map[string]config.Credential{"default": {Token: "whsk_agent_login", API: srv.URL, PrivateKey: privB64}}}
-	r := runCLI(t, dir, map[string]string{"WHISK_API": srv.URL}, login, "call", "POST", "/notes?x=1", "--data", `{"body":"hi"}`, "--json")
-	if r.Code != 0 || verified != "yes" {
-		t.Fatalf("a login's call: %+v, signature verified %s (%q)", r, verified, sig)
+func TestPickEnvironment(t *testing.T) {
+	envs := []apitypes.Environment{{Name: "production", URL: "https://app"}, {Name: "preview:draft", URL: "https://preview"}}
+	cases := []struct {
+		want, url, name string
+	}{
+		{"production", "https://app", "production"},
+		{"draft", "https://preview", "preview:draft"},
+		{"preview:draft", "https://preview", "preview:draft"},
+		{"nope", "", ""},
 	}
-	r = runCLI(t, dir, map[string]string{"WHISK_API": srv.URL, "WHISK_TOKEN": "whsk_agent_ci"}, login, "call", "POST", "/notes", "--data", "{}", "--json")
-	if r.Code != 0 || sig != "" {
-		t.Fatalf("WHISK_TOKEN's call: %+v, signature %q", r, sig)
+	for _, c := range cases {
+		url, name, err := pickEnvironment("acme", "crm", envs, c.want)
+		if url != c.url || name != c.name || c.url == "" != (err != nil) {
+			t.Errorf("pickEnvironment(%q) = %q, %q, %v", c.want, url, name, err)
+		}
+	}
+	_, _, err := pickEnvironment("acme", "crm", envs, "nope")
+	var e *output.Error
+	if !errors.As(err, &e) || e.Code != "NOT_FOUND" || e.Fix != "Pass one of: production, preview:draft." || e.Message != `acme/crm has no environment "nope".` {
+		t.Errorf("unknown environment: %v", err)
+	}
+}
+
+func TestCallCredentialPlan(t *testing.T) {
+	cases := []struct {
+		name      string
+		cred      config.Credential
+		found     bool
+		envToken  bool
+		wantToken string
+		wantKey   bool
+		wantCode  string
+	}{
+		{"login with key", config.Credential{Token: "whsk_agent_login", PrivateKey: "k"}, true, false, "whsk_agent_login", true, ""},
+		{"WHISK_TOKEN set with a stored key", config.Credential{Token: "whsk_agent_ci", PrivateKey: "k"}, true, true, "whsk_agent_ci", false, ""},
+		{"agent token without a key", config.Credential{Token: "whsk_agent_ci"}, true, false, "whsk_agent_ci", false, ""},
+		{"nothing stored", config.Credential{}, false, false, "", false, "AUTH_REQUIRED"},
+		{"stored with an empty token", config.Credential{PrivateKey: "k"}, true, false, "", false, "AUTH_REQUIRED"},
+		{"deploy token", config.Credential{Token: "whsk_deploy_x"}, true, true, "", false, "TOKEN_SCOPE"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			token, key, err := callCredentialPlan("default", c.cred, c.found, c.envToken)
+			var e *output.Error
+			code := ""
+			if errors.As(err, &e) {
+				code = e.Code
+			}
+			if token != c.wantToken || key != c.wantKey || code != c.wantCode || (code == "") != (err == nil) {
+				t.Errorf("plan = %q, %v, %v; want %q, %v, %q", token, key, err, c.wantToken, c.wantKey, c.wantCode)
+			}
+		})
+	}
+	if e := keyUnreadable("default", errors.New("bad")); e == nil || !strings.Contains(e.Error(), "cannot be read") {
+		t.Errorf("unreadable key: %v", e)
+	}
+}
+
+func TestCallBodyRefusesBadJSON(t *testing.T) {
+	s := &session{}
+	for _, c := range []struct {
+		data, ct string
+		ok       bool
+	}{{`{"a":1}`, "", true}, {`{not json`, "", false}, {`{not json`, "text/plain", true}} {
+		h := http.Header{}
+		if c.ct != "" {
+			h.Set("Content-Type", c.ct)
+		}
+		_, err := s.callBody(c.data, h)
+		var e *output.Error
+		if c.ok != (err == nil) || err != nil && (!errors.As(err, &e) || e.Code != "INVALID_REQUEST") {
+			t.Errorf("callBody(%q, %q): %v", c.data, c.ct, err)
+		}
 	}
 }

@@ -7,11 +7,11 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"runtime"
 	"slices"
 	"strings"
 	"time"
 
+	"github.com/samber/lo"
 	"github.com/spf13/cobra"
 
 	"github.com/whisk-run/contract/endpoints"
@@ -23,181 +23,26 @@ import (
 	"github.com/whisk-run/cli/internal/output"
 )
 
-func loginCmd(s *session) *cobra.Command {
-	var noWait, wait bool
-	var resume, agent string
-	c := &cobra.Command{
-		Use:   "login",
-		Short: "Sign in with a device code; the human approves in the browser",
-		Long: `Requests a device code and prints the URL and the code for the human to approve.
-
-At a terminal it waits for the approval. Anywhere else (an agent's shell, whisk mcp) it does not
-wait: it exits 2 with a NEEDS_HUMAN error carrying url, user_code and device_code, so the agent
-can show them to the human; once they have approved, whisk login --resume <device_code> on the
-same computer collects the token. --resume waits until the approval arrives or the code
-expires (10 minutes); if it is interrupted, run it again. --wait waits even off a terminal, and
---no-wait never waits. While waiting, the URL and code are always on stderr, also with --json.
-
---agent names the coding agent running the login ("Claude Code", "Codex"), so the approval page,
-deploys and the token list say who acted; WHISK_AGENT stands in when it is not given. The person
-approving can change the name.
-
-The token is bound to this computer: login makes a key pair, sends the public key with the
-code request, and keeps the private key with the token. Every request is signed with it, so a
-copied token is useless on its own.
-
-The code request also says what this directory is working on: the app and business from
-.whisk/app.json, or --org and --app. The approval page then starts on the narrowest login that
-fits: that app, else that business, else the person's only business, else it asks them to pick
-one. The person can still choose all their businesses: such a login covers the businesses they
-belong to when they approve it, never one they join later. When a login is used in a business
-it does not cover, commands answer NEEDS_HUMAN with the link where the person adds it, with no
-new login.`,
-		Args: cobra.NoArgs,
-		RunE: func(cmd *cobra.Command, args []string) error {
-			client := s.anonymousClient()
-			var dc api.DeviceCode
-			var privateKey string
-			var deadline time.Time
-			if resume != "" {
-				pending, ok, err := s.store.Get(config.PendingProfile(s.profile))
-				if err != nil {
-					return err
-				}
-				if !ok || pending.PrivateKey == "" || pending.PendingCode != codeHash(resume) {
-					return output.New("INVALID_REQUEST", "This computer holds no key for that device code, so its token could not be used here.",
-						"Run whisk login on the computer that will use the token, and whisk login --resume <device_code> on that same computer.", map[string]any{"profile": s.profile})
-				}
-				privateKey = pending.PrivateKey
-				dc = api.DeviceCode{DeviceCode: resume, Interval: 2}
-				deadline = resumeDeadline(pending.ExpiresAt, time.Now())
-				s.waiting("Waiting for the human to approve this login (the code expires at %s). If this is interrupted, run whisk login --resume %s again.",
-					deadline.Local().Format("15:04"), resume)
-			} else {
-				publicKey, priv, err := tokensig.NewKey()
-				if err != nil {
-					return fmt.Errorf("making this computer's key: %v", err)
-				}
-				privateKey = priv
-				org, app := s.loginContext()
-				req := api.DeviceCodeRequest{PublicKey: publicKey, Agent: agentName(agent, s.env.Getenv), DeviceName: deviceName(), OS: runtime.GOOS + "/" + runtime.GOARCH, Org: org, App: app}
-				dc, err = client.RequestDeviceCode(s.ctx, req)
-				if contextRefused(req, err) {
-					req.Org, req.App = "", ""
-					dc, err = client.RequestDeviceCode(s.ctx, req)
-				}
-				if err != nil {
-					return wrap(err)
-				}
-				deadline = time.Now().Add(time.Duration(dc.ExpiresIn) * time.Second)
-				if err := s.store.Set(config.PendingProfile(s.profile), config.Credential{API: s.cfg.API, PrivateKey: privateKey, PendingCode: codeHash(dc.DeviceCode), ExpiresAt: deadline}); err != nil {
-					return fmt.Errorf("keeping this computer's key: %v", err)
-				}
-				openBrowser(dc.VerificationURL)
-				if !loginWaits(s.env.IsTerminal, noWait, wait) {
-					return &output.Error{Code: "NEEDS_HUMAN",
-						Message: fmt.Sprintf("Approve this login: open %s and enter the code %s.", dc.VerificationURL, dc.UserCode),
-						Fix:     "Show the human the URL and the code, then run whisk login --resume " + dc.DeviceCode + " once they have approved; it waits for the approval.",
-						Docs:    "https://skill.whisk.run/errors/NEEDS_HUMAN",
-						Details: map[string]any{"url": dc.VerificationURL, "user_code": dc.UserCode, "device_code": dc.DeviceCode, "expires_in": dc.ExpiresIn,
-							"resume": "whisk login --resume " + dc.DeviceCode}}
-				}
-				s.waiting("Open %s and enter the code %s. Waiting for approval; if this is interrupted, run whisk login --resume %s.", dc.VerificationURL, dc.UserCode, dc.DeviceCode)
-			}
-			interval := time.Duration(dc.Interval) * time.Second
-			for {
-				tok, err := client.PollDeviceToken(s.ctx, dc.DeviceCode)
-				if err != nil {
-					return wrap(err)
-				}
-				if tok.Status == "approved" {
-					if tok.Token == "" {
-						return output.New("TOKEN_EXPIRED", "The token for this device code was already collected.", "Run whisk login again.", nil)
-					}
-					org, user, expires := valueOf(tok.Org), valueOf(tok.User), valueOf(tok.ExpiresAt)
-					cred := config.Credential{Token: tok.Token, API: s.cfg.API, Org: org.Slug, OrgID: org.ID, User: user.Email, Scopes: tok.Scopes, ExpiresAt: expires, PrivateKey: privateKey}
-					previous, hadPrevious, _ := s.store.Get(s.profile)
-					if err := s.store.Set(s.profile, cred); err != nil {
-						return fmt.Errorf("storing the token: %v", err)
-					}
-					_ = s.store.Delete(config.PendingProfile(s.profile))
-					s.setupGitHelper(gitURLOf(s.cfg.API))
-					allOrgs := tok.Org == nil
-					if hadPrevious && previous.Token != "" && previous.Token != tok.Token {
-						s.signOut(previous)
-					}
-					signedOut := s.replaceOthers(allOrgs)
-					result := map[string]any{"user": user, "all_orgs": allOrgs, "scopes": tok.Scopes, "expires_at": expires, "profile": s.profile, "stored_in": s.store.Where(), "bound": true, "device_name": deviceName(), "signed_out": signedOut}
-					if !allOrgs {
-						result["org"] = org
-					}
-					covered := make([]string, 0, len(tok.Orgs))
-					for _, o := range tok.Orgs {
-						covered = append(covered, o.Slug)
-					}
-					if allOrgs && len(covered) > 0 {
-						result["orgs"] = covered
-					}
-					s.printer.Result(result, func(w io.Writer) {
-						what := "org " + org.Slug
-						if allOrgs {
-							what = "all your orgs"
-							if len(covered) > 0 {
-								what = "your businesses " + strings.Join(covered, ", ")
-							}
-						}
-						fmt.Fprintf(w, "Signed in as %s (%s), profile %s, token stored in %s and bound to this computer.\n", user.Email, what, s.profile, s.store.Where())
-						if len(signedOut) > 0 {
-							fmt.Fprintf(w, "Signed out the other sign-ins on this computer: %s.\n", strings.Join(signedOut, ", "))
-						}
-					})
-					return nil
-				}
-				if time.Now().After(deadline) {
-					_ = s.store.Delete(config.PendingProfile(s.profile))
-					return output.New("TOKEN_EXPIRED", "The device code expired before it was approved.", "Run whisk login again for a new code.", nil)
-				}
-				if err := s.pause(interval); err != nil {
-					return err
-				}
-			}
-		},
-	}
-	c.Flags().BoolVar(&noWait, "no-wait", false, "print the URL and code, exit 2, do not poll (the default off a terminal)")
-	c.Flags().BoolVar(&wait, "wait", false, "wait for the approval even when not at a terminal")
-	c.Flags().StringVar(&resume, "resume", "", "wait for an existing device code's approval and collect its token")
-	c.Flags().StringVar(&agent, "agent", "", `the coding agent's own name, such as "Claude Code" (else WHISK_AGENT)`)
-	return c
+func heldCheckNeeded(configLoaded bool, cfgProfile, current string) bool {
+	return configLoaded && cfgProfile != current
 }
 
-func (s *session) replaceOthers(allOrgs bool) []string {
-	names, err := s.store.List()
-	if err != nil {
-		return []string{}
-	}
-	held := map[string]config.Credential{}
-	for _, name := range names {
-		if c, ok, err := s.store.Get(name); err == nil && ok {
-			held[name] = c
-		}
-	}
-	replaced := replacedBy(allOrgs, s.profile, s.cfg.API, held)
-	for _, name := range replaced {
-		s.signOut(held[name])
-		_ = s.store.Delete(name)
-	}
-	if !allOrgs {
-		return replaced
-	}
-	cfg, err := config.Load(s.cfgDir)
-	if err != nil || cfg.Profile == s.profile {
-		return replaced
-	}
-	if _, ok, err := s.store.Get(cfg.Profile); err == nil && !ok {
-		cfg.Profile = s.profile
-		_ = config.Save(s.cfgDir, cfg)
-	}
-	return replaced
+func profileMoves(lookupOK, stillHeld bool) bool {
+	return lookupOK && !stillHeld
+}
+
+func withProfile(cfg config.Config, profile string) config.Config {
+	return config.Config{API: cfg.API, Profile: profile, Telemetry: cfg.Telemetry, Dashboard: cfg.Dashboard}
+}
+
+func heldCredentials(names []string, lookup func(string) (config.Credential, bool, error)) map[string]config.Credential {
+	return lo.SliceToMap(lo.Filter(names, func(name string, _ int) bool {
+		_, ok, err := lookup(name)
+		return err == nil && ok
+	}), func(name string) (string, config.Credential) {
+		c, _, _ := lookup(name)
+		return name, c
+	})
 }
 
 func replacedBy(allOrgs bool, current, api string, held map[string]config.Credential) []string {
@@ -253,6 +98,22 @@ func contextRefused(req api.DeviceCodeRequest, err error) bool {
 		return false
 	}
 	return strings.Contains(ae.Message, "unknown field")
+}
+
+func resumeKey(pending config.Credential, found bool, code string) (string, bool) {
+	if !found || pending.PrivateKey == "" || pending.PendingCode != codeHash(code) {
+		return "", false
+	}
+	return pending.PrivateKey, true
+}
+
+func loginNeedsHuman(dc api.DeviceCode) *output.Error {
+	return &output.Error{Code: "NEEDS_HUMAN",
+		Message: fmt.Sprintf("Approve this login: open %s and enter the code %s.", dc.VerificationURL, dc.UserCode),
+		Fix:     "Show the human the URL and the code, then run whisk login --resume " + dc.DeviceCode + " once they have approved; it waits for the approval.",
+		Docs:    "https://skill.whisk.run/errors/NEEDS_HUMAN",
+		Details: map[string]any{"url": dc.VerificationURL, "user_code": dc.UserCode, "device_code": dc.DeviceCode, "expires_in": dc.ExpiresIn,
+			"resume": "whisk login --resume " + dc.DeviceCode}}
 }
 
 func loginWaits(terminal, noWait, wait bool) bool {
@@ -511,3 +372,115 @@ func (s *session) pause(d time.Duration) error {
 		return nil
 	}
 }
+
+func loginCommand(run func(*cobra.Command, []string) error) *cobra.Command {
+	return &cobra.Command{
+		Use:   "login",
+		Short: "Sign in with a device code; the human approves in the browser",
+		Long: `Requests a device code and prints the URL and the code for the human to approve.
+
+At a terminal it waits for the approval. Anywhere else (an agent's shell, whisk mcp) it does not
+wait: it exits 2 with a NEEDS_HUMAN error carrying url, user_code and device_code, so the agent
+can show them to the human; once they have approved, whisk login --resume <device_code> on the
+same computer collects the token. --resume waits until the approval arrives or the code
+expires (10 minutes); if it is interrupted, run it again. --wait waits even off a terminal, and
+--no-wait never waits. While waiting, the URL and code are always on stderr, also with --json.
+
+--agent names the coding agent running the login ("Claude Code", "Codex"), so the approval page,
+deploys and the token list say who acted; WHISK_AGENT stands in when it is not given. The person
+approving can change the name.
+
+The token is bound to this computer: login makes a key pair, sends the public key with the
+code request, and keeps the private key with the token. Every request is signed with it, so a
+copied token is useless on its own.
+
+The code request also says what this directory is working on: the app and business from
+.whisk/app.json, or --org and --app. The approval page then starts on the narrowest login that
+fits: that app, else that business, else the person's only business, else it asks them to pick
+one. The person can still choose all their businesses: such a login covers the businesses they
+belong to when they approve it, never one they join later. When a login is used in a business
+it does not cover, commands answer NEEDS_HUMAN with the link where the person adds it, with no
+new login.`,
+		Args: cobra.NoArgs,
+		RunE: run,
+	}
+}
+
+type loginOptions struct {
+	NoWait, Wait  bool
+	Resume, Agent string
+}
+
+type loginStart struct {
+	Code       api.DeviceCode
+	PrivateKey string
+	Deadline   time.Time
+	Human      *output.Error
+}
+
+type pollState struct{ Approved, Collected, Expired bool }
+
+func pollOutcome(tok api.DeviceToken, now, deadline time.Time) pollState {
+	approved := tok.Status == "approved"
+	return pollState{
+		Approved:  approved && tok.Token != "",
+		Collected: approved && tok.Token == "",
+		Expired:   !approved && now.After(deadline),
+	}
+}
+
+func loginResult(tok api.DeviceToken, device, profile, storedIn string, signedOut []string) map[string]any {
+	allOrgs := tok.Org == nil
+	covered := orgSlugs(tok.Orgs)
+	base := map[string]any{"user": valueOf(tok.User), "all_orgs": allOrgs, "scopes": tok.Scopes, "expires_at": valueOf(tok.ExpiresAt), "profile": profile, "stored_in": storedIn, "bound": true, "device_name": device, "signed_out": signedOut}
+	switch {
+	case !allOrgs:
+		return lo.Assign(base, map[string]any{"org": valueOf(tok.Org)})
+	case len(covered) > 0:
+		return lo.Assign(base, map[string]any{"orgs": covered})
+	}
+	return base
+}
+
+func loginSummary(tok api.DeviceToken, profile, storedIn string, signedOut []string) string {
+	covered := orgSlugs(tok.Orgs)
+	what := "org " + valueOf(tok.Org).Slug
+	if tok.Org == nil {
+		what = "all your orgs"
+	}
+	if tok.Org == nil && len(covered) > 0 {
+		what = "your businesses " + strings.Join(covered, ", ")
+	}
+	text := fmt.Sprintf("Signed in as %s (%s), profile %s, token stored in %s and bound to this computer.\n", valueOf(tok.User).Email, what, profile, storedIn)
+	if len(signedOut) > 0 {
+		text += fmt.Sprintf("Signed out the other sign-ins on this computer: %s.\n", strings.Join(signedOut, ", "))
+	}
+	return text
+}
+
+func previousSignOut(had bool, previous, current string) bool {
+	return had && previous != "" && previous != current
+}
+
+func tokenCollectedError() *output.Error {
+	return output.New("TOKEN_EXPIRED", "The token for this device code was already collected.", "Run whisk login again.", nil)
+}
+
+func codeExpiredError() *output.Error {
+	return output.New("TOKEN_EXPIRED", "The device code expired before it was approved.", "Run whisk login again for a new code.", nil)
+}
+
+func noKeptKeyError(profile string) *output.Error {
+	return output.New("INVALID_REQUEST", "This computer holds no key for that device code, so its token could not be used here.",
+		"Run whisk login on the computer that will use the token, and whisk login --resume <device_code> on that same computer.", map[string]any{"profile": profile})
+}
+
+func withoutContext(req api.DeviceCodeRequest) api.DeviceCodeRequest {
+	return api.DeviceCodeRequest{PublicKey: req.PublicKey, Agent: req.Agent, DeviceName: req.DeviceName, OS: req.OS}
+}
+
+func keyError(err error) error { return fmt.Errorf("making this computer's key: %v", err) }
+
+func keptKeyError(err error) error { return fmt.Errorf("keeping this computer's key: %v", err) }
+
+func storingError(err error) error { return fmt.Errorf("storing the token: %v", err) }

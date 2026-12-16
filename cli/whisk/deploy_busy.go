@@ -1,12 +1,12 @@
 package whisk
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"time"
 
 	"github.com/whisk-run/cli/internal/api"
+	"github.com/whisk-run/cli/internal/gitcmd"
 	"github.com/whisk-run/cli/internal/output"
 	"github.com/whisk-run/contract/status"
 )
@@ -84,20 +84,122 @@ func deployInProgress(d api.Deploy, waited time.Duration, lead string, extra map
 	return output.New("DEPLOY_IN_PROGRESS", msg, fix, details)
 }
 
-func (s *session) pushFailed(client *api.Client, org, app, environment string, err error) error {
+func hungUpPush(err error) bool {
 	var e *output.Error
-	if !errors.As(err, &e) || e.Code != "PLATFORM_UNAVAILABLE" || e.Details["git"] == nil {
+	return errors.As(err, &e) && e.Code == "PLATFORM_UNAVAILABLE" && e.Details["git"] != nil
+}
+
+func explainPushFailure(err error, deploys []api.Deploy, listErr error, environment string, now time.Time) error {
+	var e *output.Error
+	if !hungUpPush(err) || listErr != nil || !errors.As(err, &e) {
 		return err
 	}
-	ctx, cancel := context.WithTimeout(s.ctx, 15*time.Second)
-	defer cancel()
-	deploys, lerr := client.ListDeploys(ctx, org, app, 20)
-	if lerr != nil {
-		return err
-	}
-	d, waited, ok := stuckDeploy(deploys, environment, s.now())
+	d, waited, ok := stuckDeploy(deploys, environment, now)
 	if !ok {
 		return err
 	}
 	return deployInProgress(d, waited, "git push lost its connection to the platform", map[string]any{"git": e.Details["git"], "summary": e.Details["summary"]})
+}
+
+type locateKind int
+
+const (
+	locateByID locateKind = iota
+	locateHookError
+	locateUpToDate
+	locatePoll
+)
+
+func locateKindOf(deployID string, hookError bool, outcome gitcmd.PushOutcome) locateKind {
+	switch {
+	case deployID != "":
+		return locateByID
+	case hookError:
+		return locateHookError
+	case outcome == gitcmd.PushUpToDate:
+		return locateUpToDate
+	}
+	return locatePoll
+}
+
+type idLookup int
+
+const (
+	idFound idLookup = iota
+	idUnlisted
+	idFailed
+)
+
+func idLookupOf(err error) idLookup {
+	switch {
+	case err == nil:
+		return idFound
+	case api.IsCode(err, "NOT_FOUND"):
+		return idUnlisted
+	}
+	return idFailed
+}
+
+type upToDateAction int
+
+const (
+	useLive upToDateAction = iota
+	failStuck
+	followBuilding
+	redeploy
+)
+
+type upToDateVerdict struct {
+	Action upToDateAction
+	Waited time.Duration
+}
+
+func upToDatePlan(d api.Deploy, found bool, now time.Time) upToDateVerdict {
+	if found && d.Status == status.DeployLive {
+		return upToDateVerdict{Action: useLive}
+	}
+	if found && !api.Terminal(d.Status) {
+		if waited, stuck := stalled(d, now); stuck {
+			return upToDateVerdict{Action: failStuck, Waited: waited}
+		}
+		return upToDateVerdict{Action: followBuilding, Waited: now.Sub(phaseSince(d))}
+	}
+	return upToDateVerdict{Action: redeploy}
+}
+
+func upToDateNote(v upToDateVerdict, sha string, d api.Deploy) string {
+	switch v.Action {
+	case useLive:
+		return fmt.Sprintf("Nothing new to push; %s is deploy %s (%s).", short(sha), d.ID, d.Status)
+	case followBuilding:
+		return fmt.Sprintf("Nothing new to push; %s is deploy %s (%s for %s); following it.", short(sha), d.ID, d.Status, spanWords(v.Waited))
+	case failStuck, redeploy:
+	}
+	return fmt.Sprintf("Nothing new to push; deploying %s again.", short(sha))
+}
+
+type pollKind int
+
+const (
+	pollFound pollKind = iota
+	pollTimeout
+	pollWait
+)
+
+func pollAction(found bool, now, deadline time.Time) pollKind {
+	switch {
+	case found:
+		return pollFound
+	case now.After(deadline):
+		return pollTimeout
+	}
+	return pollWait
+}
+
+func deployNeverAppeared(sha, environment string) *output.Error {
+	return output.New("PLATFORM_UNAVAILABLE", fmt.Sprintf("The push succeeded but no deploy for %s appeared within 30 seconds.", short(sha)), "Run whisk deploys list to see whether it started; if it did not, run whisk deploy again.", map[string]any{"commit_sha": sha, "environment": environment})
+}
+
+func unlistedDeploy(id, sha, environment string) api.Deploy {
+	return api.Deploy{ID: id, CommitSHA: sha, Environment: environment}
 }

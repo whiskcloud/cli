@@ -1,77 +1,37 @@
 package whisk
 
 import (
-	"net/http"
-	"net/http/httptest"
-	"strings"
+	"reflect"
 	"testing"
+	"time"
+
+	"github.com/whisk-run/cli/internal/api"
+	"github.com/whisk-run/contract/apitypes"
 )
 
-func logDestinationsAPI(included bool, items []map[string]any, tested *int) *httptest.Server {
-	mux := http.NewServeMux()
-	mux.HandleFunc("GET /v1/orgs/acme/logs/destinations", func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, 200, map[string]any{"items": items, "included": included, "limit": 3})
-	})
-	mux.HandleFunc("POST /v1/orgs/acme/logs/destinations/{id}/test", func(w http.ResponseWriter, r *http.Request) {
-		if r.PathValue("id") != "ld1" {
-			writeJSON(w, 404, map[string]any{"error": map[string]any{"code": "NOT_FOUND", "message": "That log destination does not exist.", "fix": "Check the id."}})
-			return
+func TestRenderLogDestinations(t *testing.T) {
+	const page = "https://whisk.run/o/acme/settings#logs"
+	const plan = "Forwarding logs is on the Business plan. An owner changes the plan at https://whisk.run/o/acme/billing.\n"
+	header := []string{"ID", "KIND", "WHERE", "STATUS", "LINES SENT", "LAST SENT", "LAST ERROR"}
+	failing := apitypes.LogDestination{ID: "ld1", Kind: "datadog", Where: "Datadog (datadoghq.eu)", Status: "failing", LinesSent: 1200,
+		LastSentAt: time.Date(2026, 10, 3, 9, 0, 0, 0, time.UTC), LastError: "answered 403 forbidden"}
+	failingRow := []string{"ld1", "datadog", "Datadog (datadoghq.eu)", "failing", "1200", "2026-10-03 09:00:00", "answered 403 forbidden"}
+	fresh := apitypes.LogDestination{ID: "ld2", Kind: "https", Where: "https://logs.example.com", Status: "waiting"}
+	freshRow := []string{"ld2", "https", "https://logs.example.com", "waiting", "0", "-", "-"}
+	cases := []struct {
+		name string
+		list api.LogDestinations
+		want tabledText
+	}{
+		{"on the plan, one failing", api.LogDestinations{Included: true, Items: []apitypes.LogDestination{failing}}, tabledText{Header: header, Rows: [][]string{failingRow}}},
+		{"on the plan, never sent", api.LogDestinations{Included: true, Items: []apitypes.LogDestination{failing, fresh}}, tabledText{Header: header, Rows: [][]string{failingRow, freshRow}}},
+		{"not on the plan, none", api.LogDestinations{}, tabledText{Before: plan}},
+		{"on the plan, none", api.LogDestinations{Included: true}, tabledText{Before: "Logs are not forwarded anywhere. An owner adds a destination at " + page + ".\n"}},
+		{"off the plan, still has some", api.LogDestinations{Items: []apitypes.LogDestination{fresh}}, tabledText{Before: plan, Header: header, Rows: [][]string{freshRow}}},
+	}
+	for _, c := range cases {
+		if got := renderLogDestinations(time.UTC, c.list, page); !reflect.DeepEqual(got, c.want) {
+			t.Errorf("%s:\ngot  %+v\nwant %+v", c.name, got, c.want)
 		}
-		*tested++
-		writeJSON(w, 200, map[string]any{"id": "ld1", "sent": true})
-	})
-	return httptest.NewServer(mux)
-}
-
-func TestLogForwarding(t *testing.T) {
-	tested := 0
-	items := []map[string]any{{
-		"id": "ld1", "kind": "datadog", "site": "datadoghq.eu", "where": "Datadog (datadoghq.eu)", "headers": []string{"DD-API-KEY"},
-		"status": "failing", "lines_sent": 1200, "last_sent_at": "2026-10-03T09:00:00Z", "last_error": "answered 403 forbidden",
-		"created_at": "2026-10-01T09:00:00Z",
-	}}
-	srv := logDestinationsAPI(true, items, &tested)
-	defer srv.Close()
-	dir := boundDir(t, srv.URL)
-
-	r := runRemote(t, dir, srv.URL, nil, "logs", "forwarding")
-	for _, want := range []string{"ld1", "Datadog (datadoghq.eu)", "failing", "1200", "answered 403 forbidden"} {
-		if r.Code != 0 || !strings.Contains(r.Stdout, want) {
-			t.Errorf("forwarding lacks %q: %+v", want, r)
-		}
-	}
-	r = runRemote(t, dir, srv.URL, nil, "logs", "forwarding", "--json")
-	if r.Code != 0 || r.JSON["included"] != true || len(r.JSON["destinations"].([]any)) != 1 || !strings.HasSuffix(r.JSON["dashboard"].(string), "/o/acme/settings#logs") {
-		t.Fatalf("forwarding json: %+v", r)
-	}
-	r = runRemote(t, dir, srv.URL, nil, "logs", "forwarding", "test", "ld1")
-	if r.Code != 0 || tested != 1 || !strings.Contains(r.Stdout, "took the test line") {
-		t.Fatalf("test: %+v", r)
-	}
-	r = runRemote(t, dir, srv.URL, nil, "logs", "forwarding", "test", "nope", "--json")
-	if r.Code == 0 || !strings.Contains(r.Stdout+r.Stderr, "NOT_FOUND") {
-		t.Fatalf("test of an unknown destination: %+v", r)
-	}
-}
-
-func TestLogForwardingNotOnPlan(t *testing.T) {
-	tested := 0
-	srv := logDestinationsAPI(false, []map[string]any{}, &tested)
-	defer srv.Close()
-	dir := boundDir(t, srv.URL)
-	r := runRemote(t, dir, srv.URL, nil, "logs", "forwarding")
-	if r.Code != 0 || !strings.Contains(r.Stdout, "Business plan") || !strings.Contains(r.Stdout, "/o/acme/billing") {
-		t.Fatalf("not on the plan: %+v", r)
-	}
-}
-
-func TestLogForwardingNone(t *testing.T) {
-	tested := 0
-	srv := logDestinationsAPI(true, []map[string]any{}, &tested)
-	defer srv.Close()
-	dir := boundDir(t, srv.URL)
-	r := runRemote(t, dir, srv.URL, nil, "logs", "forwarding")
-	if r.Code != 0 || !strings.Contains(r.Stdout, "not forwarded anywhere") || !strings.Contains(r.Stdout, "/o/acme/settings#logs") {
-		t.Fatalf("none: %+v", r)
 	}
 }

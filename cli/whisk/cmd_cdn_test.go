@@ -1,94 +1,81 @@
 package whisk
 
 import (
-	"encoding/json"
-	"net/http"
-	"net/http/httptest"
+	"reflect"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/whisk-run/cli/internal/api"
 )
 
-type cdnState struct {
-	plan     string
-	provider bool
-	on       bool
-	puts     []map[string]any
-}
-
-func (st *cdnState) answer() map[string]any {
-	status := "off"
-	if st.on {
-		status = "live"
-	}
-	return map[string]any{
-		"included": st.plan == "team", "available": st.provider, "on": st.on, "status": status,
-		"error": "", "since": "2026-10-01T09:00:00Z", "zone_host": "whisk-abcdefghij.b-cdn.net",
-		"hostnames": []map[string]any{
-			{"hostname": "crm.acme.whisk.page", "through_cdn": st.on},
-			{"hostname": "jobs.acme.com", "through_cdn": st.on},
-			{"hostname": "acme.com", "through_cdn": false, "reason": "bare"},
-		},
-		"traffic_bytes": 3 << 30, "org_traffic_bytes": 12 << 30, "allowance_bytes": 100 << 30,
-	}
-}
-
-func cdnAPI(t *testing.T, st *cdnState) *httptest.Server {
-	mux := http.NewServeMux()
-	mux.HandleFunc("GET /v1/orgs/acme/apps/crm/cdn", func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, 200, st.answer())
-	})
-	mux.HandleFunc("PUT /v1/orgs/acme/apps/crm/cdn", func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("Idempotency-Key") == "" {
-			t.Errorf("PUT cdn without Idempotency-Key")
-		}
-		var body map[string]any
-		_ = json.NewDecoder(r.Body).Decode(&body)
-		st.puts = append(st.puts, body)
-		on, _ := body["on"].(bool)
-		switch {
-		case on && st.plan != "team":
-			writeJSON(w, 402, map[string]any{"error": map[string]any{"code": "PLAN_FEATURE", "message": "The CDN is not included in the Free plan.",
-				"fix": "Ask an owner to upgrade at https://whisk.run/o/acme/billing.", "details": map[string]any{"setting": "cdn", "plan": "free"}}})
-			return
-		case on && !st.provider:
-			writeJSON(w, 503, map[string]any{"error": map[string]any{"code": "CDN_UNAVAILABLE", "message": "The CDN is not set up on this platform yet.",
-				"fix": "Leave the CDN off for now; the app keeps being served directly. Try again once the platform's team has set the CDN up.", "details": map[string]any{}}})
-			return
-		}
-		st.on = on
-		a := st.answer()
-		if on {
-			a["status"] = "starting"
-		} else {
-			a["status"] = "stopping"
-		}
-		writeJSON(w, 202, a)
-	})
-	return httptest.NewServer(mux)
-}
-
-func TestCDNStatus(t *testing.T) {
-	st := &cdnState{plan: "team", provider: true, on: true}
-	srv := cdnAPI(t, st)
-	defer srv.Close()
-	dir := boundDir(t, srv.URL)
-
-	for _, args := range [][]string{{"cdn"}, {"cdn", "status"}} {
-		r := runRemote(t, dir, srv.URL, nil, args...)
-		for _, want := range []string{"CDN for crm: live", "crm.acme.whisk.page", "ON THE CDN", "acme.com", "no, its DNS points straight at Whisk", "3.0 GB for this app", "12.0 GB of 100.0 GB included"} {
-			if r.Code != 0 || !strings.Contains(r.Stdout, want) {
-				t.Errorf("%v lacks %q (exit %d):\n%s", args, want, r.Code, r.Stdout)
+func TestCDNBlocks(t *testing.T) {
+	since := time.Date(2026, 10, 1, 9, 0, 0, 0, time.UTC)
+	hosts := []api.CDNHostname{{Hostname: "crm.acme.whisk.page", ThroughCDN: true}, {Hostname: "acme.com", Reason: "bare"}}
+	hostRows := [][]string{{"crm.acme.whisk.page", "yes"}, {"acme.com", "no, its DNS points straight at Whisk"}}
+	traffic := cdnTrafficText(api.CDN{TrafficBytes: 3 << 30, OrgTrafficBytes: 12 << 30, AllowanceBytes: 100 << 30})
+	texts := func(blocks []reportBlock) []string {
+		var out []string
+		for _, b := range blocks {
+			if b.Header == nil {
+				out = append(out, b.Text)
 			}
 		}
+		return out
 	}
-
-	r := runRemote(t, dir, srv.URL, nil, "cdn", "--json")
-	c, _ := r.JSON["cdn"].(map[string]any)
-	hosts, _ := c["hostnames"].([]any)
-	if r.Code != 0 || r.JSON["app"] != "crm" || c["status"] != "live" || len(hosts) != 3 || c["allowance_bytes"] != float64(100<<30) {
-		t.Fatalf("cdn json: %+v", r)
+	cases := []struct {
+		name    string
+		c       api.CDN
+		address string
+		want    []string
+		table   [][]string
+	}{
+		{"not included", api.CDN{Status: "off"}, "", []string{
+			"CDN for crm: off: visitors are served from Whisk's servers",
+			"The CDN is included on the Team and Business plans; an owner upgrades under billing in the dashboard.",
+			"Traffic this month: 0 bytes for this app, 0 bytes for the business."}, nil},
+		{"not available", api.CDN{Included: true, Status: "off"}, "", []string{
+			"CDN for crm: off: visitors are served from Whisk's servers",
+			"The CDN isn't set up on this platform yet. Visitors are served from Whisk's servers.",
+			"Traffic this month: 0 bytes for this app, 0 bytes for the business."}, nil},
+		{"off", api.CDN{Included: true, Available: true, Status: "off", Error: "no certificate"}, "", []string{
+			"CDN for crm: off: visitors are served from Whisk's servers",
+			"Last problem, still being retried: no certificate",
+			"Turn it on with whisk cdn on. It helps public pages, websites and downloads.",
+			"Traffic this month: 0 bytes for this app, 0 bytes for the business."}, nil},
+		{"live with a bare hostname", api.CDN{Included: true, Available: true, On: true, Status: "live", Since: &since, Hostnames: hosts,
+			TrafficBytes: 3 << 30, OrgTrafficBytes: 12 << 30, AllowanceBytes: 100 << 30}, "crm.acme.whisk.page", []string{
+			"CDN for crm: live: visitors are served from the CDN, close to where they are",
+			"Since: 2026-10-01 09:00",
+			cdnBareText(hosts, "crm.acme.whisk.page"),
+			traffic}, hostRows},
+		{"no hostnames", api.CDN{Included: true, Available: true, On: true, Status: "live"}, "", []string{
+			"CDN for crm: live: visitors are served from the CDN, close to where they are",
+			"Traffic this month: 0 bytes for this app, 0 bytes for the business."}, nil},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			blocks := cdnBlocks("crm", c.c, c.address, time.UTC)
+			if got := texts(blocks); !slices.Equal(got, c.want) {
+				t.Errorf("text\n got %q\nwant %q", got, c.want)
+			}
+			var table [][]string
+			for _, b := range blocks {
+				if b.Header != nil {
+					table = b.Rows
+				}
+			}
+			if !reflect.DeepEqual(table, c.table) {
+				t.Errorf("table %v, want %v", table, c.table)
+			}
+		})
+	}
+	if got := cdnTurningText(true, "crm"); !strings.HasPrefix(got, "Turning the CDN on for crm.") {
+		t.Errorf("on: %q", got)
+	}
+	if got := cdnTurningText(false, "crm"); !strings.HasPrefix(got, "Turning the CDN off for crm.") {
+		t.Errorf("off: %q", got)
 	}
 }
 

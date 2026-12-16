@@ -1,17 +1,16 @@
 package whisk
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"io"
-	"io/fs"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
 	"time"
 
+	"github.com/samber/lo"
 	"github.com/spf13/cobra"
 
 	"github.com/whisk-run/cli/internal/api"
@@ -156,81 +155,12 @@ func alreadyThere(f uploadFile, visibility string, held []api.Upload) (api.Uploa
 	return api.Upload{}, false
 }
 
-func uploadsToAdd(dir string, args []string, contentType string, keepPaths bool, sitePath string) ([]uploadFile, error) {
-	if sitePath != "" && len(args) != 1 {
-		return nil, output.New("INVALID_REQUEST", "--path names the path of one file.",
-			"Pass one file with --path, or a folder with --keep-paths to keep each file's place under it.", nil)
-	}
-	files, err := openUploads(dir, args, contentType, keepPaths)
-	if err != nil {
-		return nil, err
-	}
-	if sitePath != "" {
-		if len(files) != 1 || files[0].file == nil {
-			closeUploads(files)
-			return nil, output.New("INVALID_REQUEST", "--path names the path of one file, and "+args[0]+" is a folder.",
-				"Pass one file with --path, or the folder with --keep-paths.", nil)
-		}
-		files[0].sitePath = sitePath
-	}
-	return files, nil
-}
-
 func closeUploads(files []uploadFile) {
 	for _, f := range files {
 		if f.file != nil {
 			f.file.Close()
 		}
 	}
-}
-
-func addOne(s *session, client *api.Client, org, app string, f *uploadFile, visibility string, wait, transcode bool, log io.Writer) (api.Upload, error) {
-	if transcode && isMediaType(f.contentType) {
-		copies, dir, err := transcodeHere(s.ctx, *f, os.TempDir(), log)
-		if err != nil {
-			return api.Upload{}, err
-		}
-		defer os.RemoveAll(dir)
-		f.copies = copies
-	}
-	if f.file == nil {
-		var err error
-		if f.file, err = os.Open(f.path); err != nil {
-			return api.Upload{}, output.New("INVALID_REQUEST", "Cannot upload "+f.path+": "+err.Error()+".", "Pass the path of a file on this computer.", map[string]any{"file": f.path})
-		}
-	}
-	u, err := addUpload(s, client, org, app, *f, visibility, log)
-	for attempt := 1; attempt < 3 && isCode(err, "PLATFORM_UNAVAILABLE") && f.size <= partsFrom; attempt++ {
-		if _, serr := f.file.Seek(0, io.SeekStart); serr != nil {
-			break
-		}
-		fmt.Fprintf(log, "upload: the store did not take %s; sending it again\n", f.name)
-		select {
-		case <-s.ctx.Done():
-		case <-time.After(time.Duration(attempt) * uploadRetry):
-		}
-		u, err = addUpload(s, client, org, app, *f, visibility, log)
-	}
-	f.file.Close()
-	f.file = nil
-	if err != nil {
-		return api.Upload{}, err
-	}
-	if f.sitePath != "" {
-		p := f.sitePath
-		if u, err = api.Send(s.ctx, client, endpoints.PatchUpload, apitypes.PatchUploadRequest{Path: &p}, org, app, u.ID); err != nil {
-			return api.Upload{}, wrap(err)
-		}
-	}
-	if wait && !uploadSettled(u) {
-		if u, err = followUpload(s.ctx, client, org, app, u.ID, log, uploadPoll); err != nil {
-			return api.Upload{}, wrap(err)
-		}
-	}
-	if u.Status == "infected" {
-		return api.Upload{}, uploadQuarantined(u)
-	}
-	return u, nil
 }
 
 type uploadFile struct {
@@ -242,121 +172,9 @@ type uploadFile struct {
 	copies      map[string]string
 }
 
-func openUploads(dir string, args []string, contentType string, keepPaths bool) ([]uploadFile, error) {
-	files := make([]uploadFile, 0, len(args))
-	fail := func(path, why, fix string) ([]uploadFile, error) {
-		for _, f := range files {
-			if f.file != nil {
-				f.file.Close()
-			}
-		}
-		return nil, output.New("INVALID_REQUEST", "Cannot upload "+path+": "+why+".", fix, map[string]any{"file": path})
-	}
-	each, folder, err := uploadTargets(dir, args, keepPaths)
-	if err != nil {
-		return fail(err.path, err.why, err.fix)
-	}
-	for _, w := range each {
-		path := w.path
-		f, err := os.Open(path)
-		if err != nil {
-			return fail(path, err.Error(), "Pass the path of a file on this computer.")
-		}
-		info, err := f.Stat()
-		switch {
-		case err != nil:
-			f.Close()
-			return fail(path, err.Error(), "Pass the path of a file on this computer.")
-		case info.IsDir():
-			f.Close()
-			return fail(path, "it is a folder", "Pass each file in it, such as whisk uploads add media/*.mp4, or the folder with --keep-paths to give each file its path on the site.")
-		case info.Size() == 0:
-			f.Close()
-			return fail(path, "it is empty", "Pass a file with something in it.")
-		case info.Size() > maxUploadBytes:
-			f.Close()
-			return fail(path, fmt.Sprintf("it is %s and one upload may be at most 5 GB", sizeMB(info.Size())),
-				"Make the file smaller, such as a video exported at a lower bitrate, then upload that.")
-		}
-		head := make([]byte, 512)
-		n, _ := io.ReadFull(f, head)
-		if _, err := f.Seek(0, io.SeekStart); err != nil {
-			f.Close()
-			return fail(path, err.Error(), "Pass the path of a file on this computer.")
-		}
-		t := contentType
-		if t == "" {
-			t = uploadType(filepath.Base(path), head[:n])
-		}
-		u := uploadFile{file: f, path: path, name: filepath.Base(path), size: info.Size(), contentType: t, sitePath: w.sitePath}
-		if folder {
-			f.Close()
-			u.file = nil
-		}
-		files = append(files, u)
-	}
-	return files, nil
-}
-
 type uploadTarget struct{ path, sitePath string }
 
 type targetError struct{ path, why, fix string }
-
-func uploadTargets(dir string, args []string, keepPaths bool) ([]uploadTarget, bool, *targetError) {
-	var each []uploadTarget
-	folder := false
-	for _, path := range args {
-		if !filepath.IsAbs(path) && dir != "" {
-			path = filepath.Join(dir, path)
-		}
-		info, err := os.Stat(path)
-		if err != nil || !info.IsDir() || !keepPaths {
-			site := ""
-			if keepPaths {
-				site = "/" + filepath.Base(path)
-			}
-			each = append(each, uploadTarget{path, site})
-			continue
-		}
-		found, err := folderFiles(path)
-		if err != nil {
-			return nil, false, &targetError{path, err.Error(), "Pass a folder this computer can read."}
-		}
-		if len(found) == 0 {
-			return nil, false, &targetError{path, "it holds no files", "Pass a folder with the files to upload in it."}
-		}
-		folder = true
-		for _, rel := range found {
-			each = append(each, uploadTarget{filepath.Join(path, rel), "/" + filepath.ToSlash(rel)})
-		}
-	}
-	return each, folder, nil
-}
-
-func folderFiles(root string) ([]string, error) {
-	var out []string
-	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		if path != root && strings.HasPrefix(d.Name(), ".") {
-			if d.IsDir() {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-		if !d.Type().IsRegular() {
-			return nil
-		}
-		rel, err := filepath.Rel(root, path)
-		if err != nil {
-			return err
-		}
-		out = append(out, rel)
-		return nil
-	})
-	return out, err
-}
 
 func uploadScanNote(f uploadFile, limit int64) string {
 	if limit <= 0 {
@@ -430,66 +248,6 @@ func uploadsListCmd(s *session) *cobra.Command {
 	return list
 }
 
-func uploadsShowCmd(s *session) *cobra.Command {
-	var wait bool
-	c := &cobra.Command{
-		Use:   "show <id> [--wait]",
-		Short: "One upload: its scan, its conversion and where it shows or plays",
-		Args:  cobra.ExactArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			client, org, app, err := s.appClient()
-			if err != nil {
-				return err
-			}
-			u, err := api.Call(s.ctx, client, endpoints.GetUpload, org, app, args[0])
-			if err == nil && wait && !uploadSettled(u) {
-				log := s.env.Stderr
-				if s.quiet || s.json {
-					log = io.Discard
-				}
-				u, err = followUpload(s.ctx, client, org, app, args[0], log, uploadPoll)
-			}
-			if err != nil {
-				return wrap(err)
-			}
-			if u.Status == "infected" {
-				return uploadQuarantined(u)
-			}
-			s.printer.Result(map[string]any{"org": org, "app": app, "upload": u}, func(w io.Writer) {
-				printUpload(w, u)
-				if u.URL != "" {
-					fmt.Fprintf(w, "  download (15 minutes): %s\n", u.URL)
-				}
-			})
-			return nil
-		},
-	}
-	c.Flags().BoolVar(&wait, "wait", false, "follow the upload until its scan and conversion are done")
-	return c
-}
-
-func followUpload(ctx context.Context, client *api.Client, org, app, id string, log io.Writer, every time.Duration) (api.Upload, error) {
-	last := ""
-	for {
-		u, err := api.Call(ctx, client, endpoints.GetUpload, org, app, id)
-		if err != nil {
-			return u, err
-		}
-		if now := uploadStage(u); now != last {
-			fmt.Fprintf(log, "upload: %s is %s\n", id, now)
-			last = now
-		}
-		if uploadSettled(u) {
-			return u, nil
-		}
-		select {
-		case <-ctx.Done():
-			return u, ctx.Err()
-		case <-time.After(every):
-		}
-	}
-}
-
 func uploadSettled(u api.Upload) bool {
 	switch u.Status {
 	case "infected":
@@ -535,35 +293,6 @@ func uploadQuarantined(u api.Upload) error {
 		map[string]any{"upload": u.ID, "key": u.Key})
 }
 
-func printUpload(w io.Writer, u api.Upload) {
-	fmt.Fprintf(w, "%s  %s  %s  %s  %s\n", u.ID, u.Filename, u.Visibility, sizeMB(u.Bytes), uploadStage(u))
-	if u.Detail != "" {
-		fmt.Fprintf(w, "  %s\n", u.Detail)
-	}
-	if m := u.Media; m != nil && u.Status != "infected" {
-		if m.Detail != "" {
-			fmt.Fprintf(w, "  %s\n", m.Detail)
-		}
-		fmt.Fprintf(w, "  plays at %s\n", firstOf(m.URL, m.Path))
-		if m.HTML != "" {
-			fmt.Fprintf(w, "  %s\n", m.HTML)
-		}
-	}
-	if im := u.Image; im != nil && u.Status != "infected" {
-		if im.Detail != "" {
-			fmt.Fprintf(w, "  %s\n", im.Detail)
-		} else {
-			fmt.Fprintf(w, "  shows at %s?w=800\n", firstOf(im.URL, im.Path))
-		}
-	}
-	if u.Media == nil && u.Image == nil && u.Status != "infected" && firstOf(u.FileURL, u.FilePath) != "" {
-		fmt.Fprintf(w, "  opens at %s\n", firstOf(u.FileURL, u.FilePath))
-	}
-	if u.Path != "" && u.Status != "infected" {
-		fmt.Fprintf(w, "  on the site at %s\n", u.Path)
-	}
-}
-
 func uploadType(name string, head []byte) string {
 	if t := mimetypes.ByName(name); t != "" {
 		return t
@@ -591,7 +320,228 @@ func firstOf(ss ...string) string {
 	return ""
 }
 
-func isCode(err error, code string) bool {
+type followTick struct {
+	Stage string
+	Line  string
+	Say   bool
+	Done  bool
+}
+
+func uploadFollowStep(id string, u api.Upload, last string) followTick {
+	stage := uploadStage(u)
+	return followTick{Stage: stage, Line: "upload: " + id + " is " + stage + "\n", Say: stage != last, Done: uploadSettled(u)}
+}
+
+func followWanted(wait bool, u api.Upload) bool {
+	return wait && !uploadSettled(u)
+}
+
+func quarantineOf(u api.Upload) error {
+	if u.Status == "infected" {
+		return uploadQuarantined(u)
+	}
+	return nil
+}
+
+func errCodeOf(err error) string {
 	var e *output.Error
-	return errors.As(err, &e) && e.Code == code
+	if errors.As(err, &e) {
+		return e.Code
+	}
+	return ""
+}
+
+func resendPlan(code string, attempt int, size, limit int64, unit time.Duration) (bool, time.Duration) {
+	again := code == "PLATFORM_UNAVAILABLE" && attempt < 3 && size <= limit
+	return again, time.Duration(attempt) * unit
+}
+
+func localCopies(transcode bool, contentType string) bool {
+	return transcode && isMediaType(contentType)
+}
+
+func uploadOpenError(path string, err error) *output.Error {
+	return output.New("INVALID_REQUEST", "Cannot upload "+path+": "+err.Error()+".", "Pass the path of a file on this computer.", map[string]any{"file": path})
+}
+
+func uploadRefusal(t *targetError) *output.Error {
+	return output.New("INVALID_REQUEST", "Cannot upload "+t.path+": "+t.why+".", t.fix, map[string]any{"file": t.path})
+}
+
+func checkUploadable(path string, isDir bool, size int64, statErr error) *targetError {
+	switch {
+	case statErr != nil:
+		return &targetError{path, statErr.Error(), "Pass the path of a file on this computer."}
+	case isDir:
+		return &targetError{path, "it is a folder", "Pass each file in it, such as whisk uploads add media/*.mp4, or the folder with --keep-paths to give each file its path on the site."}
+	case size == 0:
+		return &targetError{path, "it is empty", "Pass a file with something in it."}
+	case size > maxUploadBytes:
+		return &targetError{path, fmt.Sprintf("it is %s and one upload may be at most 5 GB", sizeMB(size)),
+			"Make the file smaller, such as a video exported at a lower bitrate, then upload that."}
+	}
+	return nil
+}
+
+func pathArgsRefusal(nargs int, sitePath string) *output.Error {
+	if sitePath != "" && nargs != 1 {
+		return output.New("INVALID_REQUEST", "--path names the path of one file.",
+			"Pass one file with --path, or a folder with --keep-paths to keep each file's place under it.", nil)
+	}
+	return nil
+}
+
+func pathTargetRefusal(args []string, sitePath string, files []uploadFile) *output.Error {
+	if sitePath != "" && (len(files) != 1 || files[0].file == nil) {
+		return output.New("INVALID_REQUEST", "--path names the path of one file, and "+args[0]+" is a folder.",
+			"Pass one file with --path, or the folder with --keep-paths.", nil)
+	}
+	return nil
+}
+
+func withSitePath(files []uploadFile, sitePath string) []uploadFile {
+	if sitePath == "" {
+		return files
+	}
+	return lo.Map(files, func(f uploadFile, _ int) uploadFile {
+		f.sitePath = sitePath
+		return f
+	})
+}
+
+func withCopies(f uploadFile, copies map[string]string) uploadFile {
+	return uploadFile{file: f.file, path: f.path, name: f.name, sitePath: f.sitePath, size: f.size, contentType: f.contentType, copies: copies}
+}
+
+func withFile(f uploadFile, file *os.File) uploadFile {
+	return uploadFile{file: file, path: f.path, name: f.name, sitePath: f.sitePath, size: f.size, contentType: f.contentType, copies: f.copies}
+}
+
+func typeOfUpload(given, detected string) string {
+	if given != "" {
+		return given
+	}
+	return detected
+}
+
+func uploadFileOf(file *os.File, path string, size int64, contentType string, sitePath string, folder bool) uploadFile {
+	held := file
+	if folder {
+		held = nil
+	}
+	return uploadFile{file: held, path: path, name: filepath.Base(path), size: size, contentType: contentType, sitePath: sitePath}
+}
+
+type argFacts struct {
+	path    string
+	isDir   bool
+	rels    []string
+	walkErr error
+}
+
+type walkStep struct{ Descend, Keep bool }
+
+func walkAction(name string, isDir, regular bool) walkStep {
+	hidden := strings.HasPrefix(name, ".")
+	return walkStep{Descend: !hidden && isDir, Keep: !hidden && regular}
+}
+
+type walkResult struct {
+	rels []string
+	err  error
+}
+
+func joinWalks(results []walkResult) ([]string, error) {
+	failed, bad := lo.Find(results, func(r walkResult) bool { return r.err != nil })
+	if bad {
+		return nil, failed.err
+	}
+	return lo.FlatMap(results, func(r walkResult, _ int) []string { return r.rels }), nil
+}
+
+func showText(u api.Upload) string {
+	if u.URL != "" {
+		return uploadText(u) + "  download (15 minutes): " + u.URL + "\n"
+	}
+	return uploadText(u)
+}
+
+func resolvePath(dir, path string) string {
+	if !filepath.IsAbs(path) && dir != "" {
+		return filepath.Join(dir, path)
+	}
+	return path
+}
+
+func wantsWalk(isDir, keepPaths bool) bool {
+	return isDir && keepPaths
+}
+
+func plainTarget(path string, keepPaths bool) uploadTarget {
+	if keepPaths {
+		return uploadTarget{path, "/" + filepath.Base(path)}
+	}
+	return uploadTarget{path, ""}
+}
+
+func uploadTargetsOf(keepPaths bool, facts []argFacts) ([]uploadTarget, bool, *targetError) {
+	each := []uploadTarget{}
+	folder := false
+	for _, a := range facts {
+		if !wantsWalk(a.isDir, keepPaths) {
+			each = append(each, plainTarget(a.path, keepPaths))
+			continue
+		}
+		if a.walkErr != nil {
+			return nil, false, &targetError{a.path, a.walkErr.Error(), "Pass a folder this computer can read."}
+		}
+		if len(a.rels) == 0 {
+			return nil, false, &targetError{a.path, "it holds no files", "Pass a folder with the files to upload in it."}
+		}
+		folder = true
+		each = append(each, lo.Map(a.rels, func(rel string, _ int) uploadTarget {
+			return uploadTarget{filepath.Join(a.path, rel), "/" + filepath.ToSlash(rel)}
+		})...)
+	}
+	return each, folder, nil
+}
+
+func uploadText(u api.Upload) string {
+	live := u.Status != "infected"
+	lines := []string{fmt.Sprintf("%s  %s  %s  %s  %s", u.ID, u.Filename, u.Visibility, sizeMB(u.Bytes), uploadStage(u))}
+	if u.Detail != "" {
+		lines = append(lines, "  "+u.Detail)
+	}
+	if m := u.Media; m != nil && live {
+		if m.Detail != "" {
+			lines = append(lines, "  "+m.Detail)
+		}
+		lines = append(lines, "  plays at "+firstOf(m.URL, m.Path))
+		if m.HTML != "" {
+			lines = append(lines, "  "+m.HTML)
+		}
+	}
+	if im := u.Image; im != nil && live {
+		if im.Detail != "" {
+			lines = append(lines, "  "+im.Detail)
+		} else {
+			lines = append(lines, "  shows at "+firstOf(im.URL, im.Path)+"?w=800")
+		}
+	}
+	if u.Media == nil && u.Image == nil && live && firstOf(u.FileURL, u.FilePath) != "" {
+		lines = append(lines, "  opens at "+firstOf(u.FileURL, u.FilePath))
+	}
+	if u.Path != "" && live {
+		lines = append(lines, "  on the site at "+u.Path)
+	}
+	return strings.Join(lines, "\n") + "\n"
+}
+
+func uploadsShowCommand(run func(*cobra.Command, []string) error) *cobra.Command {
+	return &cobra.Command{
+		Use:   "show <id> [--wait]",
+		Short: "One upload: its scan, its conversion and where it shows or plays",
+		Args:  cobra.ExactArgs(1),
+		RunE:  run,
+	}
 }

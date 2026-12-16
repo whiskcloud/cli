@@ -1,9 +1,7 @@
 package whisk
 
 import (
-	"net/http"
-	"net/http/httptest"
-	"net/url"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -11,56 +9,14 @@ import (
 	"github.com/whisk-run/cli/internal/api"
 )
 
-func TestAnalyticsTraffic(t *testing.T) {
-	var got url.Values
-	mux := http.NewServeMux()
-	mux.HandleFunc("GET /v1/orgs/acme/apps/crm/analytics/traffic", func(w http.ResponseWriter, r *http.Request) {
-		got = r.URL.Query()
-		if r.URL.Query().Get("agent") == "Nobody" {
-			writeJSON(w, 200, map[string]any{"by": []string{"day"}, "requests": 0, "rows": []any{}})
-			return
-		}
-		writeJSON(w, 200, map[string]any{"by": strings.Split(r.URL.Query().Get("by"), ","), "requests": 17, "addresses": 6, "kept_days": 90,
-			"rows": []map[string]any{
-				{"group": map[string]string{"path": "/old", "agent": "Googlebot", "cached": "true"}, "requests": 12, "addresses": 2},
-				{"group": map[string]string{"path": "/", "agent": "Chrome", "cached": "false"}, "requests": 5, "addresses": 4}}})
-	})
-	mux.HandleFunc("GET /v1/orgs/acme/apps/crm/analytics/traffic/requests", func(w http.ResponseWriter, r *http.Request) {
-		got = r.URL.Query()
-		writeJSON(w, 200, map[string]any{"requests": []map[string]any{{"at": "2026-11-06T21:04:05Z", "method": "GET", "path": "/pricing",
-			"status": 200, "cached": true, "agent": "Safari", "address": "203.0.113.9", "country": "NZ", "network": "SPARK"}}})
-	})
-	srv := httptest.NewServer(mux)
-	defer srv.Close()
-	dir := boundDir(t, srv.URL)
-
-	r := runRemote(t, dir, srv.URL, nil, "analytics", "traffic")
-	if r.Code != 0 || got.Get("by") != "day" || got.Get("period") != "7d" {
-		t.Fatalf("defaults: %+v %v", r, got)
+func TestTrafficFiltersNameDeclaredParameters(t *testing.T) {
+	want := []string{"path", "query", "method", "host", "agent", "kind", "user_agent", "referer", "user_id", "address", "country", "network", "source", "edge_cache"}
+	got := make([]string, len(trafficFilters))
+	for i, f := range trafficFilters {
+		got[i] = f.param
 	}
-	r = runRemote(t, dir, srv.URL, nil, "analytics", "traffic", "--by", "path,agent,cached", "--status", "404", "--cached", "true",
-		"--from", "2026-11-01", "--country", "NZ", "--user-agent", "curl/8.4.0", "--user-id", "usr_42", "--edge-cache", "hit")
-	if r.Code != 0 || got.Get("status") != "404" || got.Get("cached") != "true" || got.Get("from") != "2026-11-01" || got.Get("period") != "" ||
-		got.Get("country") != "NZ" || got.Get("user_agent") != "curl/8.4.0" || got.Get("user_id") != "usr_42" || got.Get("edge_cache") != "hit" {
-		t.Fatalf("narrowed: %+v %v", r, got)
-	}
-	for _, want := range []string{"PATH", "AGENT", "CACHED", "ADDRESSES", "/old", "Googlebot", "CDN copy", "app", "17 requests in all, from 6 addresses"} {
-		if !strings.Contains(r.Stdout, want) {
-			t.Errorf("traffic lacks %q:\n%s", want, r.Stdout)
-		}
-	}
-	r = runRemote(t, dir, srv.URL, nil, "analytics", "traffic", "--agent", "Nobody")
-	if r.Code != 0 || !strings.Contains(r.Stdout, "No requests in that period match.") {
-		t.Errorf("none: %+v", r)
-	}
-	r = runRemote(t, dir, srv.URL, nil, "analytics", "traffic", "--list", "--path", "/pricing")
-	if r.Code != 0 || got.Get("path") != "/pricing" || got.Has("by") {
-		t.Fatalf("list: %+v %v", r, got)
-	}
-	for _, want := range []string{"2026-11-06 21:04:05", "/pricing", "CDN copy", "Safari", "203.0.113.9", "NZ", "SPARK"} {
-		if !strings.Contains(r.Stdout, want) {
-			t.Errorf("list lacks %q:\n%s", want, r.Stdout)
-		}
+	if !slices.Equal(got, want) {
+		t.Errorf("filter parameters = %v", got)
 	}
 }
 

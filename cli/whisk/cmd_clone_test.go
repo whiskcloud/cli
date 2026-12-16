@@ -2,6 +2,7 @@ package whisk
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -9,8 +10,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/whisk-run/cli/internal/config"
 	"github.com/whisk-run/cli/internal/gitcmd"
+	"github.com/whisk-run/cli/internal/output"
 )
 
 type cloneGit struct {
@@ -57,64 +58,9 @@ func (g *cloneGit) Run(ctx context.Context, dir string, env []string, args ...st
 	return gitcmd.Result{ExitCode: 1, Stderr: "clone git: unexpected " + strings.Join(args, " ")}, nil
 }
 
-func (g *cloneGit) configs() [][]string {
-	var out [][]string
-	for _, c := range g.calls {
-		if len(c) > 0 && c[0] == "config" {
-			out = append(out, c)
-		}
-	}
-	return out
-}
-
 func runCloneCLI(t *testing.T, goos, dir, api string, git gitcmd.Runner, args ...string) result {
 	t.Helper()
 	return runRemoteWith(t, goos, "", dir, api, git, args...)
-}
-
-func TestCloneOfAForkLeavesTheBindingOutOfGit(t *testing.T) {
-	fork := map[string]any{"product": "crm", "name": "CRM", "branch": "upstream", "release": 1, "newest": 1}
-	exclude := func(dir string) string {
-		raw, err := os.ReadFile(filepath.Join(dir, "crm", ".git", "info", "exclude"))
-		if err != nil && !os.IsNotExist(err) {
-			t.Fatal(err)
-		}
-		return string(raw)
-	}
-	clone := func(st *remoteState, git gitcmd.Runner) string {
-		t.Helper()
-		srv := remoteAPI(t, st)
-		defer srv.Close()
-		dir := t.TempDir()
-		if r := runCloneCLI(t, "", dir, srv.URL, git, "clone", "acme/crm", "--json"); r.Code != 0 {
-			t.Fatalf("clone: %d %s %s", r.Code, r.Stdout, r.Stderr)
-		}
-		if b, ok, err := config.LoadBinding(filepath.Join(dir, "crm")); err != nil || !ok || b.Org != "acme" || b.App != "crm" {
-			t.Fatalf("binding: %v %v %v", b, ok, err)
-		}
-		return dir
-	}
-
-	if got := exclude(clone(&remoteState{fork: fork}, &cloneGit{sha: "abc1234abc"})); got != "/.whisk/app.json\n" {
-		t.Errorf("a fork's checkout excludes %q, want the binding", got)
-	}
-	if got := exclude(clone(&remoteState{}, &cloneGit{sha: "abc1234abc"})); got != "" {
-		t.Errorf("an app that is no fork excludes %q, want nothing", got)
-	}
-	bound := &bindingGit{cloneGit: cloneGit{sha: "abc1234abc"}}
-	if got := exclude(clone(&remoteState{fork: fork}, bound)); got != "" {
-		t.Errorf("a fork whose code carries a binding excludes %q, want nothing", got)
-	}
-}
-
-type bindingGit struct{ cloneGit }
-
-func (g *bindingGit) Run(ctx context.Context, dir string, env []string, args ...string) (gitcmd.Result, error) {
-	res, err := g.cloneGit.Run(ctx, dir, env, args...)
-	if err == nil && res.OK() && slices.Contains(args, "clone") {
-		err = config.SaveBinding(args[len(args)-1], config.Binding{Org: "acme", App: "crm"})
-	}
-	return res, err
 }
 
 func TestWithExcluded(t *testing.T) {
@@ -148,51 +94,6 @@ func TestCloneRefusesADirectoryInUse(t *testing.T) {
 	}
 }
 
-func TestCloneOfAnEmptyApp(t *testing.T) {
-	srv := remoteAPI(t, &remoteState{})
-	defer srv.Close()
-	r := runCloneCLI(t, "", t.TempDir(), srv.URL, &cloneGit{}, "clone", "acme/crm")
-	if r.Code != 0 || !strings.Contains(r.Stdout, "no code yet") {
-		t.Fatalf("empty clone: %d %s %s", r.Code, r.Stdout, r.Stderr)
-	}
-}
-
-func TestCloneFailures(t *testing.T) {
-	srv := remoteAPI(t, &remoteState{})
-	defer srv.Close()
-	auth := &cloneGit{clone: gitcmd.Result{ExitCode: 128, Stderr: "fatal: Authentication failed for 'https://git.whisk.run/01J/a1.git/'"}}
-	if r := runCloneCLI(t, "", t.TempDir(), srv.URL, auth, "clone", "acme/crm", "--json"); !strings.Contains(r.Stdout, "AUTH_REQUIRED") {
-		t.Fatalf("auth: %s", r.Stdout)
-	}
-	tls := gitcmd.Result{ExitCode: 128, Stderr: "fatal: unable to access 'https://git.whisk.run/01J/a1.git/': SSL certificate problem: unable to get local issuer certificate"}
-	win := &cloneGit{clone: tls, cloneSchannel: &gitcmd.Result{}, sha: "abc1234abc"}
-	if r := runCloneCLI(t, "windows", t.TempDir(), srv.URL, win, "clone", "acme/crm", "--json"); r.Code != 0 {
-		t.Fatalf("windows schannel: %d %s", r.Code, r.Stdout)
-	}
-	if cfgs := win.configs(); len(cfgs) != 3 || !reflect.DeepEqual(cfgs[2], []string{"config", "--local", "http.sslBackend", "schannel"}) {
-		t.Fatalf("schannel config: %v", cfgs)
-	}
-	linux := &cloneGit{clone: tls}
-	if r := runCloneCLI(t, "linux", t.TempDir(), srv.URL, linux, "clone", "acme/crm", "--json"); !strings.Contains(r.Stdout, "GIT_TLS_UNTRUSTED") || !strings.Contains(r.Stdout, "whisk clone again") {
-		t.Fatalf("linux tls: %s", r.Stdout)
-	}
-}
-
-func TestGitCredential(t *testing.T) {
-	r := runRemoteIn(t, "protocol=https\nhost=git.whisk.run\npath=acme/crm.git\n\n", t.TempDir(), "http://unused", "git-credential", "get")
-	if r.Code != 0 || r.Stdout != "username=whisk\npassword=whsk_agent_test\n" {
-		t.Fatalf("get: %d %q %s", r.Code, r.Stdout, r.Stderr)
-	}
-	r = runRemoteIn(t, "protocol=http\nhost=git.whisk.run\n\n", t.TempDir(), "http://unused", "git-credential", "get")
-	if r.Code != 0 || r.Stdout != "" {
-		t.Fatalf("http must not get the token: %q", r.Stdout)
-	}
-	r = runRemoteIn(t, "protocol=https\nhost=git.whisk.run\nusername=whisk\npassword=x\n\n", t.TempDir(), "http://unused", "git-credential", "store")
-	if r.Code != 0 || r.Stdout != "" {
-		t.Fatalf("store: %d %q", r.Code, r.Stdout)
-	}
-}
-
 func TestCloneConfigQuotesThePath(t *testing.T) {
 	got := cloneConfig("https://git.whisk.run", `C:\Program Files\whisk\whisk.exe`, false)
 	want := [][]string{
@@ -205,56 +106,6 @@ func TestCloneConfigQuotesThePath(t *testing.T) {
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("cloneConfig: %v", got)
 	}
-}
-
-func TestCloneRetriesOnceAndSaysWhichSideFailed(t *testing.T) {
-	srv := remoteAPI(t, &remoteState{})
-	defer srv.Close()
-	unpack := gitcmd.Result{ExitCode: 128, Stderr: "fatal: fetch-pack: invalid index-pack output"}
-	dropped := gitcmd.Result{ExitCode: 128, Stderr: "error: RPC failed; curl 18 transfer closed\nfatal: early EOF\nfatal: fetch-pack: invalid index-pack output"}
-	for _, tc := range []struct {
-		name   string
-		first  gitcmd.Result
-		second gitcmd.Result
-		code   string
-		retry  string
-	}{
-		{"unpack then works", unpack, gitcmd.Result{}, "", "pack.threads=1"},
-		{"unpack twice is this computer's", unpack, unpack, "GIT_UNPACK_FAILED", "pack.threads=1"},
-		{"dropped twice is the network's", dropped, dropped, "PLATFORM_UNAVAILABLE", "clone"},
-		{"unknown is not retried", gitcmd.Result{ExitCode: 128, Stderr: "fatal: something new"}, gitcmd.Result{}, "GIT_CLONE_FAILED", ""},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			g := &cloneGit{clone: tc.first, later: []gitcmd.Result{tc.second}, sha: "abc1234abc"}
-			r := runCloneCLI(t, "windows", t.TempDir(), srv.URL, g, "clone", "acme/crm", "--json")
-			if tc.code == "" && r.Code != 0 {
-				t.Fatalf("want success: %d %s", r.Code, r.Stdout)
-			}
-			if tc.code != "" && !strings.Contains(r.Stdout, `"code":"`+tc.code+`"`) {
-				t.Fatalf("want %s: %s", tc.code, r.Stdout)
-			}
-			wantClones := 2
-			if tc.retry == "" {
-				wantClones = 1
-			}
-			if g.clones != wantClones {
-				t.Fatalf("clones = %d, want %d", g.clones, wantClones)
-			}
-			if tc.retry != "" && !slices.Contains(g.cloneCalls()[1], tc.retry) {
-				t.Fatalf("retry args %v lack %s", g.cloneCalls()[1], tc.retry)
-			}
-		})
-	}
-}
-
-func (g *cloneGit) cloneCalls() [][]string {
-	var out [][]string
-	for _, c := range g.calls {
-		if slices.Contains(c, "clone") {
-			out = append(out, c)
-		}
-	}
-	return out
 }
 
 func TestUnpackFailed(t *testing.T) {
@@ -273,5 +124,211 @@ func TestUnpackFailed(t *testing.T) {
 		if got := unpackFailed(tc.stderr); got != tc.want {
 			t.Errorf("unpackFailed(%q) = %v, want %v", tc.stderr, got, tc.want)
 		}
+	}
+}
+
+func TestBindClonePlan(t *testing.T) {
+	cases := []struct {
+		name                            string
+		bound, fork, wantSave, wantHide bool
+	}{
+		{"plain app", false, false, true, false},
+		{"fork", false, true, true, true},
+		{"fork whose code carries a binding", true, true, false, false},
+		{"plain app with a binding", true, false, false, false},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			save, hide := bindClonePlan(c.bound, c.fork)
+			if save != c.wantSave || hide != c.wantHide {
+				t.Errorf("bindClonePlan = %v, %v", save, hide)
+			}
+		})
+	}
+}
+
+func TestCloneSummary(t *testing.T) {
+	if got := cloneSummary("acme", "crm", "crm", ""); got != "Cloned acme/crm into crm. The app has no code yet; add some and run whisk deploy." {
+		t.Errorf("no code yet: %q", got)
+	}
+	if got := cloneSummary("acme", "crm", "crm", "abc1234abcdef"); got != "Cloned acme/crm into crm at abc1234. git pull and git push work there; whisk deploy puts changes live." {
+		t.Errorf("with code: %q", got)
+	}
+	ok, bad := gitcmd.Result{Stdout: "abc\n"}, gitcmd.Result{ExitCode: 1}
+	if headSha(ok, nil) != "abc" || headSha(bad, nil) != "" || headSha(ok, os.ErrNotExist) != "" {
+		t.Error("headSha")
+	}
+}
+
+func TestCloneArgumentChecks(t *testing.T) {
+	org, app, dir, e := cloneRef([]string{"acme/crm"})
+	if e != nil || org != "acme" || app != "crm" || dir != "crm" {
+		t.Errorf("cloneRef = %q %q %q %v", org, app, dir, e)
+	}
+	if _, _, dir, e := cloneRef([]string{"acme/crm", "here"}); e != nil || dir != "here" {
+		t.Errorf("a named directory: %q %v", dir, e)
+	}
+	if _, _, _, e := cloneRef([]string{"crm"}); e == nil || e.Code != "INVALID_REQUEST" {
+		t.Errorf("a bad reference: %v", e)
+	}
+	if repoMissing("https://git/x.git", "acme", "crm") != nil || repoMissing("", "acme", "crm").Code != "PLATFORM_UNAVAILABLE" {
+		t.Error("repoMissing")
+	}
+	if dirInUse(true, "here", "acme", "crm") != nil || dirInUse(false, "here", "acme", "crm").Code != "INVALID_REQUEST" {
+		t.Error("dirInUse")
+	}
+	if got := cloneTarget("/work", "crm"); got != filepath.Join("/work", "crm") {
+		t.Errorf("relative target %q", got)
+	}
+	if got := cloneTarget("/work", "/abs/crm"); got != "/abs/crm" {
+		t.Errorf("absolute target %q", got)
+	}
+}
+
+func TestCloneRetry(t *testing.T) {
+	cases := []struct {
+		name   string
+		stderr string
+		extra  []string
+		retry  bool
+	}{
+		{"unpack", "fatal: fetch-pack: invalid index-pack output", []string{"-c", "pack.threads=1"}, true},
+		{"dropped connection", "error: RPC failed; curl 18 transfer closed\nfatal: early EOF\nfatal: fetch-pack: invalid index-pack output", []string{}, true},
+		{"unknown", "fatal: something new", nil, false},
+		{"authentication", "fatal: Authentication failed", nil, false},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			extra, why := cloneRetry(c.stderr)
+			if (extra != nil) != c.retry || !slices.Equal(extra, c.extra) || (why != "") != c.retry {
+				t.Errorf("cloneRetry = %v, %q", extra, why)
+			}
+		})
+	}
+}
+
+func cloneAttempts(results []gitcmd.Result, goos string) (int, gitcmd.Result) {
+	st, runs := cloneState{}, 1
+	for i, res := range results {
+		next, act := nextCloneStep(res, goos, "git.whisk.run", st)
+		if !act.Again || i+1 >= len(results) {
+			return runs, res
+		}
+		st, runs = next, runs+1
+	}
+	return runs, gitcmd.Result{}
+}
+
+func TestNextCloneStep(t *testing.T) {
+	unpack := gitcmd.Result{ExitCode: 128, Stderr: "fatal: fetch-pack: invalid index-pack output"}
+	dropped := gitcmd.Result{ExitCode: 128, Stderr: "error: RPC failed; curl 18 transfer closed\nfatal: early EOF\nfatal: fetch-pack: invalid index-pack output"}
+	tls := gitcmd.Result{ExitCode: 128, Stderr: "fatal: unable to access 'https://git.whisk.run/01J/a1.git/': SSL certificate problem: unable to get local issuer certificate"}
+	other := gitcmd.Result{ExitCode: 128, Stderr: "fatal: something new"}
+	ok := gitcmd.Result{}
+	cases := []struct {
+		name     string
+		goos     string
+		results  []gitcmd.Result
+		attempts int
+		class    string
+	}{
+		{"works first time", "linux", []gitcmd.Result{ok}, 1, ""},
+		{"unpack then works", "windows", []gitcmd.Result{unpack, ok}, 2, ""},
+		{"unpack twice is this computer's", "windows", []gitcmd.Result{unpack, unpack}, 2, "GIT_UNPACK_FAILED"},
+		{"dropped twice is the network's", "windows", []gitcmd.Result{dropped, dropped}, 2, "PLATFORM_UNAVAILABLE"},
+		{"unknown is not retried", "windows", []gitcmd.Result{other, ok}, 1, "GIT_CLONE_FAILED"},
+		{"tls on windows then schannel works", "windows", []gitcmd.Result{tls, ok}, 2, ""},
+		{"tls on windows, schannel fails too", "windows", []gitcmd.Result{tls, tls}, 2, "GIT_TLS_UNTRUSTED"},
+		{"tls on windows, schannel then unpack, then works", "windows", []gitcmd.Result{tls, unpack, ok}, 3, ""},
+		{"tls on linux is not retried", "linux", []gitcmd.Result{tls, ok}, 1, "GIT_TLS_UNTRUSTED"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			attempts, final := cloneAttempts(c.results, c.goos)
+			if attempts != c.attempts {
+				t.Fatalf("attempts = %d, want %d", attempts, c.attempts)
+			}
+			if c.class == "" {
+				if !final.OK() {
+					t.Errorf("final %+v", final)
+				}
+				return
+			}
+			var e *output.Error
+			if !errors.As(cloneFailed(final, "git.whisk.run", c.goos, strings.Contains(c.name, "schannel")), &e) || e.Code != c.class {
+				t.Errorf("class %v, want %s", e, c.class)
+			}
+		})
+	}
+	st, act := nextCloneStep(tls, "windows", "git.whisk.run", cloneState{})
+	if !st.Schannel || !act.Again || act.Say != "git's OpenSSL does not trust git.whisk.run; retrying with the Windows certificate store." ||
+		!slices.Equal(cloneArgs(st, act, []string{"clone"}), []string{"-c", "http.sslBackend=schannel", "clone"}) {
+		t.Errorf("schannel step %+v %+v", st, act)
+	}
+	st, act = nextCloneStep(unpack, "linux", "h", cloneState{Schannel: true})
+	if !st.Retried || !st.Schannel || act.Say != "git on this computer could not unpack the copy the platform sent. Retrying once." ||
+		!slices.Equal(cloneArgs(st, act, []string{"clone"}), []string{"-c", "http.sslBackend=schannel", "-c", "pack.threads=1", "clone"}) {
+		t.Errorf("retry step %+v %+v", st, act)
+	}
+}
+
+func TestCloneFailed(t *testing.T) {
+	cases := []struct {
+		name     string
+		stderr   string
+		goos     string
+		schannel bool
+		code     string
+		fixHas   string
+	}{
+		{"auth failed", "fatal: Authentication failed for 'https://git.whisk.run/01J/a1.git/'", "linux", false, "AUTH_REQUIRED", "whisk login again"},
+		{"tls on linux", "fatal: unable to access: SSL certificate problem: unable to get local issuer certificate", "linux", false, "GIT_TLS_UNTRUSTED", "whisk clone again"},
+		{"tls on windows before schannel", "fatal: unable to access: SSL certificate problem: unable to get local issuer certificate", "windows", false, "GIT_TLS_UNTRUSTED", "http.sslBackend schannel"},
+		{"tls on windows after schannel", "fatal: unable to access: SSL certificate problem: unable to get local issuer certificate", "windows", true, "GIT_TLS_UNTRUSTED", "HTTPS-inspecting proxy"},
+		{"network", "fatal: unable to access: Could not resolve host: git.whisk.run", "linux", false, "PLATFORM_UNAVAILABLE", "Retry with backoff"},
+		{"unpack on linux", "fatal: fetch-pack: invalid index-pack output", "linux", false, "GIT_UNPACK_FAILED", "synced folder"},
+		{"unpack on windows", "fatal: fetch-pack: invalid index-pack output", "windows", false, "GIT_UNPACK_FAILED", "OneDrive"},
+		{"unknown", "fatal: something new", "linux", false, "GIT_CLONE_FAILED", "git version is 2.30"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			var e *output.Error
+			err := cloneFailed(gitcmd.Result{ExitCode: 128, Stderr: c.stderr}, "git.whisk.run", c.goos, c.schannel)
+			if !errors.As(err, &e) || e.Code != c.code || !strings.Contains(e.Fix, c.fixHas) || strings.Contains(e.Fix, "deploy again") {
+				t.Errorf("cloneFailed = %+v", e)
+			}
+		})
+	}
+}
+
+func TestCredentialHelper(t *testing.T) {
+	cases := []struct {
+		name  string
+		input string
+		req   map[string]string
+		ours  bool
+		reply string
+	}{
+		{"https", "protocol=https\nhost=git.whisk.run\npath=acme/crm.git\n\n", map[string]string{"protocol": "https", "host": "git.whisk.run", "path": "acme/crm.git"}, true, "username=whisk\npassword=tok\n"},
+		{"http gets nothing", "protocol=http\nhost=git.whisk.run\n\n", map[string]string{"protocol": "http", "host": "git.whisk.run"}, false, ""},
+		{"no protocol", "host=git.whisk.run\n\n", map[string]string{"host": "git.whisk.run"}, true, "username=whisk\npassword=tok\n"},
+		{"carriage returns", "protocol=https\r\nhost=git.whisk.run\r\n\r\nignored=1\n", map[string]string{"protocol": "https", "host": "git.whisk.run"}, true, "username=whisk\npassword=tok\n"},
+		{"lines without equals", "protocol=https\nnonsense\n\n", map[string]string{"protocol": "https"}, true, "username=whisk\npassword=tok\n"},
+		{"empty", "", map[string]string{}, true, "username=whisk\npassword=tok\n"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			req := parseCredentialRequest(strings.NewReader(c.input))
+			if !reflect.DeepEqual(req, c.req) || credentialForUs(req) != c.ours || credentialAnswer(req, "tok") != c.reply {
+				t.Errorf("request %v, ours %v, answer %q", req, credentialForUs(req), credentialAnswer(req, "tok"))
+			}
+		})
+	}
+	quit := credentialRefusal(output.New("AUTH_REQUIRED", "No token\nfor you.", "Run whisk login.", nil))
+	if quit != "whisk: AUTH_REQUIRED: No token for you.\nwhisk: fix: Run whisk login.\n" {
+		t.Errorf("refusal %q", quit)
+	}
+	if plain := credentialRefusal(errors.New("boom")); plain != "whisk: AUTH_REQUIRED: boom\nwhisk: fix: Run whisk login, then run the git command again.\n" {
+		t.Errorf("plain refusal %q", plain)
 	}
 }

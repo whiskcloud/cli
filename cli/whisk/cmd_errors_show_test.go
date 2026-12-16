@@ -1,13 +1,14 @@
 package whisk
 
 import (
-	"net/http"
-	"net/http/httptest"
+	"errors"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/whisk-run/cli/internal/api"
+	"github.com/whisk-run/cli/internal/output"
 )
 
 func TestErrorsArgOf(t *testing.T) {
@@ -78,68 +79,33 @@ func TestErrorShowLines(t *testing.T) {
 	}
 }
 
-func TestErrorsShow(t *testing.T) {
-	var seen []string
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		seen = append(seen, r.Method+" "+r.URL.Path)
-		switch r.URL.Path {
-		case "/v1/orgs/acme/apps/crm/errors":
-			writeJSON(w, 200, map[string]any{"items": []map[string]any{{"id": "62", "title": "Error: boom", "status": "unresolved", "count": 2, "users": 0, "first_seen": "2026-11-09T10:00:00Z", "last_seen": "2026-11-09T10:03:00Z"}}})
-		case "/v1/orgs/acme/apps/crm/errors/62":
-			writeJSON(w, 200, map[string]any{
-				"id": "e3", "at": "2026-11-09T10:03:00Z", "message": "Error: boom", "request_id": "01REQ3",
-				"frames": []map[string]any{{"function": "crash", "file": "main.go", "line": 12, "in_app": true}},
-				"tags":   map[string]any{"request_id": "01REQ3"},
-				"group":  map[string]any{"id": "62", "title": "Error: boom", "status": "unresolved", "count": 2, "users": 0, "first_seen": "2026-11-09T10:00:00Z", "last_seen": "2026-11-09T10:03:00Z"},
-				"recent": []map[string]any{{"id": "e3", "at": "2026-11-09T10:03:00Z", "message": "Error: boom", "request_id": "01REQ3"}, {"id": "e1", "at": "2026-11-09T10:00:00Z", "message": "Error: boom"}},
-			})
-		default:
-			writeJSON(w, 404, map[string]any{"error": map[string]any{"code": "NOT_FOUND", "message": "This app has no error group 99.", "fix": "List the app's error groups with whisk errors."}})
+func TestErrorShowJSON(t *testing.T) {
+	at := time.Date(2026, 11, 9, 10, 3, 0, 0, time.UTC)
+	group := &api.ErrorGroup{ID: "62", Title: "Error: boom"}
+	frames := []api.ErrorFrame{{Function: "crash", File: "main.go", Line: 12, InApp: true}}
+	recent := []api.ErrorOccurrence{{ID: "e3", At: at}, {ID: "e1", At: at}}
+	full := api.ErrorSample{ID: "e3", At: at, Message: "Error: boom", RequestID: "01REQ3", Group: group, Frames: frames, Recent: recent}
+	for _, c := range []struct {
+		name string
+		in   api.ErrorSample
+		want map[string]any
+	}{
+		{"full", full, map[string]any{"org": "acme", "app": "crm", "id": "62", "group": group, "request_id": "01REQ3", "recent": recent,
+			"latest": map[string]any{"id": "e3", "at": at, "message": "Error: boom", "request_id": "01REQ3", "frames": frames, "tags": map[string]any(nil)}}},
+		{"no group, frames or recent", api.ErrorSample{ID: "e1"}, map[string]any{"org": "acme", "app": "crm", "id": "62", "group": map[string]any{"id": "62"},
+			"request_id": "", "recent": []api.ErrorOccurrence{},
+			"latest": map[string]any{"id": "e1", "at": time.Time{}, "message": "", "request_id": "", "frames": []api.ErrorFrame{}, "tags": map[string]any(nil)}}},
+	} {
+		if got := errorShowJSON("acme", "crm", "62", c.in); !reflect.DeepEqual(got, c.want) {
+			t.Errorf("%s: %#v", c.name, got)
 		}
-	}))
-	defer srv.Close()
-	dir := boundDir(t, srv.URL)
-
-	r := runRemote(t, dir, srv.URL, nil, "errors")
-	if r.Code != 0 || !strings.Contains(r.Stdout, "62") || !strings.Contains(r.Stdout, "whisk errors show 62") {
-		t.Fatalf("list: %+v", r)
 	}
+}
 
-	r = runRemote(t, dir, srv.URL, nil, "errors", "show", "62", "--json")
-	if r.Code != 0 || r.JSON["request_id"] != "01REQ3" || r.JSON["id"] != "62" {
-		t.Fatalf("show --json: %+v", r)
-	}
-	latest, _ := r.JSON["latest"].(map[string]any)
-	frames, _ := latest["frames"].([]any)
-	recent, _ := r.JSON["recent"].([]any)
-	group, _ := r.JSON["group"].(map[string]any)
-	if len(frames) != 1 || len(recent) != 2 || group["title"] != "Error: boom" || latest["id"] != "e3" {
-		t.Errorf("show --json carries frames %v, recent %v, group %v, latest %v", frames, recent, group, latest)
-	}
-
-	r = runRemote(t, dir, srv.URL, nil, "errors", "show", "62")
-	if r.Code != 0 || !strings.Contains(r.Stdout, "> crash  main.go:12") || !strings.Contains(r.Stdout, "whisk traces show 01REQ3") {
-		t.Fatalf("show: %+v", r)
-	}
-
-	r = runRemote(t, dir, srv.URL, nil, "errors", "show", "99", "--json")
-	if e, _ := r.JSON["error"].(map[string]any); r.Code == 0 || e["code"] != "NOT_FOUND" {
-		t.Fatalf("show of a missing group: %+v", r)
-	}
-
-	before := len(seen)
+func TestNotAnErrorCode(t *testing.T) {
 	const id = "8b0b5c4d1e2f4a5b9c8d7e6f5a4b3c2d"
-	r = runRemote(t, dir, srv.URL, nil, "errors", id, "--json")
-	e, _ := r.JSON["error"].(map[string]any)
-	if r.Code == 0 || e["code"] != "NOT_AN_ERROR_CODE" || !strings.Contains(e["fix"].(string), "whisk errors show "+id) {
-		t.Fatalf("errors %s: %+v", id, r)
-	}
-	if len(seen) != before {
-		t.Errorf("errors %s asked the platform: %v", id, seen[before:])
-	}
-
-	r = runRemote(t, dir, srv.URL, nil, "errors", "BUILD_FAILED", "--json")
-	if r.Code != 0 || r.JSON["code"] != "BUILD_FAILED" {
-		t.Fatalf("errors BUILD_FAILED: %+v", r)
+	var e *output.Error
+	if !errors.As(notAnErrorCode(id), &e) || e.Code != "NOT_AN_ERROR_CODE" || !strings.Contains(e.Fix, "whisk errors show "+id) || e.Details["show"] != "whisk errors show "+id {
+		t.Errorf("%+v", e)
 	}
 }

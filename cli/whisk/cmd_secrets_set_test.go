@@ -1,17 +1,10 @@
 package whisk
 
 import (
-	"bytes"
-	"context"
-	"encoding/json"
 	"errors"
-	"net/http"
-	"net/http/httptest"
 	"reflect"
-	"strings"
 	"testing"
 
-	"github.com/whisk-run/cli/internal/config"
 	"github.com/whisk-run/cli/internal/output"
 )
 
@@ -92,57 +85,96 @@ func TestPickSecretValues(t *testing.T) {
 	}
 }
 
-func TestSecretsSetPromptsOnATerminal(t *testing.T) {
-	var sent []map[string]any
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodPut || !strings.HasSuffix(r.URL.Path, "/value") {
-			http.NotFound(w, r)
-			return
-		}
-		var body map[string]any
-		_ = json.NewDecoder(r.Body).Decode(&body)
-		sent = append(sent, body)
-		name := strings.Split(r.URL.Path, "/")[5]
-		writeJSON(w, 200, map[string]any{"id": "s1", "name": name, "scope": "org", "set": true, "version": 1, "consumers": []string{}, "created_at": "2026-09-08T00:00:00Z"})
-	}))
-	defer srv.Close()
-	typed := []string{"first-value-1234", "second-value-5678"}
-	read := 0
-	var out, errb bytes.Buffer
-	env := map[string]string{"WHISK_API": srv.URL, "WHISK_TOKEN": "whsk_agent_test"}
-	e := Env{Stdout: &out, Stderr: &errb, Stdin: strings.NewReader("not read"), Dir: t.TempDir(), ConfigDir: t.TempDir(),
-		Store: &memStore{m: map[string]config.Credential{}}, Getenv: func(k string) string { return env[k] },
-		ReadHidden: func() ([]byte, error) { v := typed[read]; read++; return []byte(v), nil }}
-	code := Run(context.Background(), []string{"secrets", "set", "A_KEY", "B_KEY", "--org", "acme", "--scope", "org"}, e)
-	if code != 0 || len(sent) != 2 || sent[0]["value"] != typed[0] || sent[1]["value"] != typed[1] {
-		t.Fatalf("exit %d, sent %v, stderr %s", code, sent, errb.String())
+func TestSecretSource(t *testing.T) {
+	cases := []struct {
+		name      string
+		names     []string
+		envFile   string
+		fromStdin bool
+		canPrompt bool
+		want      secretPlan
+		code      string
+	}{
+		{"a dotenv file", []string{"A"}, ".env", false, true, secretPlan{File: true}, ""},
+		{"a dotenv file needs no name", nil, ".env", false, false, secretPlan{File: true}, ""},
+		{"a dotenv file beats stdin", []string{"A"}, "-", true, true, secretPlan{File: true}, ""},
+		{"no name", nil, "", false, true, secretPlan{}, "INVALID_REQUEST"},
+		{"no name on stdin", nil, "", true, false, secretPlan{}, "INVALID_REQUEST"},
+		{"a terminal prompts, one name", []string{"A"}, "", false, true, secretPlan{Prompt: true}, ""},
+		{"a terminal prompts, several names", []string{"A", "B"}, "", false, true, secretPlan{Prompt: true}, ""},
+		{"stdin overrides the prompt", []string{"A"}, "", true, true, secretPlan{}, ""},
+		{"stdin with no terminal", []string{"A"}, "", false, false, secretPlan{}, ""},
+		{"several names on stdin", []string{"A", "B"}, "", true, true, secretPlan{}, "INVALID_REQUEST"},
+		{"several names with no terminal", []string{"A", "B"}, "", false, false, secretPlan{}, "INVALID_REQUEST"},
 	}
-	if !strings.Contains(errb.String(), "Value for A_KEY (not shown): ") || !strings.Contains(errb.String(), "Value for B_KEY") {
-		t.Fatalf("no prompt: %s", errb.String())
-	}
-	for _, v := range typed {
-		if strings.Contains(out.String()+errb.String(), v) {
-			t.Fatalf("a value was printed: %s %s", out.String(), errb.String())
+	for _, c := range cases {
+		got, err := secretSource(c.names, c.envFile, c.fromStdin, c.canPrompt)
+		if got != c.want || (err == nil) != (c.code == "") || (err != nil && (err.Code != c.code || err.Fix == "")) {
+			t.Errorf("%s: got %+v %v", c.name, got, err)
 		}
 	}
 }
 
-func TestSecretsSetStdinOnATerminal(t *testing.T) {
-	var sent []map[string]any
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var body map[string]any
-		_ = json.NewDecoder(r.Body).Decode(&body)
-		sent = append(sent, body)
-		writeJSON(w, 200, map[string]any{"id": "s1", "name": "A_KEY", "scope": "org", "set": true, "version": 1, "consumers": []string{}, "created_at": "2026-09-08T00:00:00Z"})
-	}))
-	defer srv.Close()
-	var out, errb bytes.Buffer
-	env := map[string]string{"WHISK_API": srv.URL, "WHISK_TOKEN": "whsk_agent_test"}
-	e := Env{Stdout: &out, Stderr: &errb, Stdin: strings.NewReader("piped-value-1234\n"), Dir: t.TempDir(), ConfigDir: t.TempDir(),
-		Store: &memStore{m: map[string]config.Credential{}}, Getenv: func(k string) string { return env[k] },
-		ReadHidden: func() ([]byte, error) { t.Fatal("prompted"); return nil, nil }}
-	code := Run(context.Background(), []string{"secrets", "set", "A_KEY", "--stdin", "--org", "acme", "--scope", "org"}, e)
-	if code != 0 || len(sent) != 1 || sent[0]["value"] != "piped-value-1234" {
-		t.Fatalf("exit %d, sent %v, stderr %s", code, sent, errb.String())
+func TestPromptedValue(t *testing.T) {
+	cases := []struct {
+		name string
+		raw  string
+		err  error
+		want secretValue
+		code string
+	}{
+		{"typed", "first-value-1234", nil, secretValue{"A_KEY", "first-value-1234"}, ""},
+		{"kept as typed", " spaced \n", nil, secretValue{"A_KEY", " spaced \n"}, ""},
+		{"nothing typed", "", nil, secretValue{}, "INVALID_REQUEST"},
+		{"the terminal failed", "x", errors.New("closed"), secretValue{}, "CLI_ERROR"},
+	}
+	for _, c := range cases {
+		got, err := promptedValue("A_KEY", []byte(c.raw), c.err)
+		if got != c.want || (err == nil) != (c.code == "") || (err != nil && err.Code != c.code) {
+			t.Errorf("%s: got %+v %v", c.name, got, err)
+		}
+	}
+}
+
+func TestPromptLineNamesNoValue(t *testing.T) {
+	if got := promptLine("A_KEY"); got != "Value for A_KEY (not shown): " {
+		t.Errorf("prompt = %q", got)
+	}
+}
+
+func TestStdinSecret(t *testing.T) {
+	cases := []struct {
+		name string
+		raw  string
+		err  error
+		want []secretValue
+		code string
+	}{
+		{"piped", "piped-value-1234\n", nil, []secretValue{{"A_KEY", "piped-value-1234"}}, ""},
+		{"only a newline", "\n", nil, nil, "INVALID_REQUEST"},
+		{"empty", "", nil, nil, "INVALID_REQUEST"},
+		{"unreadable", "x", errors.New("closed"), nil, "CLI_ERROR"},
+	}
+	for _, c := range cases {
+		got, err := stdinSecret("A_KEY", []byte(c.raw), c.err)
+		if !reflect.DeepEqual(got, c.want) || (err == nil) != (c.code == "") || (err != nil && err.Code != c.code) {
+			t.Errorf("%s: got %+v %v", c.name, got, err)
+		}
+	}
+}
+
+func TestEnvFilePath(t *testing.T) {
+	for _, c := range []struct {
+		dir, path, want string
+		stdin           bool
+	}{
+		{"/work", "-", "/work/-", true},
+		{"/work", ".env", "/work/.env", false},
+		{"/work", "sub/.env", "/work/sub/.env", false},
+		{"/work", "/etc/app.env", "/etc/app.env", false},
+	} {
+		if got := envFilePath(c.dir, c.path); got != c.want || envFileIsStdin(c.path) != c.stdin {
+			t.Errorf("%q: got %q", c.path, got)
+		}
 	}
 }

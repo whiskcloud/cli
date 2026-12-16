@@ -3,7 +3,6 @@ package whisk
 import (
 	"bufio"
 	"bytes"
-	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -13,9 +12,6 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
-	"time"
-
-	"github.com/whisk-run/contract/run"
 
 	"github.com/whisk-run/cli/internal/output"
 )
@@ -151,86 +147,4 @@ func (s *session) readCallBatch(from string) ([]callBatchItem, error) {
 		return nil, output.New("INVALID_REQUEST", "The batch has no requests.", `Write one request per line, such as {"method": "GET", "path": "/api/me"}.`, map[string]any{"batch": from})
 	}
 	return items, nil
-}
-
-func (s *session) callBatch(from, environment string, timeout time.Duration, parallel int) error {
-	if timeout <= 0 || timeout > 10*time.Minute {
-		return output.New("INVALID_REQUEST", "--timeout must be more than 0 and at most 10m.", "Pass a duration such as 60s.", map[string]any{"timeout": timeout.String()})
-	}
-	if parallel < 1 || parallel > callBatchParallelMax {
-		return output.New("INVALID_REQUEST", fmt.Sprintf("--parallel must be 1 to %d.", callBatchParallelMax), "Pass --parallel 4, or leave it at 1 when later requests need earlier ones made first.", map[string]any{"parallel": parallel})
-	}
-	items, err := s.readCallBatch(from)
-	if err != nil {
-		return err
-	}
-	token, key, err := s.callCredential()
-	if err != nil {
-		return err
-	}
-	client, org, app, err := s.appClient()
-	if err != nil {
-		return err
-	}
-	addr := s.callResolver(client, org, app, environment)
-	if _, _, _, err := addr.address(); err != nil {
-		return err
-	}
-	hc := callHTTPClient(timeout)
-	started := time.Now()
-
-	results := make([]map[string]any, len(items))
-	done := make([]chan struct{}, len(items))
-	for i := range done {
-		done[i] = make(chan struct{})
-	}
-	indexes := make([]int, len(items))
-	for i := range indexes {
-		indexes[i] = i
-	}
-	finished := make(chan struct{})
-	run.Spawn(s.ctx, "whisk call --batch", func(ctx context.Context) error {
-		defer close(finished)
-		return run.Each(ctx, parallel, indexes, func(_ context.Context, i int) error {
-			defer close(done[i])
-			it := items[i]
-			if it.Err != nil {
-				results[i] = callBatchResult(it, callAnswer{}, it.Err)
-				return nil
-			}
-			u, _, a, err := s.callOnce(addr, hc, it.Method, it.Path, it.Header, it.Body, token, key, timeout)
-			if err == nil {
-				err = callOutcome(it.Method, u, a)
-			}
-			results[i] = callBatchResult(it, a, err)
-			return nil
-		})
-	})
-
-	enc := json.NewEncoder(s.env.Stdout)
-	enc.SetEscapeHTML(false)
-	var failed []int
-	for i := range items {
-		<-done[i]
-		_ = enc.Encode(results[i])
-		if _, bad := results[i]["error"]; bad {
-			failed = append(failed, items[i].Line)
-		}
-	}
-	<-finished
-
-	took := time.Since(started).Round(time.Millisecond)
-	if !s.printer.Quiet {
-		fmt.Fprintf(s.env.Stderr, "%d requests to %s/%s in %s: %d answered 2xx, %d failed\n", len(items), org, app, took, len(items)-len(failed), len(failed))
-	}
-	if len(failed) > 0 {
-		shown := failed[:min(len(failed), 50)]
-		return &output.Error{Code: "CALL_FAILED", Message: fmt.Sprintf("%d of %d requests in the batch failed.", len(failed), len(items)),
-			Fix:     "Read each failed line's error above, correct those requests and send only them again; the others were made.",
-			Details: map[string]any{"requests": len(items), "failed": len(failed), "lines": shown}}
-	}
-	if s.printer.JSON {
-		s.printer.Result(map[string]any{"org": org, "app": app, "requests": len(items), "failed": 0, "ms": took.Milliseconds()}, nil)
-	}
-	return nil
 }

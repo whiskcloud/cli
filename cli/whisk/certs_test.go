@@ -7,51 +7,69 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"slices"
 	"testing"
 )
 
-func TestExtraRoots(t *testing.T) {
-	srv := httptest.NewTLSServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
-	defer srv.Close()
-	cert := srv.Certificate()
-	bundle := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: cert.Raw})
-	files := map[string][]byte{"/certs/bundle.pem": bundle}
-	readFile := func(p string) ([]byte, error) {
-		if b, ok := files[p]; ok {
-			return b, nil
-		}
-		return nil, os.ErrNotExist
-	}
-	system := func() (*x509.CertPool, error) { return x509.NewCertPool(), nil }
+func TestExtraRootSources(t *testing.T) {
 	cases := []struct {
-		name    string
-		goos    string
-		env     map[string]string
-		system  func() (*x509.CertPool, error)
-		pool    bool
-		trusted bool
+		name       string
+		goos       string
+		file, dirs string
+		use        bool
+		files      []string
+		dirList    []string
 	}{
-		{"Linux keeps Go's own choice", "linux", map[string]string{"SSL_CERT_FILE": "/certs/bundle.pem"}, system, false, false},
-		{"no variable keeps the store alone", "windows", nil, system, false, false},
-		{"Windows adds the file to the store", "windows", map[string]string{"SSL_CERT_FILE": "/certs/bundle.pem"}, system, true, true},
-		{"macOS adds the file to the keychain", "darwin", map[string]string{"SSL_CERT_FILE": "/certs/bundle.pem"}, system, true, true},
-		{"a missing file still keeps the store", "windows", map[string]string{"SSL_CERT_FILE": "/gone.pem"}, system, true, false},
-		{"no store keeps Go's own choice", "windows", map[string]string{"SSL_CERT_FILE": "/certs/bundle.pem"}, func() (*x509.CertPool, error) { return nil, errors.New("no store") }, false, false},
+		{"Linux keeps Go's own choice", "linux", "/certs/bundle.pem", "", false, nil, nil},
+		{"no variable keeps the store alone", "windows", "", "", false, nil, nil},
+		{"Windows adds the file to the store", "windows", "/certs/bundle.pem", "", true, []string{"/certs/bundle.pem"}, nil},
+		{"macOS adds the file to the keychain", "darwin", "/certs/bundle.pem", "", true, []string{"/certs/bundle.pem"}, nil},
+		{"iOS has a store too", "ios", "", "/a", true, nil, []string{"/a"}},
+		{"a directory list", "windows", "", "/a" + string(os.PathListSeparator) + "/b", true, nil, []string{"/a", "/b"}},
+		{"file and directory", "darwin", "/f.pem", "/d", true, []string{"/f.pem"}, []string{"/d"}},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			pool := extraRoots(c.goos, func(k string) string { return c.env[k] }, c.system, readFile, func(string) ([]os.DirEntry, error) { return nil, os.ErrNotExist })
-			if (pool != nil) != c.pool {
-				t.Fatalf("pool %v, want %v", pool != nil, c.pool)
-			}
-			if pool == nil {
-				return
-			}
-			_, err := cert.Verify(x509.VerifyOptions{Roots: pool, DNSName: "example.com"})
-			if (err == nil) != c.trusted {
-				t.Fatalf("verify: %v, want trusted %v", err, c.trusted)
+			use, files, dirs := extraRootSources(c.goos, c.file, c.dirs)
+			if use != c.use || !slices.Equal(files, c.files) || !slices.Equal(dirs, c.dirList) {
+				t.Errorf("extraRootSources = %v, %v, %v", use, files, dirs)
 			}
 		})
+	}
+}
+
+type fakeEntry struct {
+	name string
+	dir  bool
+}
+
+func (f fakeEntry) Name() string               { return f.name }
+func (f fakeEntry) IsDir() bool                { return f.dir }
+func (f fakeEntry) Type() os.FileMode          { return 0 }
+func (f fakeEntry) Info() (os.FileInfo, error) { return nil, nil }
+
+func TestCertFilesInAndPoolUsable(t *testing.T) {
+	got := certFilesIn("/certs", []os.DirEntry{fakeEntry{"a.pem", false}, fakeEntry{"sub", true}, fakeEntry{"b.crt", false}})
+	if !slices.Equal(got, []string{"/certs/a.pem", "/certs/b.crt"}) {
+		t.Errorf("certFilesIn = %v", got)
+	}
+	if got := certFilesIn("/certs", nil); len(got) != 0 {
+		t.Errorf("no entries: %v", got)
+	}
+	cases := []struct {
+		name string
+		pool *x509.CertPool
+		err  error
+		want bool
+	}{
+		{"store read", x509.NewCertPool(), nil, true},
+		{"no store", nil, errors.New("no store"), false},
+		{"nil pool", nil, nil, false},
+	}
+	for _, c := range cases {
+		if got := poolUsable(c.pool, c.err); got != c.want {
+			t.Errorf("%s: poolUsable = %v", c.name, got)
+		}
 	}
 }
 

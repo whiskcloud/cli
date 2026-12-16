@@ -3,14 +3,18 @@ package whisk
 import (
 	"bytes"
 	"context"
+	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 
 	"github.com/whisk-run/cli/internal/config"
+	"github.com/whisk-run/cli/internal/output"
 	"github.com/whisk-run/cli/internal/release"
 )
 
@@ -101,127 +105,165 @@ func TestUpdateReplacesTheBinaryAfterChecksum(t *testing.T) {
 	}
 }
 
-func TestUpdateChecksAndUpToDate(t *testing.T) {
-	withoutReleaseKey(t)
-	binary := []byte("new")
-	name := release.AssetName(runtime.GOOS, runtime.GOARCH)
-	srv := releaseServer(t, "v9.9.9", binary, release.Digest(binary)+"  "+name+"\n", "")
-	defer srv.Close()
-	exe := fakeExe(t)
-
-	r := runUpdate(t, exe, srv.URL+"/dl", "--check", "--json")
-	if r.Code != 0 || r.JSON["updated"] != false || r.JSON["available"] != true {
-		t.Fatalf("--check: %+v", r)
+func TestUpdateAction(t *testing.T) {
+	cases := []struct {
+		name                string
+		current, served     string
+		force, check, build bool
+		want                updatePlan
+		code                string
+	}{
+		{"same version", "v1", "v1", false, false, false, updatePlan{UpToDate: true}, ""},
+		{"same version, with spaces", "v1", " v1\n", false, false, false, updatePlan{UpToDate: true}, ""},
+		{"nothing served", "v1", "", false, false, false, updatePlan{UpToDate: true}, ""},
+		{"same version, check", "v1", "v1", false, true, false, updatePlan{UpToDate: true}, ""},
+		{"same version, source build", "v1", "v1", false, false, true, updatePlan{UpToDate: true}, ""},
+		{"newer, check", "v1", "v2", false, true, false, updatePlan{Available: true}, ""},
+		{"newer, check, source build", "v1", "v2", false, true, true, updatePlan{Available: true}, ""},
+		{"newer", "v1", "v2", false, false, false, updatePlan{}, ""},
+		{"same version, forced", "v1", "v1", true, false, false, updatePlan{}, ""},
+		{"same version, forced check", "v1", "v1", true, true, false, updatePlan{Available: true}, ""},
+		{"newer, source build", "v1", "v2", false, false, true, updatePlan{}, "UPDATE_FAILED"},
+		{"forced, source build", "v1", "v1", true, false, true, updatePlan{}, "UPDATE_FAILED"},
 	}
-	if got, _ := os.ReadFile(exe); string(got) != "old binary" {
-		t.Fatal("--check must not install")
-	}
-
-	same := releaseServer(t, Version, binary, release.Digest(binary)+"  "+name+"\n", "")
-	defer same.Close()
-	r = runUpdate(t, exe, same.URL+"/dl", "--json")
-	if r.Code != 0 || r.JSON["updated"] != false || r.JSON["latest"] != Version {
-		t.Fatalf("up to date: %+v", r)
-	}
-	if got, _ := os.ReadFile(exe); string(got) != "old binary" {
-		t.Fatal("an up-to-date binary must not be touched")
-	}
-	r = runUpdate(t, exe, same.URL+"/dl", "--force", "--json")
-	if r.Code != 0 || r.JSON["updated"] != true {
-		t.Fatalf("--force: %+v", r)
+	for _, c := range cases {
+		got, err := updateAction(c.current, c.served, c.force, c.check, c.build)
+		if got != c.want || (err == nil) != (c.code == "") || (err != nil && (err.Code != c.code || !strings.Contains(err.Fix, "make cli") || err.Details["served"] != c.served)) {
+			t.Errorf("%s: got %+v %v", c.name, got, err)
+		}
 	}
 }
 
-func TestUpdateRefusesABadChecksum(t *testing.T) {
-	withoutReleaseKey(t)
+func TestWantedDigest(t *testing.T) {
 	name := release.AssetName(runtime.GOOS, runtime.GOARCH)
-	srv := releaseServer(t, "v9.9.9", []byte("evil"), release.Digest([]byte("good"))+"  "+name+"\n", "")
-	defer srv.Close()
-	exe := fakeExe(t)
-	r := runUpdate(t, exe, srv.URL+"/dl", "--json")
-	if r.Code != 1 || r.JSON["error"].(map[string]any)["code"] != "UPDATE_FAILED" {
-		t.Fatalf("bad checksum: %+v", r)
+	want := release.Digest([]byte("good"))
+	got, err := wantedDigest("https://x/dl", want+"  "+name+"\n", name)
+	if got != want || err != nil {
+		t.Errorf("listed: %q %v", got, err)
 	}
-	if got, _ := os.ReadFile(exe); string(got) != "old binary" {
-		t.Fatal("a bad checksum must not install")
-	}
-
-	missing := releaseServer(t, "v9.9.9", []byte("x"), "abcd  whisk_plan9_mips\n", "")
-	defer missing.Close()
-	r = runUpdate(t, exe, missing.URL+"/dl", "--json")
-	if r.Code != 1 || r.JSON["error"].(map[string]any)["code"] != "UPDATE_FAILED" {
-		t.Fatalf("missing asset: %+v", r)
+	got, err = wantedDigest("https://x/dl", "abcd  whisk_plan9_mips\n", name)
+	if got != "" || err == nil || err.Code != "UPDATE_FAILED" || err.Message != "SHA256SUMS at https://x/dl has no entry for "+name+"." || err.Details["asset"] != name {
+		t.Errorf("missing: %q %+v", got, err)
 	}
 }
 
-func TestUpdateVerifiesTheSignatureWhenTheBuildHasAKey(t *testing.T) {
-	kp, err := release.GenerateKey()
-	must(t, err)
-	old := ReleasePublicKey
-	ReleasePublicKey = kp.Public
-	defer func() { ReleasePublicKey = old }()
+func TestDigestMismatch(t *testing.T) {
+	good := release.Digest([]byte("good"))
+	if err := digestMismatch("whisk_linux_amd64", good, []byte("good")); err != nil {
+		t.Errorf("matching: %+v", err)
+	}
+	err := digestMismatch("whisk_linux_amd64", good, []byte("evil"))
+	if err == nil || err.Code != "UPDATE_FAILED" || err.Message != "The downloaded whisk_linux_amd64 does not match SHA256SUMS." ||
+		err.Details["want"] != good || err.Details["got"] != release.Digest([]byte("evil")) {
+		t.Errorf("mismatch: %+v", err)
+	}
+}
 
-	binary := []byte("signed binary")
-	name := release.AssetName(runtime.GOOS, runtime.GOARCH)
-	oldReleased := Released
-	Released = "1700000000"
-	defer func() { Released = oldReleased }()
-	stamped := func(version string, at int64) string {
-		return release.Digest(binary) + "  " + name + "\n" + release.StampLine(release.Stamp{Version: version, Released: at}) + "\n"
+func TestSignatureRefusal(t *testing.T) {
+	cases := []struct {
+		name  string
+		found bool
+		err   error
+		code  string
+		text  string
+	}{
+		{"verified", true, nil, "", ""},
+		{"no signature served", false, nil, "UPDATE_FAILED", "The platform serves no SHA256SUMS.sig, and this build requires a signed release."},
+		{"no signature, whatever else", false, errors.New("x"), "UPDATE_FAILED", "The platform serves no SHA256SUMS.sig, and this build requires a signed release."},
+		{"wrong key", true, errors.New("bad signature"), "UPDATE_FAILED", "The release is not signed by the keys this build trusts: bad signature"},
 	}
-	sums := stamped("v9.9.9", 1700000100)
-	sig, err := release.Sign(kp.Private, []byte(sums))
-	must(t, err)
+	for _, c := range cases {
+		got := signatureRefusal("https://x/dl", c.found, c.err)
+		if (got == nil) != (c.code == "") || (got != nil && (got.Code != c.code || got.Message != c.text || got.Details["url"] != "https://x/dl/SHA256SUMS.sig")) {
+			t.Errorf("%s: got %+v", c.name, got)
+		}
+	}
+	for _, c := range []struct {
+		prior error
+		key   string
+		want  bool
+	}{{nil, "key", true}, {nil, "", false}, {errors.New("x"), "key", false}, {errors.New("x"), "", false}} {
+		if got := needsMLDSA(c.prior, c.key); got != c.want {
+			t.Errorf("needsMLDSA(%v, %q) = %v", c.prior, c.key, got)
+		}
+	}
+}
 
-	good := releaseServer(t, "v9.9.9", binary, sums, sig)
-	defer good.Close()
-	exe := fakeExe(t)
-	r := runUpdate(t, exe, good.URL+"/dl", "--json")
-	if r.Code != 0 || r.JSON["updated"] != true || r.JSON["signature_verified"] != true {
-		t.Fatalf("signed update: %+v", r)
+func TestStampRefusal(t *testing.T) {
+	stamp := release.Stamp{Version: "v9.9.1", Released: 1690000000}
+	cases := []struct {
+		name         string
+		released     int64
+		signed       bool
+		stamp        release.Stamp
+		stamped      bool
+		force        bool
+		code, detail string
+	}{
+		{"signed and stamped, newer", 1700000000, true, release.Stamp{Version: "v9.9.9", Released: 1700000100}, true, false, "", ""},
+		{"signed and unstamped", 1700000000, true, release.Stamp{}, false, false, "UPDATE_FAILED", "url"},
+		{"signed and unstamped, forced", 1700000000, true, release.Stamp{}, false, true, "UPDATE_FAILED", "url"},
+		{"unsigned and unstamped", 1700000000, false, release.Stamp{}, false, false, "", ""},
+		{"stamped older", 1700000000, true, stamp, true, false, "UPDATE_FAILED", "served"},
+		{"stamped older, forced", 1700000000, true, stamp, true, true, "", ""},
+		{"stamped older, this build has no release time", 0, true, stamp, true, false, "", ""},
 	}
+	for _, c := range cases {
+		got := stampRefusal("https://x/dl", release.CheckStamp(c.released, c.signed, c.stamp, c.stamped, c.force), c.stamp, "v9.9.9")
+		if (got == nil) != (c.code == "") || (got != nil && (got.Code != c.code || got.Details[c.detail] == nil)) {
+			t.Errorf("%s: got %+v", c.name, got)
+		}
+	}
+	older := stampRefusal("https://x/dl", release.RefuseOlder, stamp, "v9.9.9")
+	if older.Message != "The platform serves whisk v9.9.1, built before this one (v9.9.9); installing it would go back to an older version." || older.Fix != "Keep this version. If you mean to go back, run whisk update --force." {
+		t.Errorf("older = %+v", older)
+	}
+	if got := namedVersion("v9.9.12", stamp, true); got != "v9.9.1" {
+		t.Errorf("a stamp names the version: %q", got)
+	}
+	if got := namedVersion("v9.9.12", release.Stamp{}, false); got != "v9.9.12" {
+		t.Errorf("no stamp keeps the served version: %q", got)
+	}
+}
 
-	other, err := release.GenerateKey()
-	must(t, err)
-	wrongSig, _ := release.Sign(other.Private, []byte(sums))
-	bad := releaseServer(t, "v9.9.10", binary, sums, wrongSig)
-	defer bad.Close()
-	r = runUpdate(t, exe, bad.URL+"/dl", "--json")
-	if r.Code != 1 || r.JSON["error"].(map[string]any)["code"] != "UPDATE_FAILED" {
-		t.Fatalf("wrong key: %+v", r)
+func TestReleaseFetchError(t *testing.T) {
+	const url = "https://whisk.run/dl/whisk_linux_amd64"
+	cases := []struct {
+		name    string
+		status  int
+		readErr error
+		code    string
+		exit    int
+	}{
+		{"served whole", 200, nil, "", 0},
+		{"not found", 404, nil, "NOT_FOUND", 0},
+		{"server error", 500, nil, "UPDATE_FAILED", 0},
+		{"redirect left unfollowed", 302, nil, "UPDATE_FAILED", 0},
+		{"cut off", 200, io.ErrUnexpectedEOF, "PLATFORM_UNAVAILABLE", 0},
+		{"not found beats a read error", 404, io.ErrUnexpectedEOF, "NOT_FOUND", 0},
 	}
-
-	unsigned := releaseServer(t, "v9.9.11", binary, sums, "")
-	defer unsigned.Close()
-	r = runUpdate(t, exe, unsigned.URL+"/dl", "--json")
-	if r.Code != 1 || r.JSON["error"].(map[string]any)["code"] != "UPDATE_FAILED" {
-		t.Fatalf("unsigned release with a keyed build: %+v", r)
+	for _, c := range cases {
+		got := releaseFetchError(url, c.status, c.readErr)
+		if (got == nil) != (c.code == "") || (got != nil && (got.Code != c.code || got.Details["url"] != url)) {
+			t.Errorf("%s: got %+v", c.name, got)
+		}
 	}
-
-	olderSums := stamped("v9.9.1", 1690000000)
-	olderSig, _ := release.Sign(kp.Private, []byte(olderSums))
-	older := releaseServer(t, "v9.9.12", binary, olderSums, olderSig)
-	defer older.Close()
-	must(t, os.WriteFile(exe, []byte("old binary"), 0o755))
-	r = runUpdate(t, exe, older.URL+"/dl", "--json")
-	if r.Code != 1 || r.JSON["error"].(map[string]any)["code"] != "UPDATE_FAILED" {
-		t.Fatalf("older release: %+v", r)
+	if got := releaseFetchError(url, 500, nil); got.Details["status"] != 500 || got.Message != url+" answered HTTP 500." {
+		t.Errorf("500 = %+v", got)
 	}
-	if got, _ := os.ReadFile(exe); string(got) != "old binary" {
-		t.Fatal("an older release must not install")
+	if got := releaseFetchError(url, 200, io.ErrUnexpectedEOF); output.ExitCode(got) != output.ExitUnavailable {
+		t.Errorf("a cut-off download exits %d, want %d", output.ExitCode(got), output.ExitUnavailable)
 	}
-	r = runUpdate(t, exe, older.URL+"/dl", "--force", "--json")
-	if r.Code != 0 || r.JSON["updated"] != true || r.JSON["latest"] != "v9.9.1" {
-		t.Fatalf("older release with --force, named by its signed stamp: %+v", r)
+	for status, want := range map[int]bool{200: true, 404: false, 500: false, 204: false} {
+		if releaseBodyWanted(status) != want {
+			t.Errorf("releaseBodyWanted(%d) = %v", status, !want)
+		}
 	}
-
-	bare := release.Digest(binary) + "  " + name + "\n"
-	bareSig, _ := release.Sign(kp.Private, []byte(bare))
-	unstamped := releaseServer(t, "v9.9.13", binary, bare, bareSig)
-	defer unstamped.Close()
-	r = runUpdate(t, exe, unstamped.URL+"/dl", "--force", "--json")
-	if r.Code != 1 || r.JSON["error"].(map[string]any)["code"] != "UPDATE_FAILED" {
-		t.Fatalf("unstamped signed release: %+v", r)
+	if insecureRelease(url, true) != nil || insecureRelease("http://example.com/dl", false) == nil || insecureRelease("http://example.com/dl", false).Details["url"] != "http://example.com/dl" {
+		t.Error("insecureRelease")
+	}
+	if got := releaseUnreachable(url, errors.New("refused")); got.Code != "PLATFORM_UNAVAILABLE" || got.Message != "The release could not be fetched from "+url+": refused" {
+		t.Errorf("unreachable = %+v", got)
 	}
 }
 
@@ -229,24 +271,4 @@ func withoutReleaseKey(t *testing.T) {
 	old := ReleasePublicKey
 	ReleasePublicKey = ""
 	t.Cleanup(func() { ReleasePublicKey = old })
-}
-
-func TestUpdateLeavesASourceBuildAlone(t *testing.T) {
-	withoutReleaseKey(t)
-	binary := []byte("new binary bytes")
-	name := release.AssetName(runtime.GOOS, runtime.GOARCH)
-	srv := releaseServer(t, "v9.9.9", binary, release.Digest(binary)+"  "+name+"\n", "")
-	defer srv.Close()
-	exe := fakeExe(t)
-
-	r := runUpdateBuild(t, true, exe, srv.URL+"/dl", "--json")
-	if r.Code == 0 || !bytes.Contains([]byte(r.Stdout+r.Stderr), []byte("UPDATE_FAILED")) || !bytes.Contains([]byte(r.Stdout+r.Stderr), []byte("make cli")) {
-		t.Fatalf("update of a source build: %+v", r)
-	}
-	if got, _ := os.ReadFile(exe); string(got) != "old binary" {
-		t.Fatalf("a source build was replaced: %q", got)
-	}
-	if r := runUpdateBuild(t, true, exe, srv.URL+"/dl", "--check", "--json"); r.Code != 0 || r.JSON["available"] != true {
-		t.Fatalf("--check on a source build: %+v", r)
-	}
 }

@@ -13,39 +13,6 @@ import (
 	"github.com/whisk-run/cli/internal/output"
 )
 
-func agentTokenCmd(s *session) *cobra.Command {
-	root := &cobra.Command{Use: "agent-token", Short: "Agent tokens for CI or a second agent"}
-	var label string
-	var scopes []string
-	create := &cobra.Command{
-		Use:   "create --label \"claude on laptop\" [--scopes deploy,logs:read,secrets:declare]",
-		Short: "Mint an agent token acting for you; its value is shown once",
-		Args:  cobra.NoArgs,
-		RunE: func(cmd *cobra.Command, args []string) error {
-			if strings.TrimSpace(label) == "" {
-				return output.New("INVALID_REQUEST", "An agent token needs a label.", `Pass --label with what it is for, for example --label "github actions".`, nil)
-			}
-			client, org, err := s.orgClient()
-			if err != nil {
-				return err
-			}
-			t, err := client.CreateAgentToken(s.ctx, org, label, scopes)
-			if err != nil {
-				return wrap(err)
-			}
-			s.printer.Result(map[string]any{"org": org, "token": t.Token, "value": t.Value}, func(w io.Writer) {
-				fmt.Fprintf(w, "Agent token %s (%s), shown once:\n%s\n", t.Token.ID, t.Token.Label, t.Value)
-				fmt.Fprintf(w, "Scopes: %s. Set it as WHISK_TOKEN where the agent runs; revoke it with whisk tokens revoke %s.\n", strings.Join(t.Token.Scopes, ", "), t.Token.ID)
-			})
-			return nil
-		},
-	}
-	create.Flags().StringVar(&label, "label", "", "what the token is for")
-	create.Flags().StringSliceVar(&scopes, "scopes", nil, "grant scopes from deploy, logs:read, secrets:declare; all three when omitted")
-	root.AddCommand(create)
-	return root
-}
-
 func tokensCmd(s *session) *cobra.Command {
 	tokens := &cobra.Command{Use: "tokens", Short: "The org's agent and deploy tokens"}
 
@@ -98,4 +65,18 @@ func tokensCmd(s *session) *cobra.Command {
 
 	tokens.AddCommand(list, revoke)
 	return tokens
+}
+
+func tokenLabelProblem(label string) *output.Error {
+	if strings.TrimSpace(label) != "" {
+		return nil
+	}
+	return output.New("INVALID_REQUEST", "An agent token needs a label.", `Pass --label with what it is for, for example --label "github actions".`, nil)
+}
+
+func agentTokenLines(id, label, value string, scopes []string) []string {
+	return []string{
+		fmt.Sprintf("Agent token %s (%s), shown once:\n%s", id, label, value),
+		fmt.Sprintf("Scopes: %s. Set it as WHISK_TOKEN where the agent runs; revoke it with whisk tokens revoke %s.", strings.Join(scopes, ", "), id),
+	}
 }

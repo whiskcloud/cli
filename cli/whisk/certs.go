@@ -7,39 +7,27 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+
+	"github.com/samber/lo"
 )
 
 func platformStore(goos string) bool {
 	return goos == "windows" || goos == "darwin" || goos == "ios"
 }
 
-func extraRoots(goos string, getenv func(string) string, system func() (*x509.CertPool, error),
-	readFile func(string) ([]byte, error), readDir func(string) ([]os.DirEntry, error)) *x509.CertPool {
-	file, dirs := getenv("SSL_CERT_FILE"), getenv("SSL_CERT_DIR")
+func extraRootSources(goos, file, dirs string) (bool, []string, []string) {
 	if !platformStore(goos) || (file == "" && dirs == "") {
-		return nil
+		return false, nil, nil
 	}
-	pool, err := system()
-	if err != nil || pool == nil {
-		return nil
-	}
-	add := func(path string) {
-		if pem, err := readFile(path); err == nil {
-			pool.AppendCertsFromPEM(pem)
-		}
-	}
-	if file != "" {
-		add(file)
-	}
-	for _, dir := range filepath.SplitList(dirs) {
-		entries, _ := readDir(dir)
-		for _, e := range entries {
-			if !e.IsDir() {
-				add(filepath.Join(dir, e.Name()))
-			}
-		}
-	}
-	return pool
+	return true, lo.Compact([]string{file}), lo.Compact(filepath.SplitList(dirs))
+}
+
+func certFilesIn(dir string, entries []os.DirEntry) []string {
+	return lo.FilterMap(entries, func(e os.DirEntry, _ int) (string, bool) { return filepath.Join(dir, e.Name()), !e.IsDir() })
+}
+
+func poolUsable(pool *x509.CertPool, err error) bool {
+	return err == nil && pool != nil
 }
 
 func TrustSystemStoreToo() {

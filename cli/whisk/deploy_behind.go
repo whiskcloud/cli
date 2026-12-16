@@ -3,10 +3,10 @@ package whisk
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 
-	"github.com/whisk-run/cli/internal/gitcmd"
 	"github.com/whisk-run/cli/internal/output"
 )
 
@@ -86,77 +86,75 @@ func parseLeftRight(out string) (left, right int, ok bool) {
 	return l, r, err1 == nil && err2 == nil
 }
 
-func (s *session) catchUp(secret, gitURL string, plan pushPlan, current string, refused *output.Error) (string, error) {
-	b := behind{Branch: plan.Dst, Src: plan.Src, Reason: "fetch_failed"}
-	if lines, ok := refused.Details["git"].([]string); ok {
-		b.Git = lines
+type catchUpFacts struct {
+	Current, Src string
+	Ahead        int
+	Unshared     int
+	UnsharedOK   bool
+}
+
+func catchUpBlock(f catchUpFacts) (string, bool) {
+	switch {
+	case !checkedOut(f.Current, f.Src):
+		return "not_checked_out", true
+	case !f.UnsharedOK || f.Unshared < f.Ahead:
+		return "shared", true
 	}
-	env, cargs, err := gitcmd.Credential(secret, gitURL)
-	if err != nil {
-		return "", pushBehind(b)
+	return "", false
+}
+
+func checkedOut(current, src string) bool {
+	return current != "" && src == current
+}
+
+func refusedGit(refused *output.Error) []string {
+	lines, _ := refused.Details["git"].([]string)
+	return lines
+}
+
+func withReason(b behind, reason string) behind {
+	return behind{Branch: b.Branch, Src: b.Src, Reason: reason, Remote: b.Remote, Behind: b.Behind, Ahead: b.Ahead, Conflicts: b.Conflicts, Git: b.Git}
+}
+
+func withGit(b behind, git []string) behind {
+	return behind{Branch: b.Branch, Src: b.Src, Reason: b.Reason, Remote: b.Remote, Behind: b.Behind, Ahead: b.Ahead, Conflicts: b.Conflicts, Git: git}
+}
+
+func withCounts(b behind, remoteOK bool, remote, counts string) behind {
+	l, r, ok := parseLeftRight(counts)
+	out := behind{Branch: b.Branch, Src: b.Src, Reason: b.Reason, Conflicts: b.Conflicts, Git: b.Git}
+	if remoteOK {
+		out.Remote = remote
 	}
-	tracking := "refs/remotes/whisk/" + plan.Dst
-	s.printer.Progress("%s on Whisk has commits this copy does not have; fetching them.", plan.Dst)
-	fetched, err := s.gitRun(env, gitcmd.Networked(cargs, "fetch", "--quiet", "whisk", "+refs/heads/"+plan.Dst+":"+tracking)...)
-	if err != nil {
-		return "", err
+	if ok {
+		out.Behind, out.Ahead = l, r
 	}
-	if !fetched.OK() {
-		b.Git = gitcmd.LastLines(fetched.Stderr, 10)
-		return "", pushBehind(b)
+	return out
+}
+
+func unsharedCount(out string, ok bool) (int, bool) {
+	n, err := strconv.Atoi(out)
+	return n, ok && err == nil
+}
+
+func rebaseFailure(b behind, diffOK bool, conflicted string, rebaseOut []string) behind {
+	if diffOK && conflicted != "" {
+		return behind{Branch: b.Branch, Src: b.Src, Reason: "conflict", Remote: b.Remote, Behind: b.Behind, Ahead: b.Ahead, Conflicts: strings.Split(conflicted, "\n"), Git: b.Git}
 	}
-	if res, err := s.gitRun(nil, "rev-parse", "--verify", "--quiet", tracking); err != nil {
-		return "", err
-	} else if res.OK() {
-		b.Remote = res.Out()
-	}
-	if res, err := s.gitRun(nil, "rev-list", "--left-right", "--count", tracking+"..."+plan.Src); err != nil {
-		return "", err
-	} else if l, r, ok := parseLeftRight(res.Out()); ok {
-		b.Behind, b.Ahead = l, r
-	}
-	if current == "" || plan.Src != current {
-		b.Reason = "not_checked_out"
-		return "", pushBehind(b)
-	}
-	unshared, err := s.gitRun(nil, "rev-list", "--count", plan.Src, "--not", "--remotes")
-	if err != nil {
-		return "", err
-	}
-	if n, err := strconv.Atoi(unshared.Out()); !unshared.OK() || err != nil || n < b.Ahead {
-		b.Reason = "shared"
-		return "", pushBehind(b)
-	}
-	quiet := []string{"GIT_EDITOR=true"}
-	rebased, err := s.gitRun(quiet, append(s.identityArgs(), "rebase", "--quiet", tracking)...)
-	if err != nil {
-		return "", err
-	}
-	if !rebased.OK() {
-		b.Reason = "rebase_failed"
-		if res, err := s.gitRun(nil, "diff", "--name-only", "--diff-filter=U"); err == nil && res.OK() && res.Out() != "" {
-			b.Reason, b.Conflicts = "conflict", strings.Split(res.Out(), "\n")
-		}
-		if _, err := s.gitRun(quiet, "rebase", "--abort"); err != nil {
-			return "", err
-		}
-		if b.Reason == "rebase_failed" {
-			b.Git = gitcmd.LastLines(rebased.Stderr+rebased.Stdout, 10)
-		}
-		return "", pushBehind(b)
-	}
-	head, err := s.gitRun(nil, "rev-parse", "--verify", "--quiet", "HEAD")
-	if err != nil {
-		return "", err
-	}
-	if !head.OK() {
-		return "", gitFailed("git rev-parse HEAD", head)
-	}
-	s.caughtUp = map[string]any{"branch": plan.Dst, "remote_commit": b.Remote, "behind": b.Behind, "rebased": b.Ahead, "commit_sha": head.Out()}
+	return behind{Branch: b.Branch, Src: b.Src, Reason: "rebase_failed", Remote: b.Remote, Behind: b.Behind, Ahead: b.Ahead, Git: rebaseOut}
+}
+
+func rebaseArgs(identity []string, tracking string) []string {
+	return slices.Concat(identity, []string{"rebase", "--quiet", tracking})
+}
+
+func caughtUpOf(branch string, b behind, head string) map[string]any {
+	return map[string]any{"branch": branch, "remote_commit": b.Remote, "behind": b.Behind, "rebased": b.Ahead, "commit_sha": head}
+}
+
+func caughtUpNote(branch string, b behind, head string) string {
 	if b.Ahead == 0 {
-		s.printer.Progress("%s on Whisk had %d new commit(s) from someone else; this copy had none of its own and now matches it, at %s.", plan.Dst, b.Behind, short(head.Out()))
-	} else {
-		s.printer.Progress("%s on Whisk had %d new commit(s) from someone else; rebased this copy's %d commit(s) onto them, now %s.", plan.Dst, b.Behind, b.Ahead, short(head.Out()))
+		return fmt.Sprintf("%s on Whisk had %d new commit(s) from someone else; this copy had none of its own and now matches it, at %s.", branch, b.Behind, short(head))
 	}
-	return head.Out(), nil
+	return fmt.Sprintf("%s on Whisk had %d new commit(s) from someone else; rebased this copy's %d commit(s) onto them, now %s.", branch, b.Behind, b.Ahead, short(head))
 }

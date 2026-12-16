@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/samber/lo"
 	"github.com/spf13/cobra"
 
 	"github.com/whisk-run/cli/internal/api"
@@ -20,138 +21,6 @@ import (
 	"github.com/whisk-run/cli/internal/safefile"
 	"github.com/whisk-run/contract/endpoints"
 )
-
-func cloneCmd(s *session) *cobra.Command {
-	return &cobra.Command{
-		Use:   "clone <org>/<app> [directory]",
-		Short: "Copy an app's code from Whisk into a new directory, ready for git pull and whisk deploy",
-		Long: `Clones the app's repository into the directory (default: the app's slug) with the remote named
-"whisk", binds the directory to the app, and makes plain git pull, fetch and push work there by
-pointing git's credential helper for the git host at whisk git-credential. The token stays in the
-credential store; nothing secret is written to .git/config.`,
-		Args: cobra.RangeArgs(1, 2),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			org, app, err := config.ParseRef(args[0])
-			if err != nil {
-				return output.New("INVALID_REQUEST", err.Error(), "Pass <org>/<app>, for example acme/crm.", nil)
-			}
-			dir := app
-			if len(args) == 2 {
-				dir = args[1]
-			}
-			return runClone(s, org, app, dir)
-		},
-	}
-}
-
-func runClone(s *session, org, app, dir string) error {
-	client, cred, err := s.client()
-	if err != nil {
-		return err
-	}
-	a, err := api.Call(s.ctx, client, endpoints.GetApp, org, app)
-	if err != nil {
-		return wrap(err)
-	}
-	if a.GitURL == "" {
-		return output.New("PLATFORM_UNAVAILABLE", fmt.Sprintf("The platform returned no repository URL for %s/%s.", org, app), "The app's repository is not ready yet; retry in a moment. whisk apps info shows git_url once it exists.", nil)
-	}
-	target := dir
-	if !filepath.IsAbs(target) {
-		target = filepath.Join(s.env.Dir, target)
-	}
-	if !emptyOrMissing(target) {
-		return output.New("INVALID_REQUEST", fmt.Sprintf("%s already exists and is not empty.", dir), "Pass a directory that does not exist yet, for example whisk clone "+org+"/"+app+" "+app+"-2.", map[string]any{"dir": dir})
-	}
-	exe, err := s.executable()
-	if err != nil {
-		return err
-	}
-	s.printer.Progress("Cloning %s/%s into %s.", org, app, dir)
-	secret, err := s.gitSecret(client, cred)
-	if err != nil {
-		return err
-	}
-	env, cargs, err := gitcmd.Credential(secret, a.GitURL)
-	if err != nil {
-		return output.New("PLATFORM_UNAVAILABLE", err.Error()+".", "Check WHISK_API points at the Whisk platform you meant, then retry.", map[string]any{"git_url": a.GitURL})
-	}
-	args := gitcmd.Networked(cargs, "clone", "--quiet", "--origin", "whisk", "--", a.GitURL, target)
-	res, schannel, err := s.cloneTried(env, args, target, a.GitURL)
-	if err != nil {
-		return err
-	}
-	if !res.OK() {
-		_ = os.RemoveAll(target)
-		return cloneFailed(res, gitHost(a.GitURL), s.goos(), schannel)
-	}
-	for _, c := range cloneConfig(gitOrigin(a.GitURL), exe, schannel) {
-		r, err := s.git.Run(s.ctx, target, nil, append([]string{"config", "--local"}, c...)...)
-		if err != nil {
-			return fmt.Errorf("git config: %v", err)
-		}
-		if !r.OK() {
-			return gitFailed("git config", r)
-		}
-	}
-	s.setupGitHelper(a.GitURL)
-	if err := s.bindClone(target, org, app, a.Fork != nil); err != nil {
-		return err
-	}
-	sha := ""
-	if r, err := s.git.Run(s.ctx, target, nil, "rev-parse", "--verify", "--quiet", "HEAD"); err == nil && r.OK() {
-		sha = r.Out()
-	}
-	s.printer.Result(map[string]any{"org": org, "app": app, "dir": target, "git_url": a.GitURL, "commit_sha": sha}, func(w io.Writer) {
-		if sha == "" {
-			fmt.Fprintf(w, "Cloned %s/%s into %s. The app has no code yet; add some and run whisk deploy.\n", org, app, dir)
-			return
-		}
-		fmt.Fprintf(w, "Cloned %s/%s into %s at %s. git pull and git push work there; whisk deploy puts changes live.\n", org, app, dir, short(sha))
-	})
-	return nil
-}
-
-func (s *session) cloneTried(env, args []string, target, gitURL string) (gitcmd.Result, bool, error) {
-	res, err := s.gitRun(env, args...)
-	if err != nil {
-		return res, false, err
-	}
-	var pre []string
-	if !res.OK() && s.goos() == "windows" && gitcmd.Failure(res.Stderr, gitcmd.PushUnknown) == "tls" {
-		s.printer.Progress("git's OpenSSL does not trust %s; retrying with the Windows certificate store.", gitHost(gitURL))
-		_ = os.RemoveAll(target)
-		pre = gitcmd.SchannelArgs
-		if res, err = s.gitRun(env, append(append([]string{}, pre...), args...)...); err != nil {
-			return res, true, err
-		}
-	}
-	schannel := pre != nil
-	if res.OK() {
-		return res, schannel, nil
-	}
-	retry, why := cloneRetry(res.Stderr)
-	if retry == nil {
-		return res, schannel, nil
-	}
-	s.printer.Progress("%s Retrying once.", why)
-	_ = os.RemoveAll(target)
-	res, err = s.gitRun(env, append(append(append([]string{}, pre...), retry...), args...)...)
-	return res, schannel, err
-}
-
-func (s *session) bindClone(target, org, app string, fork bool) error {
-	if _, ok, _ := config.LoadBinding(target); ok {
-		return nil
-	}
-	if err := config.SaveBinding(target, config.Binding{Org: org, App: app, API: s.cfg.API}); err != nil {
-		return err
-	}
-	if !fork {
-		return nil
-	}
-	return excludeBinding(target)
-}
 
 const excludePath = ".git/info/exclude"
 
@@ -253,37 +122,6 @@ func cloneRetry(stderr string) ([]string, string) {
 	return nil, ""
 }
 
-func gitCredentialCmd(s *session) *cobra.Command {
-	return &cobra.Command{
-		Use:    "git-credential <get|store|erase>",
-		Short:  "Answer git's credential requests for the Whisk git host with the stored token",
-		Hidden: true,
-		Args:   cobra.ExactArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			if args[0] != "get" {
-				_, _ = io.Copy(io.Discard, s.env.Stdin)
-				return nil
-			}
-			req := parseCredentialRequest(s.env.Stdin)
-			if p := req["protocol"]; p != "" && p != "https" {
-				return nil
-			}
-			client, cred, err := s.client()
-			var secret string
-			if err == nil {
-				secret, err = s.gitSecret(client, cred)
-			}
-			if err != nil {
-				fmt.Fprint(s.env.Stderr, credentialRefusal(err))
-				_, err = io.WriteString(s.env.Stdout, "quit=1\n")
-				return err
-			}
-			_, err = io.WriteString(s.env.Stdout, credentialAnswer(req, secret))
-			return err
-		},
-	}
-}
-
 func (s *session) gitSecret(client *api.Client, cred config.Credential) (string, error) {
 	if client.Key == nil {
 		return cred.Token, nil
@@ -326,9 +164,113 @@ func parseCredentialRequest(r io.Reader) map[string]string {
 	return req
 }
 
+func credentialForUs(req map[string]string) bool {
+	return req["protocol"] == "" || req["protocol"] == "https"
+}
+
 func credentialAnswer(req map[string]string, token string) string {
-	if p := req["protocol"]; p != "" && p != "https" {
+	if !credentialForUs(req) {
 		return ""
 	}
 	return "username=whisk\npassword=" + token + "\n"
+}
+
+func cloneCommand(run func(*cobra.Command, []string) error) *cobra.Command {
+	return &cobra.Command{
+		Use:   "clone <org>/<app> [directory]",
+		Short: "Copy an app's code from Whisk into a new directory, ready for git pull and whisk deploy",
+		Long: `Clones the app's repository into the directory (default: the app's slug) with the remote named
+"whisk", binds the directory to the app, and makes plain git pull, fetch and push work there by
+pointing git's credential helper for the git host at whisk git-credential. The token stays in the
+credential store; nothing secret is written to .git/config.`,
+		Args: cobra.RangeArgs(1, 2),
+		RunE: run,
+	}
+}
+
+func gitCredentialCommand(run func(*cobra.Command, []string) error) *cobra.Command {
+	return &cobra.Command{
+		Use:    "git-credential <get|store|erase>",
+		Short:  "Answer git's credential requests for the Whisk git host with the stored token",
+		Hidden: true,
+		Args:   cobra.ExactArgs(1),
+		RunE:   run,
+	}
+}
+
+func cloneRef(args []string) (string, string, string, *output.Error) {
+	org, app, err := config.ParseRef(args[0])
+	if err != nil {
+		return "", "", "", output.New("INVALID_REQUEST", err.Error(), "Pass <org>/<app>, for example acme/crm.", nil)
+	}
+	return org, app, lo.TernaryF(len(args) == 2, func() string { return args[1] }, func() string { return app }), nil
+}
+
+func repoMissing(gitURL, org, app string) *output.Error {
+	if gitURL != "" {
+		return nil
+	}
+	return output.New("PLATFORM_UNAVAILABLE", fmt.Sprintf("The platform returned no repository URL for %s/%s.", org, app), "The app's repository is not ready yet; retry in a moment. whisk apps info shows git_url once it exists.", nil)
+}
+
+func cloneTarget(workDir, dir string) string {
+	return lo.Ternary(filepath.IsAbs(dir), dir, filepath.Join(workDir, dir))
+}
+
+func dirInUse(free bool, dir, org, app string) *output.Error {
+	if free {
+		return nil
+	}
+	return output.New("INVALID_REQUEST", fmt.Sprintf("%s already exists and is not empty.", dir), "Pass a directory that does not exist yet, for example whisk clone "+org+"/"+app+" "+app+"-2.", map[string]any{"dir": dir})
+}
+
+func credentialsRefused(err error, gitURL string) error {
+	return output.New("PLATFORM_UNAVAILABLE", err.Error()+".", "Check WHISK_API points at the Whisk platform you meant, then retry.", map[string]any{"git_url": gitURL})
+}
+
+func bindClonePlan(alreadyBound, fork bool) (bool, bool) {
+	return !alreadyBound, !alreadyBound && fork
+}
+
+func headSha(res gitcmd.Result, err error) string {
+	return lo.Ternary(err == nil && res.OK(), res.Out(), "")
+}
+
+func cloneSummary(org, app, dir, sha string) string {
+	if sha == "" {
+		return fmt.Sprintf("Cloned %s/%s into %s. The app has no code yet; add some and run whisk deploy.", org, app, dir)
+	}
+	return fmt.Sprintf("Cloned %s/%s into %s at %s. git pull and git push work there; whisk deploy puts changes live.", org, app, dir, short(sha))
+}
+
+type cloneState struct {
+	Schannel bool
+	Retried  bool
+}
+
+type cloneAction struct {
+	Again bool
+	Extra []string
+	Say   string
+}
+
+func nextCloneStep(res gitcmd.Result, goos, host string, st cloneState) (cloneState, cloneAction) {
+	extra, why := cloneRetry(res.Stderr)
+	switch {
+	case res.OK():
+		return st, cloneAction{}
+	case !st.Schannel && !st.Retried && goos == "windows" && gitcmd.Failure(res.Stderr, gitcmd.PushUnknown) == "tls":
+		return cloneState{Schannel: true}, cloneAction{Again: true, Say: fmt.Sprintf("git's OpenSSL does not trust %s; retrying with the Windows certificate store.", host)}
+	case !st.Retried && extra != nil:
+		return cloneState{Schannel: st.Schannel, Retried: true}, cloneAction{Again: true, Extra: extra, Say: why + " Retrying once."}
+	}
+	return st, cloneAction{}
+}
+
+func cloneArgs(st cloneState, act cloneAction, args []string) []string {
+	return slices.Concat(lo.Ternary(st.Schannel, gitcmd.SchannelArgs, nil), act.Extra, args)
+}
+
+func localConfigArgs(c []string) []string {
+	return slices.Concat([]string{"config", "--local"}, c)
 }

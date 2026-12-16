@@ -2,38 +2,17 @@ package whisk
 
 import (
 	"os"
-	"os/exec"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/whisk-run/contract/custom"
-)
 
-func forkCheckout(t *testing.T) (string, func(args ...string)) {
-	t.Helper()
-	if _, err := exec.LookPath("git"); err != nil {
-		t.Skip("git not installed")
-	}
-	dir := t.TempDir()
-	git := func(args ...string) {
-		t.Helper()
-		cmd := exec.Command("git", args...)
-		cmd.Dir = dir
-		cmd.Env = append(os.Environ(), "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1",
-			"GIT_AUTHOR_NAME=Whisk", "GIT_AUTHOR_EMAIL=noreply@whisk.run", "GIT_COMMITTER_NAME=Whisk", "GIT_COMMITTER_EMAIL=noreply@whisk.run")
-		if out, err := cmd.CombinedOutput(); err != nil {
-			t.Fatalf("git %v: %v\n%s", args, err, out)
-		}
-	}
-	git("init", "--quiet", "--initial-branch=main")
-	put(t, dir, "src/index.ts", "export {};\n")
-	git("add", "--all")
-	git("commit", "--quiet", "-m", "CRM release 3")
-	git("update-ref", "refs/remotes/whisk/upstream", "HEAD")
-	return dir, git
-}
+	"github.com/whisk-run/cli/doctor"
+	"github.com/whisk-run/cli/internal/output"
+)
 
 func put(t *testing.T, dir, p, content string) {
 	t.Helper()
@@ -42,90 +21,165 @@ func put(t *testing.T, dir, p, content string) {
 	must(t, os.WriteFile(full, []byte(content), 0o644))
 }
 
-func TestChanges(t *testing.T) {
-	if r := runCLI(t, t.TempDir(), nil, &memStore{}, "changes", "--json"); r.Code == 0 || !strings.Contains(r.Stdout, "does not follow one of Whisk's products") {
-		t.Fatalf("outside a fork: %+v", r)
-	}
-	dir, git := forkCheckout(t)
-	r := runCLI(t, dir, nil, &memStore{}, "changes")
-	if r.Code != 0 || !strings.Contains(r.Stdout, "This copy is CRM release 3 as Whisk made it, with no changes of its own.") {
-		t.Fatalf("a release as Whisk made it: %+v", r)
-	}
-
-	put(t, dir, "custom/server/warehouse.ts", "export default {};\n")
-	put(t, dir, "custom/server/test/warehouse.test.ts", "it('tells the warehouse', () => {});\n")
-	put(t, dir, "src/index.ts", "export const changed = true;\n")
-	git("add", "custom/server/warehouse.ts")
-	r = runCLI(t, dir, nil, &memStore{}, "changes", "--json")
-	if r.Code != 0 || r.JSON["release"] != "CRM release 3" || !reflect.DeepEqual(r.JSON["uncovered"], []any{"custom/server/test/warehouse.test.ts", "custom/server/warehouse.ts", "src/index.ts"}) {
-		t.Fatalf("files no record names: %+v", r)
-	}
-
-	r = runCLI(t, dir, nil, &memStore{}, "changes", "draft", "tell-the-warehouse", "--json")
-	if r.Code == 0 || !strings.Contains(r.Stdout, "--asked is not there") {
-		t.Fatalf("draft without --asked: %+v", r)
-	}
-	if _, err := os.Stat(filepath.Join(dir, "custom/changes")); !os.IsNotExist(err) {
-		t.Fatalf("a refused draft wrote: %v", err)
-	}
-	r = runCLI(t, dir, nil, &memStore{}, "changes", "draft", "tell-the-warehouse", "--asked", " When a deal is won, tell the warehouse. ")
-	if r.Code != 0 || !strings.Contains(r.Stdout, "Wrote custom/changes/tell-the-warehouse.yaml: tell-the-warehouse, naming 3 files and checked by custom/server/test/warehouse.test.ts.") {
-		t.Fatalf("draft: %+v", r)
-	}
-	src, err := os.ReadFile(filepath.Join(dir, "custom/changes/tell-the-warehouse.yaml"))
-	must(t, err)
-	want := "asked: When a deal is won, tell the warehouse.\ntouches:\n  - custom/server/test/warehouse.test.ts\n  - custom/server/warehouse.ts\n  - src/index.ts\nchecks:\n  - custom/server/test/warehouse.test.ts\n"
-	if string(src) != want {
-		t.Fatalf("record:\n%s\nwant:\n%s", src, want)
-	}
-	if c, ps := custom.ParseChange("tell-the-warehouse", src); len(ps) != 0 || c.Asked != "When a deal is won, tell the warehouse." || len(c.Touches) != 3 {
-		t.Fatalf("record read back: %+v %+v", c, ps)
-	}
-
-	put(t, dir, "custom/web/stock.tsx", "export default {};\n")
-	r = runCLI(t, dir, nil, &memStore{}, "changes", "draft", "tell-the-warehouse", "--json")
-	if r.Code != 0 || !reflect.DeepEqual(r.JSON["named"], []any{"custom/web/stock.tsx"}) {
-		t.Fatalf("a later file: %+v", r)
-	}
-	r = runCLI(t, dir, nil, &memStore{}, "changes", "--json")
-	changes, _ := r.JSON["changes"].([]any)
-	if r.Code != 0 || len(changes) != 1 || len(r.JSON["uncovered"].([]any)) != 0 {
-		t.Fatalf("listed: %+v", r)
-	}
-	if c := changes[0].(map[string]any); c["asked"] != "When a deal is won, tell the warehouse." || len(c["touches"].([]any)) != 4 {
-		t.Fatalf("listed change: %+v", c)
-	}
-	r = runCLI(t, dir, nil, &memStore{}, "changes")
-	if !strings.Contains(r.Stdout, "CRM release 3, with 1 change of the business's own:") || !strings.Contains(r.Stdout, "checked by custom/server/test/warehouse.test.ts") {
-		t.Fatalf("listed as text: %+v", r)
-	}
-
-	for _, tc := range []struct {
+func TestForkVerdict(t *testing.T) {
+	cases := []struct {
 		name string
-		args []string
-		says string
+		ch   doctor.Changes
+		want string
 	}{
-		{"a name that is not one", []string{"Tell_Warehouse"}, `Tell_Warehouse\" is not a name for a change.`},
-		{"a record of nothing", []string{"regions"}, "Nothing differs from CRM release 3 that no record names, so a record of regions would name nothing."},
-		{"a check that is not there", []string{"regions", "--check", "custom/server/test/regions.test.ts"}, "--check custom/server/test/regions.test.ts is not a file in this checkout."},
-		{"a check that is not a test", []string{"regions", "--check", "src/index.ts"}, "--check src/index.ts is not a test"},
-		{"a check that is a pattern", []string{"regions", "--check", "custom/**/*.test.ts"}, "is a pattern"},
-		{"asked at length", []string{"regions", "--asked", strings.Repeat("a", custom.AskedMax+1)}, "--asked is over 1000 characters."},
-	} {
-		r := runCLI(t, dir, nil, &memStore{}, append([]string{"changes", "draft", "--json"}, tc.args...)...)
-		if r.Code == 0 || !strings.Contains(r.Stdout, tc.says) {
-			t.Errorf("%s: %+v", tc.name, r)
+		{"not a fork", doctor.Changes{}, "does not follow one of Whisk's products"},
+		{"no release yet", doctor.Changes{Fork: &doctor.Fork{}}, "holds none of its product's releases yet"},
+		{"a fork", doctor.Changes{Fork: &doctor.Fork{Base: "abc", Release: "CRM release 3"}}, ""},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			e := forkVerdict(c.ch, "whisk changes")
+			if c.want == "" && e != nil || c.want != "" && (e == nil || e.Code != "INVALID_REQUEST" || !strings.Contains(e.Message, c.want)) {
+				t.Errorf("forkVerdict = %+v", e)
+			}
+		})
+	}
+}
+
+func TestDraftRequest(t *testing.T) {
+	cases := []struct {
+		name   string
+		draft  string
+		asked  string
+		checks []string
+		issues []string
+		says   string
+		want   string
+	}{
+		{"fine, asked is trimmed", "tell-the-warehouse", " When a deal is won, tell the warehouse. ", []string{"a.test.ts"}, []string{""}, "", "When a deal is won, tell the warehouse."},
+		{"a name that is not one", "Tell_Warehouse", "", nil, nil, `"Tell_Warehouse" is not a name for a change.`, ""},
+		{"asked at length", "regions", strings.Repeat("a", custom.AskedMax+1), nil, nil, "--asked is over 1000 characters.", ""},
+		{"asked at the limit", "regions", strings.Repeat("a", custom.AskedMax), nil, nil, "", strings.Repeat("a", custom.AskedMax)},
+		{"a check that is not there", "regions", "", []string{"ok.test.ts", "custom/server/test/regions.test.ts"}, []string{"", "is not a file in this checkout"}, "--check custom/server/test/regions.test.ts is not a file in this checkout.", ""},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			asked, e := draftRequest(c.draft, c.asked, c.checks, c.issues)
+			if c.says == "" && (e != nil || asked != c.want) || c.says != "" && (e == nil || e.Message != c.says) {
+				t.Errorf("draftRequest = %q, %+v", asked, e)
+			}
+		})
+	}
+}
+
+func TestCheckIssue(t *testing.T) {
+	cases := []struct {
+		path   string
+		isFile bool
+		want   string
+	}{
+		{"custom/server/test/warehouse.test.ts", true, ""},
+		{"custom/server/test/regions.test.ts", false, "is not a file in this checkout"},
+		{"src/index.ts", true, "is not a test: a check is a test the app's tests run, such as a *.test.ts file"},
+		{"custom/**/*.test.ts", true, custom.PathProblem("custom/**/*.test.ts", false)},
+		{"../x.test.ts", true, custom.PathProblem("../x.test.ts", false)},
+	}
+	for _, c := range cases {
+		if got := checkIssue(c.path, c.isFile); got != c.want || strings.Contains(c.path, "*") && !strings.Contains(got, "pattern") {
+			t.Errorf("checkIssue(%q, %v) = %q, want %q", c.path, c.isFile, got, c.want)
 		}
 	}
-	put(t, dir, "src/regions.ts", "export {};\n")
-	r = runCLI(t, dir, nil, &memStore{}, "changes", "draft", "regions", "--asked", "A region on every company.", "--json")
-	if r.Code == 0 || !strings.Contains(r.Stdout, "None of the files is a test") {
-		t.Fatalf("a draft with no test: %+v", r)
+}
+
+func TestPlanDraft(t *testing.T) {
+	uncovered := []string{"custom/server/test/warehouse.test.ts", "custom/server/warehouse.ts", "src/index.ts"}
+	existing := &custom.Change{Name: "tell-the-warehouse", Asked: "Tell it.", Touches: []string{"custom/server/warehouse.ts"}, Checks: []string{"custom/server/test/warehouse.test.ts"}}
+	cases := []struct {
+		name      string
+		draft     string
+		asked     string
+		checks    []string
+		existing  *custom.Change
+		uncovered []string
+		problems  []custom.Problem
+		says      string
+		wantFiles int
+	}{
+		{"a new record names every uncovered file", "tell-the-warehouse", "Tell it.", nil, nil, uncovered, nil, "", 3},
+		{"a later file is added to the record there", "tell-the-warehouse", "", nil, existing, []string{"custom/web/stock.tsx"}, nil, "", 2},
+		{"nothing to name", "regions", "Regions.", nil, nil, nil, nil, "Nothing differs from CRM release 3 that no record names, so a record of regions would name nothing.", 0},
+		{"asked is missing", "tell-the-warehouse", "", nil, nil, uncovered, nil, "A record says what the business asked for, and --asked is not there.", 0},
+		{"no tests among the files", "regions", "A region.", nil, nil, []string{"src/regions.ts"}, nil, "None of the files is a test, and a record names the tests that prove its change works.", 0},
+		{"an unreadable record", "regions", "", nil, nil, uncovered, []custom.Problem{{Message: "names nothing in touches"}},
+			"custom/changes/regions.yaml is there and cannot be read: it names nothing in touches.", 0},
+		{"an existing record needs nothing new", "tell-the-warehouse", "", nil, existing, nil, nil, "", 1},
 	}
-	put(t, dir, "custom/changes/regions.yaml", "asked: Regions.\n")
-	r = runCLI(t, dir, nil, &memStore{}, "changes", "draft", "regions", "--json")
-	if r.Code == 0 || !strings.Contains(r.Stdout, "custom/changes/regions.yaml is there and cannot be read: it names nothing in touches") {
-		t.Fatalf("a record that cannot be read: %+v", r)
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			got, e := planDraft(c.draft, c.asked, c.checks, c.existing, c.uncovered, c.problems, "CRM release 3")
+			if c.says != "" {
+				if e == nil || e.Code != "INVALID_REQUEST" || e.Message != c.says {
+					t.Fatalf("planDraft = %+v, %+v", got, e)
+				}
+				return
+			}
+			if e != nil || got.Name != c.draft || len(got.Touches) != c.wantFiles || len(got.Checks) == 0 {
+				t.Errorf("planDraft = %+v, %+v", got, e)
+			}
+		})
+	}
+}
+
+func TestDraftSummaryAndRecord(t *testing.T) {
+	c := custom.Change{Name: "tell-the-warehouse", Asked: "When a deal is won, tell the warehouse.",
+		Touches: []string{"custom/server/test/warehouse.test.ts", "custom/server/warehouse.ts", "src/index.ts"}, Checks: []string{"custom/server/test/warehouse.test.ts"}}
+	head := "Wrote custom/changes/tell-the-warehouse.yaml: tell-the-warehouse, naming 3 files and checked by custom/server/test/warehouse.test.ts."
+	if got := draftSummary("custom/changes/tell-the-warehouse.yaml", c, nil); !slices.Equal(got, []string{head}) {
+		t.Errorf("summary %q", got)
+	}
+	one := draftSummary("custom/changes/tell-the-warehouse.yaml", c, []string{"migrations/1.sql"})
+	two := draftSummary("custom/changes/tell-the-warehouse.yaml", c, []string{"migrations/1.sql", "migrations/2.sql"})
+	if len(one) != 2 || !strings.HasPrefix(one[1], "migrations/1.sql is Whisk's SQL") || !strings.HasPrefix(two[1], "migrations/1.sql and migrations/2.sql are Whisk's SQL") {
+		t.Errorf("sql lines %q %q", one, two)
+	}
+	if got := whiskSQLOf([]string{"src/a.ts", "migrations/1.sql"}); len(got) > 1 {
+		t.Errorf("whiskSQLOf %v", got)
+	}
+	src, err := recordYAML(c)
+	want := "asked: When a deal is won, tell the warehouse.\ntouches:\n  - custom/server/test/warehouse.test.ts\n  - custom/server/warehouse.ts\n  - src/index.ts\nchecks:\n  - custom/server/test/warehouse.test.ts\n"
+	if err != nil || string(src) != want {
+		t.Errorf("record:\n%s\nwant:\n%s", src, want)
+	}
+	if back, ps := custom.ParseChange("tell-the-warehouse", src); len(ps) != 0 || back.Asked != c.Asked || len(back.Touches) != 3 {
+		t.Errorf("record read back: %+v %+v", back, ps)
+	}
+}
+
+func TestChangesLines(t *testing.T) {
+	fork := &doctor.Fork{Release: "CRM release 3", Base: "abc"}
+	change := custom.Change{Name: "tell-the-warehouse", Asked: "Tell it.", Touches: []string{"a.ts", "b.ts"}, Checks: []string{"a.test.ts"}}
+	p := output.Printer{}
+	cases := []struct {
+		name string
+		ch   doctor.Changes
+		want []string
+	}{
+		{"as Whisk made it", doctor.Changes{Fork: fork}, []string{"This copy is CRM release 3 as Whisk made it, with no changes of its own."}},
+		{"one change", doctor.Changes{Fork: fork, Changes: []custom.Change{change}}, []string{
+			"CRM release 3, with 1 change of the business's own:",
+			"\ntell-the-warehouse\n  Tell it.\n  touches a.ts, b.ts\n  checked by a.test.ts"}},
+		{"files no record names", doctor.Changes{Fork: fork, Uncovered: []string{"a.ts", "b.ts"}}, []string{
+			"CRM release 3, with no record of a change of the business's own yet.",
+			"\n2 files differ from CRM release 3 and no change names them: a.ts and b.ts.",
+			"whisk changes draft <name> --asked \"<what the business asked for>\" writes a record naming them; whisk deploy refuses the code until one does."}},
+		{"an unreadable record", doctor.Changes{Fork: fork, Problems: map[string][]custom.Problem{"custom/changes/x.yaml": {{Message: "names nothing in touches"}}}}, []string{
+			"CRM release 3, with no record of a change of the business's own yet.",
+			"\ncustom/changes/x.yaml cannot be read: names nothing in touches"}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if got := changesLines(c.ch, p); !slices.Equal(got, c.want) {
+				t.Errorf("lines\n got %q\nwant %q", got, c.want)
+			}
+		})
+	}
+	if r := changesResult(doctor.Changes{Fork: fork}); r["release"] != "CRM release 3" || len(r["changes"].([]custom.Change)) != 0 {
+		t.Errorf("result %v", r)
 	}
 }
 

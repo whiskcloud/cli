@@ -1,11 +1,8 @@
 package whisk
 
 import (
-	"context"
 	"errors"
-	"fmt"
-	"net/http"
-	"net/http/httptest"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -45,38 +42,44 @@ func TestComposeMessage(t *testing.T) {
 	}
 }
 
-func TestSendToStub(t *testing.T) {
-	stub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/undeclared" {
-			w.WriteHeader(404)
-			_, _ = w.Write([]byte(`{"error":{"code":"INBOX_NOT_DECLARED","message":"no inbox","fix":"declare one"}}`))
-			return
+func TestStubReply(t *testing.T) {
+	const url = "http://127.0.0.1:3001/v1/stub/inbox"
+	const check = "Check that whisk dev is running for this app, and pass --port with the port it was started on."
+	cases := []struct {
+		name   string
+		status int
+		body   string
+		want   map[string]any
+		err    *output.Error
+	}{
+		{"delivered", 202, `{"id":"01M","delivered":true}`, map[string]any{"id": "01M", "delivered": true}, nil},
+		{"error body keeps its code", 404, `{"error":{"code":"INBOX_NOT_DECLARED","message":"no inbox","fix":"declare one","details":{"app":"crm"}}}`, nil,
+			output.New("INBOX_NOT_DECLARED", "no inbox", "declare one", map[string]any{"app": "crm"})},
+		{"error body without a code", 404, `{"error":{"message":"no inbox"}}`, nil,
+			output.New("DEV_NOT_RUNNING", url+" answered 404, not the stub's inbox.", check, map[string]any{"url": url, "status": 404})},
+		{"server error as text", 500, "boom", nil,
+			output.New("DEV_NOT_RUNNING", url+" answered 500, not the stub's inbox.", check, map[string]any{"url": url, "status": 500})},
+		{"redirect", 301, "", nil,
+			output.New("DEV_NOT_RUNNING", url+" answered 301, not the stub's inbox.", check, map[string]any{"url": url, "status": 301})},
+		{"success that is not json", 200, "<html>", nil,
+			output.New("DEV_NOT_RUNNING", url+" did not answer as the stub's inbox does.", check, map[string]any{"url": url})},
+		{"success with null", 200, "null", map[string]any{}, nil},
+	}
+	for _, c := range cases {
+		got, err := stubReply(url, c.status, []byte(c.body))
+		if !reflect.DeepEqual(got, c.want) || !reflect.DeepEqual(err, c.err) {
+			t.Errorf("%s: got %v %+v, want %v %+v", c.name, got, err, c.want, c.err)
 		}
-		w.WriteHeader(202)
-		_, _ = w.Write([]byte(`{"id":"01M","delivered":true}`))
-	}))
-	defer stub.Close()
-	ctx := context.Background()
-	if got, err := sendToStub(ctx, stub.URL+"/v1/stub/inbox", []byte("From: a\r\n\r\nhi")); err != nil || got["id"] != "01M" {
-		t.Fatalf("delivered: %v %v", got, err)
-	}
-	if _, err := sendToStub(ctx, stub.URL+"/undeclared", nil); output.ExitCode(err) == 0 || !strings.Contains(fmt.Sprint(codeOf(err)), "INBOX_NOT_DECLARED") {
-		t.Fatalf("undeclared: %v", err)
-	}
-	closed := httptest.NewServer(http.NotFoundHandler())
-	url := closed.URL
-	closed.Close()
-	if _, err := sendToStub(ctx, url+"/v1/stub/inbox", nil); codeOf(err) != "DEV_NOT_RUNNING" {
-		t.Fatalf("nothing running: %v", err)
 	}
 }
 
-func codeOf(err error) string {
-	var e *output.Error
-	if errors.As(err, &e) {
-		return e.Code
+func TestStubDown(t *testing.T) {
+	got := stubDown("http://127.0.0.1:3001/x", errors.New("connection refused"))
+	want := output.New("DEV_NOT_RUNNING", "Nothing answered at http://127.0.0.1:3001/x: connection refused",
+		"Start the app with whisk dev in another terminal, or pass --port with the port it was started on.", map[string]any{"url": "http://127.0.0.1:3001/x"})
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("got %+v", got)
 	}
-	return ""
 }
 
 func TestPrintInboxNotOnPlan(t *testing.T) {

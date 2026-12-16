@@ -4,12 +4,12 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
 
 	"github.com/whisk-run/cli/internal/api"
-	"github.com/whisk-run/cli/internal/output"
 	"github.com/whisk-run/contract/apitypes"
 )
 
@@ -245,100 +245,37 @@ func forkAPI(t *testing.T, st *forkState) *httptest.Server {
 	return httptest.NewServer(mux)
 }
 
-func TestManagedUpdate(t *testing.T) {
-	st := &forkState{release: 2, update: "forward"}
-	srv := forkAPI(t, st)
-	defer srv.Close()
-	dir := boundDir(t, srv.URL)
-
-	r := runRemote(t, dir, srv.URL, nil, "managed", "update")
-	if r.Code != 0 || st.updates != 1 || !strings.Contains(r.Stderr, "Moved acme/crm to CRM release 3.") || !strings.Contains(r.Stdout, "https://crm.acme.whisk.page") {
-		t.Fatalf("managed update: %+v", r)
+func TestForkUpdateOutcome(t *testing.T) {
+	fork := &api.AppFork{Name: "CRM", Release: 3, Newest: 3}
+	app := apitypes.App{Slug: "crm", Fork: fork}
+	deploy := &apitypes.Deploy{ID: "d_up", Status: "queued", CommitSHA: "abc1234abc", Environment: "production"}
+	cases := []struct {
+		name   string
+		u      api.ForkUpdate
+		noWait bool
+		result map[string]any
+		lines  []string
+		follow bool
+	}{
+		{"forward, followed", api.ForkUpdate{App: app, Deploy: deploy, Updated: true}, false,
+			map[string]any{"updated": true, "fork": fork}, []string{"Moved acme/crm to CRM release 3."}, true},
+		{"forward, no wait", api.ForkUpdate{App: app, Deploy: deploy, Updated: true}, true,
+			map[string]any{"org": "acme", "app": app, "updated": true, "deploy_id": "d_up", "status": deploy.Status, "commit_sha": "abc1234abc", "environment": "production"},
+			[]string{"Moved acme/crm to CRM release 3.", "Follow its deploy with: whisk deploys info d_up"}, false},
+		{"already current, followed", api.ForkUpdate{App: app, Deploy: deploy}, false,
+			map[string]any{"updated": false, "fork": fork}, []string{"acme/crm already holds CRM release 3, the newest."}, true},
+		{"already current, no wait", api.ForkUpdate{App: app, Deploy: deploy}, true,
+			map[string]any{"org": "acme", "app": app, "updated": false, "deploy_id": "d_up", "status": deploy.Status, "commit_sha": "abc1234abc", "environment": "production"},
+			[]string{"acme/crm already holds CRM release 3, the newest.", "Follow its deploy with: whisk deploys info d_up"}, false},
+		{"nothing to take", api.ForkUpdate{App: app}, false,
+			map[string]any{"org": "acme", "app": app, "updated": false}, []string{"acme/crm holds CRM release 3, the newest, with changes of its own, so there is nothing to take."}, false},
+		{"nothing to take, no wait", api.ForkUpdate{App: app}, true,
+			map[string]any{"org": "acme", "app": app, "updated": false}, []string{"acme/crm holds CRM release 3, the newest, with changes of its own, so there is nothing to take."}, false},
 	}
-
-	st.release = 2
-	r = runRemote(t, dir, srv.URL, nil, "managed", "update", "crm", "--json")
-	fork, _ := r.JSON["fork"].(map[string]any)
-	if r.Code != 0 || r.JSON["deploy_id"] != "d_up" || r.JSON["status"] != "live" || r.JSON["updated"] != true || fork["release"] != float64(3) {
-		t.Fatalf("managed update json: %+v", r)
-	}
-
-	st.release = 2
-	r = runRemote(t, dir, srv.URL, nil, "managed", "update", "crm", "--no-wait")
-	if r.Code != 0 || !strings.Contains(r.Stdout, "Moved acme/crm to CRM release 3.") || !strings.Contains(r.Stdout, "whisk deploys info d_up") {
-		t.Errorf("managed update --no-wait: %+v", r)
-	}
-	r = runRemote(t, dir, srv.URL, nil, "managed", "update", "crm", "--no-wait", "--json")
-	if r.Code != 0 || r.JSON["deploy_id"] != "d_up" || r.JSON["updated"] != true || r.JSON["org"] != "acme" || r.JSON["app"] == nil {
-		t.Errorf("managed update --no-wait json: %+v", r)
-	}
-
-	st.update, st.release = "current", 3
-	r = runRemote(t, dir, srv.URL, nil, "managed", "update", "crm")
-	if r.Code != 0 || !strings.Contains(r.Stderr, "acme/crm already holds CRM release 3, the newest.") || !strings.Contains(r.Stdout, "https://crm.acme.whisk.page") {
-		t.Errorf("managed update on the newest: %+v", r)
-	}
-	r = runRemote(t, dir, srv.URL, nil, "managed", "update", "crm", "--json")
-	if r.Code != 0 || r.JSON["updated"] != false || r.JSON["status"] != "live" {
-		t.Errorf("managed update on the newest, json: %+v", r)
-	}
-
-	st.update, st.changed = "none", true
-	r = runRemote(t, dir, srv.URL, nil, "managed", "update", "crm")
-	if r.Code != 0 || !strings.Contains(r.Stdout, "with changes of its own, so there is nothing to take.") {
-		t.Errorf("managed update with nothing to take: %+v", r)
-	}
-	r = runRemote(t, dir, srv.URL, nil, "managed", "update", "crm", "--json")
-	if r.Code != 0 || r.JSON["updated"] != false || r.JSON["deploy_id"] != nil || r.JSON["app"] == nil {
-		t.Errorf("managed update with nothing to take, json: %+v", r)
-	}
-
-	st.update, st.release = "changed", 2
-	r = runRemote(t, dir, srv.URL, nil, "managed", "update", "crm", "--json")
-	e, _ := r.JSON["error"].(map[string]any)
-	if r.Code != output.ExitError || e["code"] != "FORK_CHANGED" || !strings.Contains(e["fix"].(string), "git merge whisk/upstream") {
-		t.Errorf("managed update of changed code: %+v", r)
-	}
-
-	r = runRemote(t, dir, srv.URL, nil, "managed", "update", "shop", "--json")
-	if e, _ := r.JSON["error"].(map[string]any); r.Code != output.ExitError || e["code"] != "INVALID_REQUEST" || e["fix"] == "" {
-		t.Errorf("managed update of an app that follows nothing: %+v", r)
-	}
-	if r := runRemote(t, dir, srv.URL, nil, "managed", "update", "crm", "shop", "--json"); r.Code == 0 {
-		t.Errorf("two apps accepted: %+v", r)
-	}
-}
-
-func TestManagedUpdateRehearsed(t *testing.T) {
-	st := &forkState{release: 2, update: "forward", blocked: true}
-	srv := forkAPI(t, st)
-	defer srv.Close()
-	dir := boundDir(t, srv.URL)
-
-	r := runRemote(t, dir, srv.URL, nil, "managed", "update", "crm", "--json")
-	e, _ := r.JSON["error"].(map[string]any)
-	if r.Code != output.ExitNeedsHuman || e["code"] != "GRANT_NEEDED" {
-		t.Fatalf("a rehearsed update that changes the data: %+v", r)
-	}
-	message, _ := e["message"].(string)
-	fix, _ := e["fix"].(string)
-	if !strings.Contains(message, "1 row of notes is removed; 2 rows of notes have a different value in body") {
-		t.Errorf("message %q", message)
-	}
-	if !strings.Contains(fix, "/o/acme/apps/crm/deploys?approve=d_up") || !strings.Contains(fix, "Do not try to allow it yourself") ||
-		!strings.Contains(fix, "read the data as the update left it with whisk db query --database app_crm_restore_1700000000 until ") {
-		t.Errorf("fix %q", fix)
-	}
-	details, _ := e["details"].(map[string]any)
-	if rehearsal, _ := details["rehearsal"].(map[string]any); rehearsal["copy"] != "app_crm_restore_1700000000" || rehearsal["status"] != "changed" {
-		t.Errorf("details %v", details)
-	}
-
-	r = runRemote(t, dir, srv.URL, nil, "deploys", "info", "d_up")
-	for _, want := range []string{"rehearsal changed: release 3 from 2, a copy of 4 tables and 120 rows", "1 row of notes is removed.",
-		"read the copy with whisk db query --database app_crm_restore_1700000000 until "} {
-		if r.Code != 0 || !strings.Contains(r.Stdout, want) {
-			t.Errorf("deploys info lacks %q (exit %d):\n%s%s", want, r.Code, r.Stdout, r.Stderr)
+	for _, c := range cases {
+		result, lines, follow := forkUpdateOutcome("acme", c.u, c.noWait)
+		if !reflect.DeepEqual(result, c.result) || !slices.Equal(lines, c.lines) || follow != c.follow {
+			t.Errorf("%s:\ngot  %v %q %v\nwant %v %q %v", c.name, result, lines, follow, c.result, c.lines, c.follow)
 		}
 	}
 }

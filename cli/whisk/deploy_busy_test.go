@@ -1,15 +1,14 @@
 package whisk
 
 import (
-	"bytes"
-	"context"
+	"errors"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/whisk-run/cli/internal/api"
-	"github.com/whisk-run/cli/internal/config"
 	"github.com/whisk-run/cli/internal/gitcmd"
+	"github.com/whisk-run/cli/internal/output"
 	"github.com/whisk-run/contract/status"
 )
 
@@ -115,78 +114,120 @@ func TestSpanWordsCLI(t *testing.T) {
 	}
 }
 
-func runRemoteAt(t *testing.T, now time.Time, dir, apiURL string, git gitcmd.Runner, args ...string) result {
-	t.Helper()
-	var out, errb bytes.Buffer
-	env := map[string]string{"WHISK_API": apiURL, "WHISK_TOKEN": "whsk_agent_test", "WHISK_AGENT": "claude"}
-	e := Env{Stdout: &out, Stderr: &errb, Stdin: strings.NewReader(""), Dir: dir, ConfigDir: t.TempDir(), Store: &memStore{m: map[string]config.Credential{}}, Git: git,
-		Getenv: func(k string) string { return env[k] }, Now: func() time.Time { return now }, RetryWait: func(time.Duration) {}}
-	code := Run(context.Background(), args, e)
-	r := result{Code: code, Stdout: out.String(), Stderr: errb.String()}
-	if lines := jsonLines(r.Stdout); len(lines) > 0 {
-		r.JSON = lines[len(lines)-1]
-	}
-	return r
-}
-
-func TestDeployUpToDateWithADeployStillBuilding(t *testing.T) {
-	building := map[string]any{"id": "d-rb", "commit_sha": "abc1234abc", "environment": "production", "status": "building", "branch": "main", "created_at": "2026-09-08T09:59:00Z",
-		"phases": []any{map[string]any{"phase": "queued", "at": "2026-09-08T09:59:00Z"}, map[string]any{"phase": "building", "at": "2026-09-08T10:00:00Z"}}}
-	upToDate := func() *fakeGit {
-		return &fakeGit{repo: true, sha: "abc1234abc", branch: "main", remoteURL: "https://git.whisk.run/01J/a1.git",
-			push: gitcmd.Result{Stdout: "To x\n=\tmain:refs/heads/main\t[up to date]\nDone\n"}}
-	}
-
-	st := &remoteState{deploys: []map[string]any{building}}
-	srv := remoteAPI(t, st)
-	defer srv.Close()
-	dir := boundDir(t, srv.URL)
-
-	r := runRemoteAt(t, time.Date(2026, 9, 8, 10, 47, 0, 0, time.UTC), dir, srv.URL, upToDate(), "deploy", "--force", "--json")
-	e, _ := r.JSON["error"].(map[string]any)
-	if r.Code != 1 || e["code"] != "DEPLOY_IN_PROGRESS" {
-		t.Fatalf("stuck deploy: %+v", r)
-	}
-	if e["message"] != "Deploy d-rb has been building for 47 minutes without finishing." || !strings.Contains(e["fix"].(string), "whisk deploys cancel d-rb") {
-		t.Fatalf("stuck deploy error: %v", e)
-	}
-	if len(st.posted) != 0 {
-		t.Fatalf("a stuck deploy must not be deployed again behind the agent's back: %v", st.posted)
-	}
-
-	r = runRemoteAt(t, time.Date(2026, 9, 8, 10, 3, 0, 0, time.UTC), dir, srv.URL, upToDate(), "deploy", "--force")
-	if r.Code != 0 || !strings.Contains(r.Stderr, "deploy d-rb (building for 3 minutes); following it") || !strings.Contains(r.Stdout+r.Stderr, "https://crm--acme.whisk.page") {
-		t.Fatalf("fresh deploy should be followed to live: %+v", r)
-	}
-}
-
-func TestDeployPushHungUpNamesAStuckDeploy(t *testing.T) {
-	hungUp := gitcmd.Result{ExitCode: 128, Stderr: "error: RPC failed; curl 56 Recv failure: Connection was reset\nsend-pack: unexpected disconnect while reading sideband packet\nfatal: the remote end hung up unexpectedly\n"}
-	stuck := map[string]any{"id": "d-stuck", "commit_sha": "0ld0ld0ld0", "environment": "production", "status": "building", "branch": "main", "created_at": "2026-09-08T09:00:00Z",
-		"phases": []any{map[string]any{"phase": "building", "at": "2026-09-08T09:13:00Z"}}}
+func TestUpToDatePlan(t *testing.T) {
 	at := time.Date(2026, 9, 8, 10, 0, 0, 0, time.UTC)
-
-	st := &remoteState{deploys: []map[string]any{stuck}}
-	srv := remoteAPI(t, st)
-	defer srv.Close()
-	dir := boundDir(t, srv.URL)
-	git := &fakeGit{repo: true, sha: "abc1234abc", branch: "main", remoteURL: "https://git.whisk.run/01J/a1.git", push: hungUp}
-
-	r := runRemoteAt(t, at, dir, srv.URL, git, "deploy", "--force", "--json")
-	e, _ := r.JSON["error"].(map[string]any)
-	if r.Code != 1 || e["code"] != "DEPLOY_IN_PROGRESS" {
-		t.Fatalf("hung-up push with a stuck deploy: %+v", r)
+	deploy := func(st status.Deploy) api.Deploy {
+		return api.Deploy{ID: "d-rb", Status: st, Phases: []api.Phase{{Phase: string(st), At: at}}}
 	}
-	details := e["details"].(map[string]any)
-	if e["message"] != "git push lost its connection to the platform, and deploy d-stuck has been building for 47 minutes without finishing." ||
-		details["deploy_id"] != "d-stuck" || details["git"] == nil || !strings.Contains(e["fix"].(string), "whisk deploys cancel d-stuck") {
-		t.Fatalf("error: %v", e)
+	for _, c := range []struct {
+		name   string
+		d      api.Deploy
+		found  bool
+		now    time.Time
+		action upToDateAction
+		waited time.Duration
+		note   string
+	}{
+		{"live", deploy("live"), true, at.Add(time.Hour), useLive, 0, "Nothing new to push; abc1234 is deploy d-rb (live)."},
+		{"building too long", deploy("building"), true, at.Add(47 * time.Minute), failStuck, 47 * time.Minute, ""},
+		{"queued too long", deploy("queued"), true, at.Add(deployStallLimit), failStuck, deployStallLimit, ""},
+		{"building a moment", deploy("building"), true, at.Add(3 * time.Minute), followBuilding, 3 * time.Minute, "Nothing new to push; abc1234 is deploy d-rb (building for 3 minutes); following it."},
+		{"starting is followed however long", deploy("starting"), true, at.Add(time.Hour), followBuilding, time.Hour, "Nothing new to push; abc1234 is deploy d-rb (starting for 60 minutes); following it."},
+		{"failed is deployed again", deploy("failed"), true, at.Add(time.Minute), redeploy, 0, "Nothing new to push; deploying abc1234 again."},
+		{"none for the commit", api.Deploy{}, false, at, redeploy, 0, "Nothing new to push; deploying abc1234 again."},
+	} {
+		v := upToDatePlan(c.d, c.found, c.now)
+		if v.Action != c.action || v.Waited != c.waited {
+			t.Errorf("%s: %+v", c.name, v)
+			continue
+		}
+		if c.note != "" && upToDateNote(v, "abc1234abc", c.d) != c.note {
+			t.Errorf("%s: note %q", c.name, upToDateNote(v, "abc1234abc", c.d))
+		}
 	}
+	if got := upToDateNote(upToDateVerdict{Action: redeploy}, "abc1234abc", api.Deploy{}); got != "Nothing new to push; deploying abc1234 again." {
+		t.Errorf("%q", got)
+	}
+}
 
-	st.deploys = nil
-	r = runRemoteAt(t, at, dir, srv.URL, git, "deploy", "--force", "--json")
-	e, _ = r.JSON["error"].(map[string]any)
-	if r.Code != 5 || e["code"] != "PLATFORM_UNAVAILABLE" || !strings.Contains(e["message"].(string), "the remote end hung up") {
-		t.Fatalf("hung-up push alone: %+v", r)
+func TestExplainPushFailure(t *testing.T) {
+	at := time.Date(2026, 9, 8, 10, 0, 0, 0, time.UTC)
+	stuck := api.Deploy{ID: "d-stuck", Environment: "production", Status: "building", Phases: []api.Phase{{Phase: "building", At: at.Add(-47 * time.Minute)}}}
+	fresh := api.Deploy{ID: "d-fresh", Environment: "production", Status: "building", Phases: []api.Phase{{Phase: "building", At: at.Add(-time.Minute)}}}
+	hungUp := output.New("PLATFORM_UNAVAILABLE", "git push failed", "retry", map[string]any{"git": []string{"fatal: the remote end hung up unexpectedly"}, "summary": "s"})
+	noGit := output.New("PLATFORM_UNAVAILABLE", "unreachable", "retry", nil)
+	other := output.New("INVALID_REQUEST", "rejected", "fix", map[string]any{"git": []string{"x"}})
+	for _, c := range []struct {
+		name    string
+		err     error
+		deploys []api.Deploy
+		listErr error
+		env     string
+		want    string
+	}{
+		{"a hung-up push and a stuck deploy", hungUp, []api.Deploy{fresh, stuck}, nil, "production", "DEPLOY_IN_PROGRESS"},
+		{"a stuck deploy in another environment", hungUp, []api.Deploy{stuck}, nil, "preview:x", ""},
+		{"only a fresh deploy", hungUp, []api.Deploy{fresh}, nil, "production", ""},
+		{"no deploys", hungUp, nil, nil, "production", ""},
+		{"the list could not be read", hungUp, []api.Deploy{stuck}, errors.New("timeout"), "production", ""},
+		{"no git details", noGit, []api.Deploy{stuck}, nil, "production", ""},
+		{"another failure", other, []api.Deploy{stuck}, nil, "production", ""},
+		{"not an output error", errors.New("boom"), []api.Deploy{stuck}, nil, "production", ""},
+	} {
+		got := explainPushFailure(c.err, c.deploys, c.listErr, c.env, at)
+		if c.want == "" {
+			if !errors.Is(got, c.err) {
+				t.Errorf("%s: the original error was replaced: %v", c.name, got)
+			}
+			continue
+		}
+		var e *output.Error
+		if !errors.As(got, &e) || e.Code != c.want || e.Message != "git push lost its connection to the platform, and deploy d-stuck has been building for 47 minutes without finishing." ||
+			e.Details["deploy_id"] != "d-stuck" || e.Details["git"] == nil || e.Details["summary"] != "s" || !strings.Contains(e.Fix, "whisk deploys cancel d-stuck") {
+			t.Errorf("%s: %+v", c.name, got)
+		}
+	}
+	if !hungUpPush(hungUp) || hungUpPush(noGit) || hungUpPush(other) || hungUpPush(nil) {
+		t.Error("hungUpPush")
+	}
+}
+
+func TestLocateDecisions(t *testing.T) {
+	for _, c := range []struct {
+		name    string
+		id      string
+		hook    bool
+		outcome gitcmd.PushOutcome
+		want    locateKind
+	}{
+		{"the hook named the deploy", "d1", false, gitcmd.PushUpToDate, locateByID},
+		{"the hook named it and failed", "d1", true, 0, locateByID},
+		{"the hook refused", "", true, gitcmd.PushUpToDate, locateHookError},
+		{"nothing new to push", "", false, gitcmd.PushUpToDate, locateUpToDate},
+		{"a new push waits for its deploy", "", false, 0, locatePoll},
+	} {
+		if got := locateKindOf(c.id, c.hook, c.outcome); got != c.want {
+			t.Errorf("%s: %d", c.name, got)
+		}
+	}
+	if idLookupOf(nil) != idFound || idLookupOf(&api.Error{Code: "NOT_FOUND"}) != idUnlisted || idLookupOf(&api.Error{Code: "PLATFORM_UNAVAILABLE"}) != idFailed || idLookupOf(errors.New("x")) != idFailed {
+		t.Error("idLookupOf")
+	}
+	if d := unlistedDeploy("d1", "abc", "production"); d.ID != "d1" || d.CommitSHA != "abc" || d.Environment != "production" {
+		t.Errorf("%+v", d)
+	}
+	at := time.Date(2026, 9, 8, 10, 0, 0, 0, time.UTC)
+	for _, c := range []struct {
+		found bool
+		now   time.Time
+		want  pollKind
+	}{{true, at.Add(time.Hour), pollFound}, {false, at.Add(-time.Second), pollWait}, {false, at, pollWait}, {false, at.Add(time.Second), pollTimeout}} {
+		if got := pollAction(c.found, c.now, at); got != c.want {
+			t.Errorf("pollAction(%v, %s) = %d", c.found, c.now, got)
+		}
+	}
+	e := deployNeverAppeared("abc1234abc", "production")
+	if e.Code != "PLATFORM_UNAVAILABLE" || e.Message != "The push succeeded but no deploy for abc1234 appeared within 30 seconds." || e.Details["environment"] != "production" {
+		t.Errorf("%+v", e)
 	}
 }

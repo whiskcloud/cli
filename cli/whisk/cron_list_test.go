@@ -1,40 +1,59 @@
 package whisk
 
 import (
-	"net/http"
-	"net/http/httptest"
-	"os"
-	"path/filepath"
-	"strings"
 	"testing"
+	"time"
+
+	"github.com/whisk-run/cli/internal/api"
+	"github.com/whisk-run/contract/apitypes"
 )
 
-func TestCronListReadsTheDeployedSchedules(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/v1/orgs/acme/apps/crm/functions" {
-			http.NotFound(w, r)
-			return
+func TestDeployedCrons(t *testing.T) {
+	next := time.Date(2026, 10, 10, 19, 0, 0, 0, time.UTC)
+	fns := []api.Function{
+		{Name: "reminders", Triggers: []apitypes.Trigger{{Cron: "0 8 * * *", TZ: "Pacific/Auckland", NextRun: &next}}},
+		{Name: "demo-reset", Triggers: []apitypes.Trigger{{Cron: "0 * * * *", RunsAs: "7 * * * *"}}},
+		{Name: "on-signup", Triggers: []apitypes.Trigger{{Event: "user.created"}}},
+		{Name: "both", Triggers: []apitypes.Trigger{{Event: "user.created"}, {Cron: "5 4 * * *", TZ: "UTC"}, {Cron: "6 4 * * *"}}},
+	}
+	want := []cronEntry{
+		{Name: "reminders", Cron: "0 8 * * *", TZ: "Pacific/Auckland", Next: []string{"2026-10-10T19:00:00Z"}},
+		{Name: "demo-reset", Cron: "0 * * * *", TZ: "UTC", RunsAs: "7 * * * *", Next: []string{}},
+		{Name: "both", Cron: "5 4 * * *", TZ: "UTC", Next: []string{}},
+		{Name: "both", Cron: "6 4 * * *", TZ: "UTC", Next: []string{}},
+	}
+	got := deployedCrons(fns)
+	if len(got) != len(want) {
+		t.Fatalf("got %+v", got)
+	}
+	for i := range want {
+		g, w := got[i], want[i]
+		if g.Name != w.Name || g.Cron != w.Cron || g.TZ != w.TZ || g.RunsAs != w.RunsAs || len(g.Next) != len(w.Next) || (len(w.Next) > 0 && g.Next[0] != w.Next[0]) || g.Next == nil {
+			t.Errorf("entry %d = %+v, want %+v", i, g, w)
 		}
-		writeJSON(w, 200, map[string]any{"items": []any{
-			map[string]any{"name": "reminders", "triggers": []any{map[string]any{"cron": "0 8 * * *", "tz": "Pacific/Auckland", "next_run": "2026-10-10T19:00:00Z"}}},
-			map[string]any{"name": "demo-reset", "triggers": []any{map[string]any{"cron": "0 * * * *", "runs_as": "7 * * * *"}}},
-			map[string]any{"name": "on-signup", "triggers": []any{map[string]any{"event": "user.created"}}},
-		}})
-	}))
-	defer srv.Close()
-	dir := boundDir(t, srv.URL)
-	must(t, os.WriteFile(filepath.Join(dir, "whisk.yaml"), []byte("whisk: 1\nname: crm\nfunctions:\n  - name: reminders\n    cron: \"0 8 * * *\"\n    graph: workflows/r.graph.yaml\n"), 0o644))
+	}
+	if len(deployedCrons(nil)) != 0 || len(deployedCrons([]api.Function{{Name: "x"}})) != 0 {
+		t.Error("a function with no schedule was listed")
+	}
+}
 
-	r := runRemote(t, dir, srv.URL, nil, "cron", "list", "--json")
-	fns, _ := r.JSON["functions"].([]any)
-	if r.Code != 0 || r.JSON["source"] != "deployed" || len(fns) != 2 {
-		t.Fatalf("cron list: %+v", r)
+func TestCronRows(t *testing.T) {
+	next := time.Date(2026, 10, 10, 19, 0, 0, 0, time.UTC)
+	rows := cronRows([]cronEntry{
+		{Name: "reminders", Cron: "0 8 * * *", TZ: "Pacific/Auckland", Next: []string{next.Format(time.RFC3339)}},
+		{Name: "demo-reset", Cron: "0 * * * *", TZ: "UTC", RunsAs: "7 * * * *", Next: []string{}},
+		{Name: "same", Cron: "0 * * * *", TZ: "UTC", RunsAs: "0 * * * *", Next: []string{}},
+	})
+	want := [][]string{
+		{"reminders", "0 8 * * *", "Pacific/Auckland", next.Local().Format("2006-01-02 15:04 MST")},
+		{"demo-reset", "0 * * * * (runs as 7 * * * *)", "UTC", "never"},
+		{"same", "0 * * * *", "UTC", "never"},
 	}
-	if reset := fns[1].(map[string]any); reset["name"] != "demo-reset" || reset["tz"] != "UTC" || reset["runs_as"] != "7 * * * *" {
-		t.Errorf("deployed cron = %v", reset)
-	}
-	r = runRemote(t, dir, srv.URL, nil, "cron", "list")
-	if r.Code != 0 || !strings.Contains(r.Stdout, "demo-reset") || !strings.Contains(r.Stdout, "runs as 7 * * * *") || strings.Contains(r.Stdout, "From whisk.yaml") {
-		t.Errorf("cron list table: %+v", r)
+	for i := range want {
+		for j := range want[i] {
+			if rows[i][j] != want[i][j] {
+				t.Errorf("row %d column %d = %q, want %q", i, j, rows[i][j], want[i][j])
+			}
+		}
 	}
 }

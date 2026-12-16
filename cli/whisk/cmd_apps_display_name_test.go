@@ -1,47 +1,33 @@
 package whisk
 
 import (
-	"encoding/json"
-	"net/http"
-	"net/http/httptest"
 	"strings"
 	"testing"
 )
 
-func TestAppsDisplayName(t *testing.T) {
-	var asked string
-	mux := http.NewServeMux()
-	mux.HandleFunc("PATCH /v1/orgs/acme/apps/{app}", func(w http.ResponseWriter, r *http.Request) {
-		var in struct {
-			Name *string `json:"name"`
-		}
-		_ = json.NewDecoder(r.Body).Decode(&in)
-		if in.Name == nil {
-			w.WriteHeader(http.StatusBadRequest)
-			return
-		}
-		asked = r.PathValue("app") + " " + *in.Name
-		_ = json.NewEncoder(w).Encode(map[string]any{"id": "app_1", "slug": "crm", "name": *in.Name, "hostname": "crm.acme.whisk.page", "status": "active"})
-	})
-	srv := httptest.NewServer(mux)
-	defer srv.Close()
-	dir := boundDir(t, srv.URL)
-
-	for _, bad := range []string{"  ", strings.Repeat("a", MaxDisplayName+1), "Two\nlines"} {
-		r := runRemote(t, dir, srv.URL, nil, "apps", "display-name", bad)
-		if r.Code == 0 || !strings.Contains(r.Stdout+r.Stderr, "INVALID_REQUEST") || asked != "" {
-			t.Fatalf("%q is refused before any call: %+v", bad, r)
-		}
+func TestDisplayNameProblem(t *testing.T) {
+	cases := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{"fine", "Lakeside Supply", ""},
+		{"empty", "", "The display name cannot be empty."},
+		{"61 runes", strings.Repeat("a", MaxDisplayName+1), "The display name is over 60 characters."},
+		{"60 runes", strings.Repeat("a", MaxDisplayName), ""},
+		{"60 multibyte runes", strings.Repeat("é", MaxDisplayName), ""},
+		{"61 multibyte runes", strings.Repeat("é", MaxDisplayName+1), "The display name is over 60 characters."},
+		{"newline", "Two\nlines", "The display name holds a control character."},
+		{"tab", "Two\tcolumns", "The display name holds a control character."},
 	}
-	r := runRemote(t, dir, srv.URL, nil, "apps", "display-name", " Lakeside Supply ", "--json")
-	if r.Code != 0 || asked != "crm Lakeside Supply" {
-		t.Fatalf("apps display-name: %+v (asked %q)", r, asked)
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if got := displayNameProblem(c.in); got != c.want {
+				t.Errorf("displayNameProblem(%q) = %q, want %q", c.in, got, c.want)
+			}
+		})
 	}
-	if app, _ := r.JSON["app"].(map[string]any); app["name"] != "Lakeside Supply" {
-		t.Fatalf("the result carries the app: %+v", r.JSON)
-	}
-	r = runRemote(t, dir, srv.URL, nil, "apps", "display-name", "Lakeside Supply")
-	if r.Code != 0 || !strings.Contains(r.Stdout, `acme/crm is shown as "Lakeside Supply": https://crm.acme.whisk.page`) {
-		t.Fatalf("the human line: %+v", r)
+	if got := displayNameProblem(strings.TrimSpace("  ")); got == "" {
+		t.Errorf("a name of only spaces is trimmed to nothing and refused")
 	}
 }

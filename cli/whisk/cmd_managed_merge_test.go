@@ -265,15 +265,6 @@ func TestManagedMergeFastForward(t *testing.T) {
 	}
 }
 
-func TestManagedMergeOutsideAFork(t *testing.T) {
-	srv := forkAPI(t, &forkState{release: 2, changed: true})
-	defer srv.Close()
-	dir := boundDir(t, srv.URL)
-	if got := runRemote(t, dir, srv.URL, nil, "managed", "merge", "--org", "acme", "--app", "crm"); got.Code == 0 || !strings.Contains(got.Stdout+got.Stderr, "does not follow one of Whisk's products") {
-		t.Errorf("outside a fork: %+v", got)
-	}
-}
-
 func TestMergePlan(t *testing.T) {
 	warehouse := custom.Change{Name: "tell-the-warehouse", Asked: "Tell the warehouse.", Touches: []string{"src/deals/won.ts", "custom/server/"}, Checks: []string{"custom/server/test/a.test.ts", "custom/server/test/b.test.ts"}}
 	region := custom.Change{Name: "company-region", Asked: "Show the region.", Touches: []string{"src/companies/"}, Checks: []string{"custom/server/test/a.test.ts"}}

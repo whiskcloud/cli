@@ -1,175 +1,184 @@
 package whisk
 
 import (
-	"encoding/json"
-	"net/http"
-	"net/http/httptest"
-	"os"
-	"path/filepath"
+	"reflect"
 	"strings"
-	"sync"
 	"testing"
+	"time"
 
 	"github.com/whisk-run/cli/internal/api"
 	"github.com/whisk-run/cli/internal/config"
+	"github.com/whisk-run/cli/internal/output"
 )
 
-func feedbackAPI(t *testing.T) (*httptest.Server, func() []recordedFeedback) {
-	var mu sync.Mutex
-	var got []recordedFeedback
-	mux := http.NewServeMux()
-	mux.HandleFunc("POST /v1/feedback", func(w http.ResponseWriter, r *http.Request) {
-		auth := r.Header.Get("Authorization")
-		if auth == "Bearer whsk_agent_expired" {
-			writeJSON(w, 401, map[string]any{"error": map[string]any{"code": "TOKEN_EXPIRED", "message": "expired", "fix": "login"}})
-			return
-		}
-		var in api.FeedbackInput
-		_ = json.NewDecoder(r.Body).Decode(&in)
-		mu.Lock()
-		got = append(got, recordedFeedback{Auth: auth, In: in, UserAgent: r.Header.Get("User-Agent")})
-		mu.Unlock()
-		writeJSON(w, 201, map[string]any{"id": "01FB", "kind": "bug", "org": in.Org, "app": in.App, "redacted": 1,
-			"created_at": "2026-09-29T03:00:00Z", "message": "Thank you. The Whisk team reads every piece of feedback, and it is how Whisk gets better."})
-	})
-	mux.HandleFunc("GET /v1/feedback", func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("Authorization") == "" {
-			writeJSON(w, 401, map[string]any{"error": map[string]any{"code": "AUTH_REQUIRED", "message": "Listing your feedback needs a sign-in.", "fix": "login"}})
-			return
-		}
-		if q := r.URL.Query(); q.Get("status") != "resolved" || q.Get("org") != "acme" {
-			t.Errorf("own list query = %v", q)
-		}
-		writeJSON(w, 200, map[string]any{"next_cursor": "01FA", "items": []map[string]any{
-			{"id": "01FB", "kind": "bug", "status": "resolved", "org": "acme", "app": "crm", "sent_by_you": true,
-				"message": "whisk deploy printed HEALTH_CHECK_FAILED\nwith an empty excerpt", "context": map[string]string{},
-				"created_at": "2026-09-29T03:00:00Z", "resolved_at": "2026-09-29T04:00:00Z", "note": "The excerpt now names\nthe port."},
-			{"id": "01FC", "kind": "idea", "status": "resolved", "org": "acme", "sent_by_you": false,
-				"message": "a seed command would help", "context": map[string]string{}, "created_at": "2026-09-29T02:00:00Z"}}})
-	})
-	mux.HandleFunc("GET /v1/feedback/{id}", func(w http.ResponseWriter, r *http.Request) {
-		auth := r.Header.Get("Authorization")
-		if auth == "Bearer whsk_agent_expired" {
-			writeJSON(w, 401, map[string]any{"error": map[string]any{"code": "TOKEN_EXPIRED", "message": "expired", "fix": "login"}})
-			return
-		}
-		switch {
-		case r.PathValue("id") == "01FB" && auth != "":
-			writeJSON(w, 200, map[string]any{"id": "01FB", "kind": "bug", "status": "resolved", "org": "acme", "app": "crm", "sent_by_you": true,
-				"message": "whisk deploy printed HEALTH_CHECK_FAILED", "context": map[string]string{}, "created_at": "2026-09-29T03:00:00Z",
-				"resolved_at": "2026-09-29T04:00:00Z", "note": "The excerpt now names the port."})
-		case r.PathValue("id") == "01FD":
-			writeJSON(w, 200, map[string]any{"id": "01FD", "kind": "difficulty", "status": "open", "sent_by_you": false,
-				"message": "install.sh found no writable directory", "context": map[string]string{}, "created_at": "2026-09-29T03:00:00Z"})
-		default:
-			writeJSON(w, 404, map[string]any{"error": map[string]any{"code": "NOT_FOUND", "message": "That feedback was not found.", "fix": "check"}})
-		}
-	})
-	return httptest.NewServer(mux), func() []recordedFeedback { mu.Lock(); defer mu.Unlock(); return append([]recordedFeedback{}, got...) }
-}
-
-type recordedFeedback struct {
-	Auth      string
-	UserAgent string
-	In        api.FeedbackInput
-}
-
-func TestFeedbackSendsWithContext(t *testing.T) {
-	srv, sent := feedbackAPI(t)
-	defer srv.Close()
-	dir := t.TempDir()
-	must(t, os.MkdirAll(filepath.Join(dir, ".whisk"), 0o755))
-	must(t, os.WriteFile(filepath.Join(dir, ".whisk", "app.json"), []byte(`{"org":"acme","app":"crm"}`), 0o644))
-	env := map[string]string{"WHISK_API": srv.URL, "WHISK_TOKEN": "whsk_agent_test", "WHISK_AGENT": "claude-code"}
-	r := runCLI(t, dir, env, &memStore{m: map[string]config.Credential{}},
-		"feedback", "the health check excerpt", "was empty", "--kind", "bug", "--code", "health_check_failed", "--command", "whisk deploy", "--json")
-	if r.Code != 0 || r.JSON["id"] != "01FB" || !strings.Contains(r.JSON["message"].(string), "Thank you") {
-		t.Fatalf("feedback: %+v", r)
+func TestFeedbackMessage(t *testing.T) {
+	cases := []struct {
+		name  string
+		args  []string
+		stdin string
+		want  string
+		code  string
+	}{
+		{"no words", nil, "", "", "INVALID_REQUEST"},
+		{"empty word", []string{""}, "", "", "INVALID_REQUEST"},
+		{"blank words", []string{"  ", " "}, "", "", "INVALID_REQUEST"},
+		{"dash reads stdin", []string{"-"}, "  from stdin\n", "from stdin", ""},
+		{"dash with empty stdin", []string{"-"}, "", "", "INVALID_REQUEST"},
+		{"words are joined", []string{"a", "b"}, "ignored", "a b", ""},
+		{"dash among words is text", []string{"a", "-"}, "ignored", "a -", ""},
 	}
-	got := sent()
-	if len(got) != 1 {
-		t.Fatalf("sent %d", len(got))
-	}
-	in := got[0].In
-	if got[0].Auth != "Bearer whsk_agent_test" || in.Message != "the health check excerpt was empty" || in.Kind != "bug" || in.Org != "acme" || in.App != "crm" {
-		t.Errorf("sent %+v", got[0])
-	}
-	if in.Context["code"] != "HEALTH_CHECK_FAILED" || in.Context["command"] != "whisk deploy" || in.Context["agent"] != "claude-code" || in.Context["cli_version"] != "dev" || in.Context["os"] == "" {
-		t.Errorf("context %v", in.Context)
-	}
-
-	r = runCLI(t, dir, env, &memStore{m: map[string]config.Credential{}}, "feedback", "send", "doctor explained the port rule well", "--kind", "praise")
-	if r.Code != 0 || !strings.Contains(r.Stdout, "Thank you") || !strings.Contains(r.Stdout, "01FB") || !strings.Contains(r.Stdout, "1 value that looked like credentials was masked") {
-		t.Fatalf("feedback send: %+v", r)
-	}
-}
-
-func TestFeedbackWithoutAWorkingLogin(t *testing.T) {
-	srv, sent := feedbackAPI(t)
-	defer srv.Close()
-	r := runCLI(t, t.TempDir(), map[string]string{"WHISK_API": srv.URL}, &memStore{m: map[string]config.Credential{}}, "feedback", "whisk login never showed a code", "--json")
-	if r.Code != 0 {
-		t.Fatalf("anonymous feedback: %+v", r)
-	}
-	r = runCLI(t, t.TempDir(), map[string]string{"WHISK_API": srv.URL, "WHISK_TOKEN": "whsk_agent_expired"}, &memStore{m: map[string]config.Credential{}}, "feedback", "my token expired mid-deploy", "--json")
-	if r.Code != 0 {
-		t.Fatalf("feedback with an expired token: %+v", r)
-	}
-	got := sent()
-	if len(got) != 2 || got[0].Auth != "" || got[1].Auth != "" {
-		t.Fatalf("both should arrive without a token: %+v", got)
-	}
-}
-
-func TestFeedbackNeedsAMessage(t *testing.T) {
-	r := runCLI(t, t.TempDir(), nil, &memStore{m: map[string]config.Credential{}}, "feedback", "--json")
-	if r.Code != 1 || r.JSON["error"].(map[string]any)["code"] != "INVALID_REQUEST" {
-		t.Fatalf("empty feedback: %+v", r)
-	}
-	if msg, err := feedbackMessage([]string{"-"}, strings.NewReader("  from stdin\n")); err != nil || msg != "from stdin" {
-		t.Errorf("stdin message = %q %v", msg, err)
-	}
-}
-
-func TestFeedbackListOwn(t *testing.T) {
-	srv, _ := feedbackAPI(t)
-	defer srv.Close()
-	store := &memStore{m: map[string]config.Credential{}}
-	env := map[string]string{"WHISK_API": srv.URL, "WHISK_TOKEN": "whsk_agent_test"}
-	args := []string{"feedback", "list", "--status", "resolved", "--org", "acme"}
-	r := runCLI(t, t.TempDir(), env, store, append(args, "--json")...)
-	items, _ := r.JSON["items"].([]any)
-	if r.Code != 0 || len(items) != 2 || r.JSON["next_cursor"] != "01FA" || items[0].(map[string]any)["note"] != "The excerpt now names\nthe port." {
-		t.Fatalf("list --json: %+v", r)
-	}
-	r = runCLI(t, t.TempDir(), env, store, args...)
-	for _, want := range []string{"01FB", "acme/crm", "resolved", "you", "your org", "01FB, from the Whisk team: The excerpt now names the port.", "--cursor 01FA", "whisk feedback show"} {
-		if !strings.Contains(r.Stdout, want) {
-			t.Errorf("list output lacks %q:\n%s", want, r.Stdout)
+	for _, c := range cases {
+		got, err := feedbackMessage(c.args, []byte(c.stdin))
+		if got != c.want || (err == nil) != (c.code == "") || (err != nil && err.Code != c.code) {
+			t.Errorf("%s: got %q %v, want %q %q", c.name, got, err, c.want, c.code)
 		}
 	}
 }
 
-func TestFeedbackShow(t *testing.T) {
-	srv, _ := feedbackAPI(t)
-	defer srv.Close()
-	store := &memStore{m: map[string]config.Credential{}}
-	r := runCLI(t, t.TempDir(), map[string]string{"WHISK_API": srv.URL, "WHISK_TOKEN": "whsk_agent_test"}, store, "feedback", "show", "01FB")
-	for _, want := range []string{"Feedback 01FB, a bug", "about acme/crm", "is resolved", "From the Whisk team: The excerpt now names the port."} {
-		if r.Code != 0 || !strings.Contains(r.Stdout, want) {
-			t.Errorf("show output lacks %q: %+v", want, r)
+func TestFeedbackReadsStdin(t *testing.T) {
+	cases := []struct {
+		args []string
+		want bool
+	}{{nil, false}, {[]string{"-"}, true}, {[]string{" - "}, true}, {[]string{"a", "-"}, false}, {[]string{"x"}, false}}
+	for _, c := range cases {
+		if got := feedbackReadsStdin(c.args); got != c.want {
+			t.Errorf("%q: got %v", c.args, got)
 		}
 	}
-	r = runCLI(t, t.TempDir(), map[string]string{"WHISK_API": srv.URL}, store, "feedback", "show", "01FD", "--json")
-	if r.Code != 0 || r.JSON["status"] != "open" {
-		t.Fatalf("show without a login: %+v", r)
+}
+
+func TestBuildFeedbackInput(t *testing.T) {
+	bound := config.Binding{Org: "acme", App: "crm"}
+	cases := []struct {
+		name     string
+		f        feedbackFlags
+		b        config.Binding
+		ok       bool
+		org, app string
+		agent    string
+		want     api.FeedbackInput
+	}{
+		{"no binding, no agent", feedbackFlags{kind: "bug"}, config.Binding{}, false, "", "", "",
+			api.FeedbackInput{Kind: "bug", Message: "m", Context: map[string]string{"cli_version": "dev", "os": "linux", "arch": "amd64"}}},
+		{"binding only", feedbackFlags{}, bound, true, "", "", "claude-code",
+			api.FeedbackInput{Message: "m", Org: "acme", App: "crm", Context: map[string]string{"cli_version": "dev", "os": "linux", "arch": "amd64", "agent": "claude-code"}}},
+		{"flags override the binding", feedbackFlags{}, bound, true, "beta", "shop", "",
+			api.FeedbackInput{Message: "m", Org: "beta", App: "shop", Context: map[string]string{"cli_version": "dev", "os": "linux", "arch": "amd64"}}},
+		{"org flag only", feedbackFlags{}, bound, true, "beta", "", "",
+			api.FeedbackInput{Message: "m", Org: "beta", App: "crm", Context: map[string]string{"cli_version": "dev", "os": "linux", "arch": "amd64"}}},
+		{"app flag without a binding", feedbackFlags{}, config.Binding{}, false, "", "shop", "",
+			api.FeedbackInput{Message: "m", App: "shop", Context: map[string]string{"cli_version": "dev", "os": "linux", "arch": "amd64"}}},
+		{"code is upper-cased and command trimmed", feedbackFlags{kind: "bug", code: " health_check_failed ", command: " whisk deploy "}, bound, true, "", "", "",
+			api.FeedbackInput{Kind: "bug", Message: "m", Org: "acme", App: "crm", Context: map[string]string{"cli_version": "dev", "os": "linux", "arch": "amd64", "code": "HEALTH_CHECK_FAILED", "command": "whisk deploy"}}},
+		{"blank code and command are left out", feedbackFlags{code: "  ", command: ""}, config.Binding{}, false, "", "", "",
+			api.FeedbackInput{Message: "m", Context: map[string]string{"cli_version": "dev", "os": "linux", "arch": "amd64"}}},
 	}
-	r = runCLI(t, t.TempDir(), map[string]string{"WHISK_API": srv.URL, "WHISK_TOKEN": "whsk_agent_expired"}, store, "feedback", "show", "01FD")
-	if r.Code != 0 || !strings.Contains(r.Stdout, "has not resolved it yet") {
-		t.Fatalf("show with an expired token: %+v", r)
+	for _, c := range cases {
+		got := buildFeedbackInput("m", c.f, c.b, c.ok, c.org, c.app, c.agent, "dev", "linux", "amd64")
+		if !reflect.DeepEqual(got, c.want) {
+			t.Errorf("%s: got %+v, want %+v", c.name, got, c.want)
+		}
 	}
-	r = runCLI(t, t.TempDir(), map[string]string{"WHISK_API": srv.URL, "WHISK_TOKEN": "whsk_agent_test"}, store, "feedback", "show", "01FZ", "--json")
-	if r.Code != 1 || r.JSON["error"].(map[string]any)["code"] != "NOT_FOUND" {
-		t.Fatalf("show someone else's: %+v", r)
+}
+
+func TestRetryAnonymously(t *testing.T) {
+	coded := func(code string) error { return &api.Error{Code: code} }
+	cases := []struct {
+		name     string
+		hasToken bool
+		err      error
+		want     bool
+	}{
+		{"auth required", true, coded("AUTH_REQUIRED"), true},
+		{"token expired", true, coded("TOKEN_EXPIRED"), true},
+		{"token revoked", true, coded("TOKEN_REVOKED"), true},
+		{"token signature", true, coded("TOKEN_SIGNATURE"), true},
+		{"another code", true, coded("NOT_FOUND"), false},
+		{"no token", false, coded("TOKEN_EXPIRED"), false},
+		{"no error", true, nil, false},
+		{"not an api error", true, output.New("AUTH_REQUIRED", "x", "y", nil), false},
+	}
+	for _, c := range cases {
+		if got := retryAnonymously(c.hasToken, c.err); got != c.want {
+			t.Errorf("%s: got %v", c.name, got)
+		}
+	}
+}
+
+func TestRenderFeedbackReceipt(t *testing.T) {
+	cases := []struct {
+		redacted int
+		want     []string
+	}{
+		{0, []string{"Thanks (feedback 01FB)"}},
+		{1, []string{"Thanks (feedback 01FB)", "1 value that looked like credentials was masked before it was stored."}},
+		{2, []string{"Thanks (feedback 01FB)", "2 values that looked like credentials were masked before it was stored."}},
+	}
+	for _, c := range cases {
+		got := renderFeedbackReceipt(api.FeedbackReceipt{ID: "01FB", Message: "Thanks", Redacted: c.redacted})
+		if !reflect.DeepEqual(got, c.want) {
+			t.Errorf("redacted %d: got %q", c.redacted, got)
+		}
+	}
+}
+
+func TestRenderOwnFeedback(t *testing.T) {
+	created := time.Date(2026, 9, 29, 3, 0, 0, 0, time.UTC)
+	items := []api.OwnFeedback{
+		{ID: "01FB", Kind: "bug", Status: "resolved", Org: "acme", App: "crm", SentByYou: true, CreatedAt: created,
+			Message: "whisk deploy printed\nHEALTH_CHECK_FAILED", Note: "The excerpt now names\nthe port."},
+		{ID: "01FC", Kind: "idea", Status: "open", Org: "acme", CreatedAt: created, Message: strings.Repeat("a", 80)},
+	}
+	header := []string{"ID", "WHEN", "KIND", "STATUS", "WHERE", "FROM", "MESSAGE"}
+	rows := [][]string{
+		{"01FB", "2026-09-29 03:00", "bug", "resolved", "acme/crm", "you", "whisk deploy printed HEALTH_CHECK_FAILED"},
+		{"01FC", "2026-09-29 03:00", "idea", "open", "acme", "your org", strings.Repeat("a", 60) + "…"},
+	}
+	cases := []struct {
+		name string
+		page api.OwnFeedbackPage
+		want tabledText
+	}{
+		{"empty", api.OwnFeedbackPage{}, tabledText{Before: "No feedback from you or your org matches. Send some with whisk feedback \"...\".\n"}},
+		{"rows, note and cursor", api.OwnFeedbackPage{Items: items, NextCursor: "01FA"},
+			tabledText{Header: header, Rows: rows, After: "01FB, from the Whisk team: The excerpt now names the port.\nMore with --cursor 01FA. whisk feedback show <id> prints one in full.\n"}},
+		{"no cursor, no note", api.OwnFeedbackPage{Items: items[1:]},
+			tabledText{Header: header, Rows: rows[1:], After: "whisk feedback show <id> prints one in full.\n"}},
+	}
+	for _, c := range cases {
+		if got := renderOwnFeedback(time.UTC, c.page); !reflect.DeepEqual(got, c.want) {
+			t.Errorf("%s:\ngot  %+v\nwant %+v", c.name, got, c.want)
+		}
+	}
+}
+
+func TestFeedbackQuery(t *testing.T) {
+	got := feedbackQuery(api.FeedbackQuery{Status: "resolved", Kind: "bug", Org: "old", Cursor: "c", Limit: 5}, "acme")
+	if want := (api.FeedbackQuery{Status: "resolved", Kind: "bug", Org: "acme", Cursor: "c", Limit: 5}); got != want {
+		t.Errorf("got %+v", got)
+	}
+}
+
+func TestRenderFeedback(t *testing.T) {
+	created := time.Date(2026, 9, 29, 3, 0, 0, 0, time.UTC)
+	resolved := created.Add(time.Hour)
+	cases := []struct {
+		name string
+		f    api.OwnFeedback
+		want string
+	}{
+		{"resolved with a note", api.OwnFeedback{ID: "01FB", Kind: "bug", Status: "resolved", Org: "acme", App: "crm", CreatedAt: created, ResolvedAt: &resolved, Message: "m", Note: "Fixed."},
+			"Feedback 01FB, a bug sent " + "2026-09-29 03:00" + " about acme/crm, is resolved (resolved " + "2026-09-29 04:00" + ").\n\nm\n\nFrom the Whisk team: Fixed.\n"},
+		{"open without a note", api.OwnFeedback{ID: "01FD", Kind: "difficulty", Status: "open", CreatedAt: created, Message: "m"},
+			"Feedback 01FD, a difficulty sent " + "2026-09-29 03:00" + ", is open.\n\nm\n\nThe Whisk team has not resolved it yet.\n"},
+		{"org only", api.OwnFeedback{ID: "01FE", Kind: "idea", Status: "open", Org: "acme", CreatedAt: created, Message: "m", Note: "Noted."},
+			"Feedback 01FE, a idea sent " + "2026-09-29 03:00" + " about acme, is open.\n\nm\n\nFrom the Whisk team: Noted.\n"},
+		{"resolved without a note", api.OwnFeedback{ID: "01FF", Kind: "praise", Status: "resolved", CreatedAt: created, ResolvedAt: &resolved, Message: "m"},
+			"Feedback 01FF, a praise sent " + "2026-09-29 03:00" + ", is resolved (resolved " + "2026-09-29 04:00" + ").\n\nm\n"},
+	}
+	for _, c := range cases {
+		if got := renderFeedback(time.UTC, c.f); got != c.want {
+			t.Errorf("%s:\ngot  %q\nwant %q", c.name, got, c.want)
+		}
 	}
 }

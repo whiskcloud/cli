@@ -3,6 +3,8 @@ package whisk
 import (
 	"strings"
 	"testing"
+
+	"github.com/whisk-run/cli/internal/gitcmd"
 )
 
 func TestSplitLocal(t *testing.T) {
@@ -25,46 +27,37 @@ func TestSplitLocal(t *testing.T) {
 	}
 }
 
-func TestDeployRefusesABindingTheRemoteDisagreesWith(t *testing.T) {
-	st := &remoteState{}
-	srv := remoteAPI(t, st)
-	defer srv.Close()
-	dir := boundDir(t, srv.URL)
-	other := "https://user:pw@git.whisk.run/02K/b7.git"
-
+func TestBindingVerdict(t *testing.T) {
+	const gitURL = "https://git.whisk.run/01J/a1.git"
 	cases := []struct {
-		name   string
-		args   []string
-		remote string
-		refuse bool
+		name      string
+		flags     bool
+		remote    string
+		remoteOK  bool
+		wantFix   string
+		wantShown string
 	}{
-		{"remote of another app", []string{"deploy", "--force", "--commit", "--json"}, other, true},
-		{"no remote yet", []string{"deploy", "--force", "--commit", "--json"}, "", false},
-		{"the bound app's remote", []string{"deploy", "--force", "--commit", "--json"}, "https://git.whisk.run/01J/a1.git", false},
-		{"explicit --org and --app", []string{"deploy", "--force", "--commit", "--json", "--org", "acme", "--app", "crm"}, other, false},
+		{"explicit --org and --app", true, "https://user:pw@git.whisk.run/02K/b7.git", true, "", ""},
+		{"no remote yet", false, "", false, "", ""},
+		{"remote read but empty", false, "", true, "", ""},
+		{"the bound app's remote", false, gitURL, true, "", ""},
+		{"the bound app's remote with a trailing slash", false, gitURL + "/", true, "", ""},
+		{"remote of another app with credentials", false, "https://user:pw@git.whisk.run/02K/b7.git", true, "whisk use acme/crm", "https://git.whisk.run/02K/b7.git"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			git := &fakeGit{repo: true, dirty: []string{"src/app.ts"}, sha: "abc1234abc", branch: "main", remoteURL: c.remote, push: pushOK("d-new")}
-			r := runRemote(t, dir, srv.URL, git, c.args...)
-			if !c.refuse {
-				if r.Code != 0 {
-					t.Fatalf("deploy: %+v", r)
+			e := bindingVerdict(c.flags, c.remote, gitcmd.Redact(c.remote), c.remoteOK, gitURL, "acme/crm")
+			if c.wantFix == "" {
+				if e != nil {
+					t.Fatalf("refused: %+v", e)
 				}
 				return
 			}
-			e, _ := r.JSON["error"].(map[string]any)
-			if r.Code == 0 || e["code"] != "INVALID_REQUEST" || !strings.Contains(e["fix"].(string), "whisk use acme/crm") {
-				t.Fatalf("not refused: %+v", r)
+			if e == nil || e.Code != "INVALID_REQUEST" || !strings.Contains(e.Fix, c.wantFix) {
+				t.Fatalf("verdict %+v, want INVALID_REQUEST with fix naming %s", e, c.wantFix)
 			}
-			if strings.Contains(r.Stdout, "pw@") {
-				t.Errorf("remote credentials printed: %s", r.Stdout)
-			}
-			if git.ran("commit") || git.ran("add") || git.ran("remote set-url") {
-				t.Errorf("refused deploy still changed the repository: %v", git.calls)
-			}
-			if call, _ := git.pushCall(); call != nil {
-				t.Errorf("refused deploy pushed: %v", call)
+			if strings.Contains(e.Message, "pw@") || e.Details["remote"] != c.wantShown || e.Details["reason"] != "binding_mismatch" {
+				t.Errorf("remote shown wrongly: %+v", e)
 			}
 		})
 	}

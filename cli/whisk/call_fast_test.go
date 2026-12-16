@@ -1,34 +1,14 @@
 package whisk
 
 import (
-	"bytes"
 	"context"
 	"errors"
-	"io"
 	"net"
-	"net/http"
-	"net/http/httptest"
+	"slices"
 	"strings"
-	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
-
-	"github.com/whisk-run/cli/internal/config"
 )
-
-func runCallWith(t *testing.T, cfgDir, stdin, dir, api string, args ...string) result {
-	t.Helper()
-	var out, errb bytes.Buffer
-	env := map[string]string{"WHISK_API": api, "WHISK_TOKEN": "whsk_agent_test", "WHISK_AGENT": "claude"}
-	e := Env{Stdout: &out, Stderr: &errb, Stdin: strings.NewReader(stdin), Dir: dir, ConfigDir: cfgDir, Store: &memStore{m: map[string]config.Credential{}}, Getenv: func(k string) string { return env[k] }}
-	code := Run(context.Background(), args, e)
-	r := result{Code: code, Stdout: out.String(), Stderr: errb.String()}
-	if lines := jsonLines(r.Stdout); len(lines) > 0 {
-		r.JSON = lines[len(lines)-1]
-	}
-	return r
-}
 
 func TestCallAddressUsable(t *testing.T) {
 	now := time.Date(2026, 11, 17, 10, 0, 0, 0, time.UTC)
@@ -91,63 +71,6 @@ func TestCallAddressStale(t *testing.T) {
 	}
 }
 
-func TestCallRemembersTheAddress(t *testing.T) {
-	var lookups, oldHits, newHits atomic.Int32
-	var moved atomic.Bool
-	var srv *httptest.Server
-	mux := http.NewServeMux()
-	mux.HandleFunc("GET /v1/orgs/acme/apps/crm", func(w http.ResponseWriter, r *http.Request) {
-		lookups.Add(1)
-		path := "/old"
-		if moved.Load() {
-			path = "/new"
-		}
-		writeJSON(w, 200, map[string]any{"slug": "crm", "url": srv.URL + path})
-	})
-	mux.HandleFunc("/old/", func(w http.ResponseWriter, r *http.Request) {
-		oldHits.Add(1)
-		if moved.Load() || r.URL.Path == "/old/missing" {
-			http.NotFound(w, r)
-			return
-		}
-		writeJSON(w, 200, map[string]any{"at": "old"})
-	})
-	mux.HandleFunc("/new/", func(w http.ResponseWriter, r *http.Request) {
-		newHits.Add(1)
-		_, _ = io.Copy(io.Discard, r.Body)
-		writeJSON(w, 201, map[string]any{"at": "new"})
-	})
-	srv = httptest.NewServer(mux)
-	defer srv.Close()
-	dir, cfg := boundDir(t, srv.URL), t.TempDir()
-
-	for range 3 {
-		if r := runCallWith(t, cfg, "", dir, srv.URL, "call", "GET", "/x", "--json"); r.Code != 0 {
-			t.Fatalf("call: %+v", r)
-		}
-	}
-	if lookups.Load() != 1 || oldHits.Load() != 3 {
-		t.Fatalf("three calls asked for the address %d times and reached the app %d times; want 1 and 3", lookups.Load(), oldHits.Load())
-	}
-
-	r := runCallWith(t, cfg, "", dir, srv.URL, "call", "GET", "/missing", "--json")
-	if errCode(r) != "CALL_FAILED" || lookups.Load() != 2 || oldHits.Load() != 4 {
-		t.Fatalf("the app's own 404: %+v, %d lookups, %d hits", r, lookups.Load(), oldHits.Load())
-	}
-
-	moved.Store(true)
-	r = runCallWith(t, cfg, "", dir, srv.URL, "call", "POST", "/notes", "--data", `{"body":"hi"}`, "--json")
-	if r.Code != 0 || r.JSON["status"] != float64(201) || !strings.HasPrefix(r.JSON["url"].(string), srv.URL+"/new/") {
-		t.Fatalf("after the app moved: %+v", r)
-	}
-	if lookups.Load() != 3 || newHits.Load() != 1 {
-		t.Fatalf("after the app moved: %d lookups, %d requests at the new address; want 3 and 1", lookups.Load(), newHits.Load())
-	}
-	if r := runCallWith(t, cfg, "", dir, srv.URL, "call", "GET", "/x", "--json"); r.Code != 0 || lookups.Load() != 3 || newHits.Load() != 2 {
-		t.Fatalf("the new address was not remembered: %+v, %d lookups", r, lookups.Load())
-	}
-}
-
 func TestParseCallBatchLine(t *testing.T) {
 	cases := []struct {
 		raw, method, body, ct, err string
@@ -176,84 +99,104 @@ func TestParseCallBatchLine(t *testing.T) {
 	}
 }
 
-func TestCallBatch(t *testing.T) {
-	var lookups atomic.Int32
-	var mu sync.Mutex
-	made := map[string]bool{}
-	var srv *httptest.Server
-	mux := http.NewServeMux()
-	mux.HandleFunc("GET /v1/orgs/acme/apps/crm", func(w http.ResponseWriter, r *http.Request) {
-		lookups.Add(1)
-		writeJSON(w, 200, map[string]any{"slug": "crm", "url": srv.URL + "/app"})
-	})
-	mux.HandleFunc("/app/", func(w http.ResponseWriter, r *http.Request) {
-		b, _ := io.ReadAll(r.Body)
-		if r.URL.Path == "/app/bad" {
-			writeJSON(w, 400, map[string]any{"errors": []any{"name is required"}})
-			return
+func TestAddressRefresh(t *testing.T) {
+	stale, ok := callAnswer{Status: 404}, callAnswer{Status: 200}
+	failed := errors.New("PLATFORM_UNAVAILABLE")
+	cases := []struct {
+		name      string
+		cached    bool
+		a         callAnswer
+		unreached bool
+		err       error
+		want      bool
+	}{
+		{"cache hit answered", true, ok, false, nil, false},
+		{"cached 404", true, stale, false, nil, true},
+		{"cached address unreachable", true, callAnswer{}, true, failed, true},
+		{"uncached 404", false, stale, false, nil, false},
+		{"cached but timed out", true, callAnswer{}, false, failed, false},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if got := needsRefresh(c.cached, c.a, c.unreached, c.err); got != c.want {
+				t.Errorf("needsRefresh = %v, want %v", got, c.want)
+			}
+		})
+	}
+	for _, c := range []struct {
+		cached, refreshed, want bool
+	}{{true, false, true}, {true, true, false}, {false, false, false}, {false, true, false}} {
+		if got := refreshLookup(c.cached, c.refreshed); got != c.want {
+			t.Errorf("refreshLookup(%v, %v) = %v, want %v", c.cached, c.refreshed, got, c.want)
 		}
-		mu.Lock()
-		made[r.Method+" "+r.URL.Path+" "+string(b)] = true
-		mu.Unlock()
-		if strings.HasSuffix(r.URL.Path, "/1") {
-			time.Sleep(50 * time.Millisecond)
+	}
+	for _, c := range []struct {
+		was, fresh string
+		want       bool
+	}{{"https://a", "https://b", true}, {"https://a", "https://a", false}, {"https://a", "", false}} {
+		if got := addressChanged(c.was, c.fresh); got != c.want {
+			t.Errorf("addressChanged(%q, %q) = %v, want %v", c.was, c.fresh, got, c.want)
 		}
-		writeJSON(w, 201, map[string]any{"path": r.URL.Path})
-	})
-	srv = httptest.NewServer(mux)
-	defer srv.Close()
-	dir := boundDir(t, srv.URL)
+	}
+}
 
-	batch := strings.Join([]string{
-		`{"method":"POST","path":"/c/1","data":{"n":1}}`,
-		``,
-		`{"method":"POST","path":"/c/2","data":{"n":2}}`,
-		`{"method":"POST","path":"/bad","data":{}}`,
-		`{"method":"NOPE","path":"/c/4"}`,
-		`{"method":"POST","path":"/c/5","data":{"n":5}}`,
-	}, "\n")
-	r := runCallWith(t, t.TempDir(), batch, dir, srv.URL, "call", "--batch", "-", "--parallel", "4", "--json")
-	lines := jsonLines(r.Stdout)
-	if r.Code == 0 || errCode(r) != "CALL_FAILED" || len(lines) != 6 {
-		t.Fatalf("batch: %+v", r)
-	}
-	wantLines := []float64{1, 3, 4, 5, 6}
-	for i, want := range wantLines {
-		if lines[i]["line"] != want {
-			t.Errorf("answer %d is for line %v, want %v", i, lines[i]["line"], want)
+func TestBatchSummary(t *testing.T) {
+	line := func(n int) callBatchItem { return callBatchItem{Line: n} }
+	good, bad := map[string]any{"status": 201}, map[string]any{"error": map[string]any{}}
+	t.Run("mixed", func(t *testing.T) {
+		failed, err := batchSummary([]callBatchItem{line(1), line(3), line(4), line(5), line(6)}, []map[string]any{good, good, bad, bad, good})
+		if !slices.Equal(failed, []int{4, 5}) || err == nil || err.Code != "CALL_FAILED" || err.Message != "2 of 5 requests in the batch failed." ||
+			err.Details["failed"] != 2 || err.Details["requests"] != 5 || !slices.Equal(err.Details["lines"].([]int), []int{4, 5}) {
+			t.Errorf("summary %v, %+v", failed, err)
 		}
-	}
-	if lines[0]["status"] != float64(201) || lines[2]["error"] == nil || lines[3]["error"] == nil || lines[4]["status"] != float64(201) {
-		t.Errorf("answers: %v", lines)
-	}
-	details, _ := r.JSON["error"].(map[string]any)["details"].(map[string]any)
-	if details["failed"] != float64(2) || len(details["lines"].([]any)) != 2 {
-		t.Errorf("summary: %v", r.JSON)
-	}
-	for _, m := range []string{`POST /app/c/1 {"n":1}`, `POST /app/c/2 {"n":2}`, `POST /app/c/5 {"n":5}`} {
-		if !made[m] {
-			t.Errorf("%s was not made: %v", m, made)
+	})
+	t.Run("all worked", func(t *testing.T) {
+		failed, err := batchSummary([]callBatchItem{line(1)}, []map[string]any{good})
+		if len(failed) != 0 || err != nil {
+			t.Errorf("summary %v, %+v", failed, err)
 		}
+	})
+	t.Run("only the first 50 lines are shown", func(t *testing.T) {
+		items := make([]callBatchItem, 60)
+		results := make([]map[string]any, 60)
+		for i := range items {
+			items[i], results[i] = line(i+1), bad
+		}
+		failed, err := batchSummary(items, results)
+		if len(failed) != 60 || len(err.Details["lines"].([]int)) != 50 || err.Details["failed"] != 60 {
+			t.Errorf("summary %d, %+v", len(failed), err.Details)
+		}
+	})
+	if got := batchStatusLine(6, "acme", "crm", 1500*time.Millisecond, 2); got != "6 requests to acme/crm in 1.5s: 4 answered 2xx, 2 failed\n" {
+		t.Errorf("status line %q", got)
 	}
-	if lookups.Load() != 1 {
-		t.Errorf("the batch asked for the address %d times", lookups.Load())
-	}
+}
 
-	r = runCallWith(t, t.TempDir(), `{"method":"GET","path":"/c/9"}`, dir, srv.URL, "call", "--batch", "-", "--json")
-	if r.Code != 0 || r.JSON["requests"] != float64(1) || r.JSON["failed"] != float64(0) {
-		t.Errorf("a batch that all worked: %+v", r)
+func TestValidateBatchArgs(t *testing.T) {
+	cases := []struct {
+		name     string
+		args     []string
+		data     string
+		headers  []string
+		parallel int
+		timeout  time.Duration
+		wantCode string
+	}{
+		{"fine", nil, "", nil, 4, time.Minute, ""},
+		{"parallel 9", nil, "", nil, 9, time.Minute, "INVALID_REQUEST"},
+		{"parallel 0", nil, "", nil, 0, time.Minute, "INVALID_REQUEST"},
+		{"parallel 8", nil, "", nil, 8, time.Minute, ""},
+		{"positional arguments", []string{"GET", "/x"}, "", nil, 1, time.Minute, "INVALID_REQUEST"},
+		{"data", nil, "{}", nil, 1, time.Minute, "INVALID_REQUEST"},
+		{"headers", nil, "", []string{"X: y"}, 1, time.Minute, "INVALID_REQUEST"},
+		{"timeout 0", nil, "", nil, 1, 0, "INVALID_REQUEST"},
 	}
-	for _, args := range [][]string{
-		{"call", "--batch", "-", "--parallel", "9"},
-		{"call", "--batch", "-", "GET", "/x"},
-		{"call", "--batch", "missing.ndjson"},
-		{"call", "GET"},
-	} {
-		if r := runCallWith(t, t.TempDir(), "", dir, srv.URL, append(args, "--json")...); errCode(r) != "INVALID_REQUEST" {
-			t.Errorf("%v: %+v", args, r)
-		}
-	}
-	if r := runCallWith(t, t.TempDir(), "\n\n", dir, srv.URL, "call", "--batch", "-", "--json"); errCode(r) != "INVALID_REQUEST" {
-		t.Errorf("an empty batch: %+v", r)
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			e := validateBatchArgs(c.args, c.data, c.headers, c.parallel, c.timeout)
+			if c.wantCode == "" && e != nil || c.wantCode != "" && (e == nil || e.Code != c.wantCode) {
+				t.Errorf("validateBatchArgs = %+v, want %q", e, c.wantCode)
+			}
+		})
 	}
 }

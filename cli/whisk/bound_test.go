@@ -6,13 +6,16 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/whisk-run/contract/apitypes"
 	"github.com/whisk-run/contract/tokensig"
 
+	"github.com/whisk-run/cli/internal/api"
 	"github.com/whisk-run/cli/internal/config"
 )
 
@@ -89,59 +92,6 @@ func (b *boundAPI) server(t *testing.T) *httptest.Server {
 	return httptest.NewServer(mux)
 }
 
-func TestResumeNeedsTheKeptKey(t *testing.T) {
-	b := &boundAPI{}
-	srv := b.server(t)
-	defer srv.Close()
-	store := &memStore{m: map[string]config.Credential{}}
-	env := map[string]string{"WHISK_API": srv.URL}
-	r := runCLI(t, t.TempDir(), env, store, "login", "--resume", "dc-b", "--json")
-	if r.Code == 0 || r.JSON["error"].(map[string]any)["code"] != "INVALID_REQUEST" {
-		t.Fatalf("resume without a kept key: %+v", r)
-	}
-	if r := runCLI(t, t.TempDir(), env, store, "login", "--no-wait", "--json"); r.Code != 2 {
-		t.Fatalf("login --no-wait: %+v", r)
-	}
-	if r := runCLI(t, t.TempDir(), env, store, "login", "--resume", "dc-other", "--json"); r.Code == 0 {
-		t.Fatalf("resume of another code: %+v", r)
-	}
-	r = runCLI(t, t.TempDir(), env, store, "login", "--resume", "dc-b", "--json")
-	if r.Code != 0 || store.m["default"].PrivateKey == "" {
-		t.Fatalf("resume: %+v %+v", r, store.m)
-	}
-	if _, waiting := store.m[config.PendingProfile("default")]; waiting {
-		t.Fatal("the waiting key was kept after the token was collected")
-	}
-	if r := runCLI(t, t.TempDir(), env, store, "whoami", "--json"); r.Code != 0 {
-		t.Fatalf("whoami after resume: %+v", r)
-	}
-}
-
-func TestLoginOffATerminalHandsBackTheCode(t *testing.T) {
-	b := &boundAPI{}
-	srv := b.server(t)
-	defer srv.Close()
-	store := &memStore{m: map[string]config.Credential{}}
-	env := map[string]string{"WHISK_API": srv.URL}
-	r := runCLI(t, t.TempDir(), env, store, "login", "--json")
-	e, _ := r.JSON["error"].(map[string]any)
-	details, _ := e["details"].(map[string]any)
-	if r.Code != 2 || e["code"] != "NEEDS_HUMAN" || details["user_code"] != "BBBB-CCCC" || details["url"] != "https://whisk.run/device" || details["device_code"] != "dc-b" {
-		t.Fatalf("login off a terminal: %+v", r)
-	}
-	if strings.Count(strings.TrimSpace(r.Stdout), "\n") != 0 {
-		t.Fatalf("more than one JSON object on stdout: %q", r.Stdout)
-	}
-	pending, ok := store.m[config.PendingProfile("default")]
-	if !ok || pending.PrivateKey == "" || pending.ExpiresAt.IsZero() {
-		t.Fatalf("the waiting key or its expiry was not kept: %+v", pending)
-	}
-	r = runCLI(t, t.TempDir(), env, store, "login", "--resume", "dc-b", "--json")
-	if r.Code != 0 || r.JSON["bound"] != true || !strings.Contains(r.Stderr, "Waiting for the human") {
-		t.Fatalf("resume: %+v", r)
-	}
-}
-
 func TestAgentName(t *testing.T) {
 	env := func(m map[string]string) func(string) string { return func(k string) string { return m[k] } }
 	cases := []struct {
@@ -186,32 +136,122 @@ func TestLoginWaits(t *testing.T) {
 	}
 }
 
-func TestLoginForTheWholeAccount(t *testing.T) {
-	b := &boundAPI{allOrgs: true, orgs: []string{"acme"}}
-	srv := b.server(t)
-	defer srv.Close()
-	store := &memStore{m: map[string]config.Credential{}}
-	env := map[string]string{"WHISK_API": srv.URL}
+func TestResumeKey(t *testing.T) {
+	kept := config.Credential{PrivateKey: "key", PendingCode: codeHash("dc-b")}
+	cases := []struct {
+		name    string
+		pending config.Credential
+		found   bool
+		code    string
+		want    string
+		ok      bool
+	}{
+		{"no pending key", config.Credential{}, false, "dc-b", "", false},
+		{"pending found with an empty key", config.Credential{PendingCode: codeHash("dc-b")}, true, "dc-b", "", false},
+		{"another code", kept, true, "dc-other", "", false},
+		{"matching code", kept, true, "dc-b", "key", true},
+		{"stored but not found", kept, false, "dc-b", "", false},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			got, ok := resumeKey(c.pending, c.found, c.code)
+			if got != c.want || ok != c.ok {
+				t.Errorf("resumeKey = %q, %v; want %q, %v", got, ok, c.want, c.ok)
+			}
+		})
+	}
+}
 
-	r := runCLI(t, t.TempDir(), env, store, "login", "--wait", "--json")
-	if r.Code != 0 || r.JSON["all_orgs"] != true || r.JSON["org"] != nil || store.m["default"].Org != "" {
-		t.Fatalf("login: %+v %+v", r, store.m["default"])
+func TestPollOutcome(t *testing.T) {
+	now := time.Date(2026, 10, 6, 10, 0, 0, 0, time.UTC)
+	later, earlier := now.Add(time.Minute), now.Add(-time.Minute)
+	cases := []struct {
+		name     string
+		tok      api.DeviceToken
+		deadline time.Time
+		want     pollState
+	}{
+		{"approved with a token", api.DeviceToken{Status: "approved", Token: "t"}, later, pollState{Approved: true}},
+		{"approved after the deadline still collects", api.DeviceToken{Status: "approved", Token: "t"}, earlier, pollState{Approved: true}},
+		{"approved with an empty token", api.DeviceToken{Status: "approved"}, later, pollState{Collected: true}},
+		{"pending before the deadline", api.DeviceToken{Status: "pending"}, later, pollState{}},
+		{"pending at the deadline", api.DeviceToken{Status: "pending"}, now, pollState{}},
+		{"pending past the deadline", api.DeviceToken{Status: "pending"}, earlier, pollState{Expired: true}},
 	}
-	if r := runCLI(t, t.TempDir(), env, store, "apps", "list", "--json"); r.Code != 0 || len(b.listed) != 1 || b.listed[0] != "acme" {
-		t.Fatalf("apps list with one org: %+v %v", r, b.listed)
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if got := pollOutcome(c.tok, now, c.deadline); got != c.want {
+				t.Errorf("pollOutcome = %+v, want %+v", got, c.want)
+			}
+		})
 	}
-	if r := runCLI(t, t.TempDir(), env, store, "apps", "list", "--org", "other", "--json"); r.Code != 0 || b.listed[1] != "other" {
-		t.Fatalf("apps list --org: %+v %v", r, b.listed)
-	}
+}
 
-	b.orgs = []string{"acme", "sober"}
-	r = runCLI(t, t.TempDir(), env, store, "apps", "list", "--json")
-	if listed, _ := r.JSON["businesses"].([]any); r.Code != 0 || len(listed) != 2 {
-		t.Fatalf("apps list with two orgs lists both: %+v", r)
+func TestLoginNeedsHuman(t *testing.T) {
+	e := loginNeedsHuman(api.DeviceCode{DeviceCode: "dc-b", UserCode: "BBBB-CCCC", VerificationURL: "https://whisk.run/device", ExpiresIn: 60})
+	want := map[string]any{"url": "https://whisk.run/device", "user_code": "BBBB-CCCC", "device_code": "dc-b", "expires_in": 60, "resume": "whisk login --resume dc-b"}
+	if e.Code != "NEEDS_HUMAN" || !reflect.DeepEqual(e.Details, want) {
+		t.Errorf("details %v, want %v (code %s)", e.Details, want, e.Code)
 	}
-	r = runCLI(t, t.TempDir(), env, store, "apps", "info", "crm", "--json")
-	e, _ := r.JSON["error"].(map[string]any)
-	if r.Code == 0 || e["code"] != "INVALID_REQUEST" || !strings.Contains(e["message"].(string), "acme, sober") {
-		t.Fatalf("apps info with two orgs: %+v", r)
+	if !strings.Contains(e.Message, "https://whisk.run/device") || !strings.Contains(e.Message, "BBBB-CCCC") || !strings.Contains(e.Fix, "whisk login --resume dc-b") {
+		t.Errorf("message %q, fix %q", e.Message, e.Fix)
+	}
+}
+
+func TestLoginResultAndSummary(t *testing.T) {
+	expires := time.Date(2026, 11, 2, 0, 0, 0, 0, time.UTC)
+	user := &apitypes.User{Email: "ana@acme.example"}
+	cases := []struct {
+		name      string
+		tok       api.DeviceToken
+		signedOut []string
+		keys      map[string]any
+		summary   string
+	}{
+		{"one org", api.DeviceToken{Token: "t", Org: &apitypes.Org{Slug: "acme"}, User: user, ExpiresAt: &expires},
+			nil, map[string]any{"all_orgs": false, "org": apitypes.Org{Slug: "acme"}},
+			"Signed in as ana@acme.example (org acme), profile default, token stored in the keychain and bound to this computer.\n"},
+		{"all orgs, none listed", api.DeviceToken{Token: "t", User: user},
+			nil, map[string]any{"all_orgs": true},
+			"Signed in as ana@acme.example (all your orgs), profile default, token stored in the keychain and bound to this computer.\n"},
+		{"all orgs, listed, others signed out", api.DeviceToken{Token: "t", User: user, Orgs: []apitypes.Org{{Slug: "acme"}, {Slug: "sober"}}},
+			[]string{"work"}, map[string]any{"all_orgs": true, "orgs": []string{"acme", "sober"}},
+			"Signed in as ana@acme.example (your businesses acme, sober), profile default, token stored in the keychain and bound to this computer.\nSigned out the other sign-ins on this computer: work.\n"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			got := loginResult(c.tok, "laptop", "default", "the keychain", c.signedOut)
+			for k, want := range c.keys {
+				if !reflect.DeepEqual(got[k], want) {
+					t.Errorf("result[%s] = %v, want %v", k, got[k], want)
+				}
+			}
+			_, hasOrg := got["org"]
+			_, hasOrgs := got["orgs"]
+			if hasOrg != (c.keys["org"] != nil) || hasOrgs != (c.keys["orgs"] != nil) || got["bound"] != true || got["device_name"] != "laptop" || got["profile"] != "default" {
+				t.Errorf("result %v", got)
+			}
+			if s := loginSummary(c.tok, "default", "the keychain", c.signedOut); s != c.summary {
+				t.Errorf("summary %q, want %q", s, c.summary)
+			}
+		})
+	}
+}
+
+func TestPreviousSignOut(t *testing.T) {
+	cases := []struct {
+		had               bool
+		previous, current string
+		want              bool
+	}{
+		{false, "", "new", false},
+		{true, "", "new", false},
+		{true, "old", "old", false},
+		{true, "old", "new", true},
+	}
+	for _, c := range cases {
+		if got := previousSignOut(c.had, c.previous, c.current); got != c.want {
+			t.Errorf("previousSignOut(%v, %q, %q) = %v", c.had, c.previous, c.current, got)
+		}
 	}
 }

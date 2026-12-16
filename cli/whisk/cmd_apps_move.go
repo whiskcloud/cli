@@ -142,28 +142,6 @@ func moveEnded(s apitypes.AppMoveStatus) bool {
 	return s == apitypes.AppMoveDone || s == apitypes.AppMoveFailed || s == apitypes.AppMoveCancelled
 }
 
-func followMove(ctx context.Context, client *api.Client, org, appID string, log io.Writer, every time.Duration) (api.AppMove, error) {
-	last := ""
-	for {
-		m, err := api.Call(ctx, client, endpoints.GetMove, org, appID)
-		if err != nil {
-			return m, err
-		}
-		if now := followLine(m); now != last {
-			fmt.Fprintln(log, now)
-			last = now
-		}
-		if moveEnded(m.Status) {
-			return m, nil
-		}
-		select {
-		case <-ctx.Done():
-			return m, ctx.Err()
-		case <-time.After(every):
-		}
-	}
-}
-
 func followLine(m api.AppMove) string {
 	line := fmt.Sprintf("move: %s, %s", m.Status, m.Step)
 	if m.Files != nil && m.Step == apitypes.MoveStepFiles && m.Files.Total > 0 {
