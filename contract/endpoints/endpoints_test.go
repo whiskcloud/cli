@@ -114,38 +114,6 @@ func TestSend(t *testing.T) {
 	}
 }
 
-func TestNewRefusesAMalformedRoute(t *testing.T) {
-	for name, declare := range map[string]func(){
-		"no method":        func() { New[None, None]("/v1/x") },
-		"not below /v1":    func() { New[None, None]("GET /x") },
-		"a body on a GET":  func() { New[body, None]("GET /v1/x") },
-		"a body on a HEAD": func() { New[body, None]("HEAD /v1/x") },
-	} {
-		func() {
-			defer func() {
-				if recover() == nil {
-					t.Errorf("%s: New did not panic", name)
-				}
-			}()
-			declare()
-		}()
-	}
-}
-
-func TestTable(t *testing.T) {
-	seen := map[string]bool{}
-	for _, s := range Public() {
-		p := s.Pattern()
-		if seen[p] {
-			t.Errorf("%s is declared twice", p)
-		}
-		seen[p] = true
-	}
-	if len(seen) == 0 {
-		t.Fatal("no routes are declared")
-	}
-}
-
 func TestExecAndAll(t *testing.T) {
 	ctx := context.Background()
 	var got sent

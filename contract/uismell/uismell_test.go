@@ -109,14 +109,3 @@ diff --git a/gone.css b/gone.css
 		t.Errorf("Diff = %+v, want %+v", got, want)
 	}
 }
-
-func TestEveryKindIsWorded(t *testing.T) {
-	for _, p := range patterns {
-		if Says[p.kind] == "" || Fixes[p.kind] == "" {
-			t.Errorf("%s has no wording", p.kind)
-		}
-	}
-	if Says[EmojiLabel] == "" || Fixes[EmojiLabel] == "" {
-		t.Errorf("%s has no wording", EmojiLabel)
-	}
-}

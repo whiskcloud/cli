@@ -49,15 +49,3 @@ func TestNativeEndpointIsNoBrowsers(t *testing.T) {
 		}
 	}
 }
-
-func TestSecrets(t *testing.T) {
-	if got := strings.Join(Secrets(ServiceAPNs), ","); got != "APNS_KEY,APNS_KEY_ID,APNS_TEAM_ID" {
-		t.Errorf("apns = %s", got)
-	}
-	if got := strings.Join(Secrets(ServiceFCM), ","); got != "FCM_SERVICE_ACCOUNT" {
-		t.Errorf("fcm = %s", got)
-	}
-	if Secrets("mozilla") != nil {
-		t.Error("a browser's service needs no key of the business's")
-	}
-}

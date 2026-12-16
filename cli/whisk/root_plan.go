@@ -29,6 +29,7 @@ func terminalStreams(json bool, name string) bool {
 	return !json && !machineProtocol[name]
 }
 
+//whisk:whole
 func terminalEnv(env Env) Env {
 	return Env{
 		Stdin: env.Stdin, Stdout: output.Terminal(env.Stdout), Stderr: output.Terminal(env.Stderr),

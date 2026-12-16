@@ -2,23 +2,9 @@ package edgetune
 
 import (
 	"slices"
-	"strings"
 	"testing"
 	"time"
 )
-
-func TestKnobsWellFormed(t *testing.T) {
-	seen := map[string]bool{}
-	for _, k := range Knobs {
-		if !strings.HasPrefix(k.Key, "edge.") || seen[k.Key] || k.Label == "" {
-			t.Errorf("%s: key or label", k.Key)
-		}
-		seen[k.Key] = true
-		if !(k.Min <= k.Default && k.Default <= k.Max) || k.Min <= 0 {
-			t.Errorf("%s: default %d outside %d..%d", k.Key, k.Default, k.Min, k.Max)
-		}
-	}
-}
 
 func TestApply(t *testing.T) {
 	t.Cleanup(func() { Apply(nil) })

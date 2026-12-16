@@ -19,6 +19,7 @@ func TestAmbiguous(t *testing.T) {
 		{"/files/report%20q3.pdf", false},
 		{"/public/..", true},
 		{"/public/../private", true},
+		{"/public/x/../../admin", true},
 		{"/public/./x", true},
 		{"/public/%2e%2e/private", true},
 		{"/public/%2E%2E/private", true},
@@ -39,14 +40,6 @@ func TestAmbiguous(t *testing.T) {
 	for _, c := range cases {
 		if got := Ambiguous(c.path); got != c.want {
 			t.Errorf("Ambiguous(%q) = %v, want %v", c.path, got, c.want)
-		}
-	}
-}
-
-func TestAmbiguousCoversDotTraversal(t *testing.T) {
-	for _, p := range []string{"/public/../admin", "/public/%2e%2e/admin", "/public/x/../../admin"} {
-		if Match("/public/**", p) && !Ambiguous(p) {
-			t.Errorf("%q matches /public/** and is not refused", p)
 		}
 	}
 }

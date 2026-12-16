@@ -6,8 +6,6 @@ import (
 	"strings"
 	"testing"
 	"time"
-
-	"github.com/whisk-run/contract/manifest"
 )
 
 func TestResolve(t *testing.T) {
@@ -210,11 +208,5 @@ func TestSafeName(t *testing.T) {
 		if got := SafeName(in); got != want {
 			t.Errorf("SafeName(%q) = %q, want %q", in, got, want)
 		}
-	}
-}
-
-func TestSourceNameIsTheManifests(t *testing.T) {
-	if SourceName != manifest.InboxSource {
-		t.Fatalf("inbound.SourceName %q, manifest.InboxSource %q", SourceName, manifest.InboxSource)
 	}
 }

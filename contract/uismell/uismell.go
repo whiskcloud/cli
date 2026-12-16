@@ -9,6 +9,7 @@ import (
 	"unicode/utf8"
 )
 
+//whisk:enum
 type Kind string
 
 const (

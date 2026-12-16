@@ -5,6 +5,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/whisk-run/contract/manifest"
 )
 
 const (
@@ -41,7 +43,7 @@ func Dropped(reason string) bool {
 	return false
 }
 
-const SourceName = "inbox"
+const SourceName = manifest.InboxSource
 
 const Preset = "email"
 
