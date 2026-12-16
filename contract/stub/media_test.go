@@ -2,93 +2,194 @@ package stub
 
 import (
 	"bytes"
-	"encoding/json"
+	"errors"
 	"image/png"
-	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
 
-	"github.com/whisk-run/contract/apitypes"
+	werrors "github.com/whisk-run/contract/errors"
 	"github.com/whisk-run/contract/medialink"
 )
 
-func TestMediaLinks(t *testing.T) {
-	app := echoApp(t, nil)
-	defer app.Close()
-	s := newTestStub(t, app)
-	s.edgeURL = "http://127.0.0.1:3000"
-	api, e := newAPI(s), newEdge(s)
-	linksPath := "/v1/orgs/" + s.orgID + "/apps/" + s.appID + "/uploads/links"
-	bearer := map[string]string{"Authorization": "Bearer " + s.serviceToken}
-
-	if rec, _ := get(t, api, "POST", linksPath, nil, `{"paths":["/.whisk/img/01UP"]}`); rec.Code != 401 {
-		t.Fatalf("without the service token: %d", rec.Code)
-	}
-	for _, body := range []string{
-		`{"paths":[]}`, `{"paths":["/notes"]}`, `{"paths":["/.whisk/img/01UP?w=0"]}`,
-		`{"paths":["/.whisk/img/01UP?w=1&sig=x"]}`, `{"paths":["/.whisk/img/01UP"],"expires_in":5}`, `nope`,
+func TestStubImageSize(t *testing.T) {
+	for _, tc := range []struct {
+		query string
+		w, h  int
+		bad   string
+	}{
+		{"", 640, 480, ""},
+		{"w=200", 200, 150, ""},
+		{"h=90", 120, 90, ""},
+		{"w=200&h=50", 200, 50, ""},
+		{"w=1", 1, 1, ""},
+		{"w=4096", 4096, 3072, ""},
+		{"w=0", 0, 0, "w=0 is not a whole number"},
+		{"w=4097", 0, 0, "w=4097"},
+		{"h=-1", 0, 0, "h=-1"},
+		{"w=abc", 0, 0, "w=abc"},
+		{"w=200&h=0", 0, 0, "h=0"},
 	} {
-		if rec, out := get(t, api, "POST", linksPath, bearer, body); rec.Code != 400 || out == nil {
-			t.Errorf("%s: %d %s", body, rec.Code, rec.Body.String())
+		q, _ := url.ParseQuery(tc.query)
+		w, h, err := stubImageSize(q)
+		if tc.bad != "" {
+			if err == nil || !strings.Contains(err.Error(), tc.bad) {
+				t.Errorf("%q: err = %v, want one naming %q", tc.query, err, tc.bad)
+			}
+			continue
+		}
+		if err != nil || w != tc.w || h != tc.h {
+			t.Errorf("%q: %d x %d, %v; want %d x %d", tc.query, w, h, err, tc.w, tc.h)
 		}
 	}
-	req := httptest.NewRequest("POST", linksPath, strings.NewReader(`{"paths":["/.whisk/img/01UP?w=200","/.whisk/media/01VID/embed"],"expires_in":600}`))
-	req.Header.Set("Authorization", bearer["Authorization"])
-	rec := httptest.NewRecorder()
-	api.ServeHTTP(rec, req)
-	var links apitypes.MediaLinks
-	if err := json.Unmarshal(rec.Body.Bytes(), &links); err != nil || rec.Code != 200 || len(links.Links) != 2 {
-		t.Fatalf("sign: %d %s", rec.Code, rec.Body.String())
+	cfg, err := png.DecodeConfig(bytes.NewReader(greyPNG(200, 150)))
+	if err != nil || cfg.Width != 200 || cfg.Height != 150 {
+		t.Errorf("greyPNG = %+v, %v", cfg, err)
 	}
-	img := links.Links[0]
-	if img.ID != "01UP" || !strings.HasPrefix(img.Path, "/.whisk/img/01UP?w=200&exp=") || img.URL != s.edgeURL+img.Path {
-		t.Fatalf("image link: %+v", img)
-	}
-	if life := time.Until(links.ExpiresAt); life > 10*time.Minute || life < 7*time.Minute {
-		t.Errorf("a ten-minute link lives %s", life)
-	}
+}
 
-	rec, _ = get(t, e, "GET", img.Path, nil, "")
-	cfg, err := png.DecodeConfig(bytes.NewReader(rec.Body.Bytes()))
-	if rec.Code != 200 || err != nil || cfg.Width != 200 || cfg.Height != 150 || !strings.HasPrefix(rec.Header().Get("Cache-Control"), "private, max-age=") {
-		t.Fatalf("signed, signed out: %d %v %dx%d %s", rec.Code, err, cfg.Width, cfg.Height, rec.Header().Get("Cache-Control"))
-	}
-	for name, path := range map[string]string{
-		"a larger size":   strings.Replace(img.Path, "w=200", "w=400", 1),
-		"another upload":  strings.Replace(img.Path, "01UP", "01UQ", 1),
-		"a later expiry":  strings.Replace(img.Path, "exp=", "exp=9", 1),
-		"another key":     strings.Replace(img.Path, "kid=1", "kid=2", 1),
-		"no signature":    img.Path[:strings.Index(img.Path, "&sig=")+5],
-		"the media paths": strings.Replace(img.Path, "/.whisk/img/", "/.whisk/media/", 1),
+func TestMediaGate(t *testing.T) {
+	refused := &werrors.Body{}
+	for _, tc := range []struct {
+		name                 string
+		present              bool
+		refused              *werrors.Body
+		signedIn, navigation bool
+		want                 string
+	}{
+		{"a good link, signed out", true, nil, false, false, gateServe},
+		{"a bad link, even signed in", true, refused, true, false, gateRefuseLink},
+		{"no link, signed in", false, nil, true, false, gateServe},
+		{"no link, signed out, a page", false, nil, false, true, gateLogin},
+		{"no link, signed out, a fetch", false, nil, false, false, gateUnsigned},
+		{"a good link, a page, signed out", true, nil, false, true, gateServe},
 	} {
-		rec, out := get(t, e, "GET", path, map[string]string{"Cookie": sessionCookie + "=sess"}, "")
-		if rec.Code != 403 || !strings.Contains(rec.Body.String(), "MEDIA_LINK_INVALID") || rec.Header().Get("Cache-Control") != "no-store" {
-			t.Errorf("%s, even signed in: %d %v", name, rec.Code, out)
+		if got := mediaGate(tc.present, tc.refused, tc.signedIn, tc.navigation); got != tc.want {
+			t.Errorf("%s: mediaGate = %q, want %q", tc.name, got, tc.want)
 		}
 	}
-	past := time.Now().Add(-time.Minute).Unix()
-	res, _ := medialink.Resource("/.whisk/img/01UP", map[string][]string{"w": {"200"}})
-	expired := medialink.SignedPath("/.whisk/img/01UP?w=200", past, 1, medialink.Sign(s.mediaKey, s.appID, res, past, 1))
-	if rec, _ := get(t, e, "GET", expired, nil, ""); rec.Code != 403 || !strings.Contains(rec.Body.String(), "MEDIA_LINK_EXPIRED") {
-		t.Errorf("expired: %d %s", rec.Code, rec.Body.String())
+	if b := mediaUnsignedBody(); b.Error.Code != "AUTH_REQUIRED" || b.Error.Fix == "" {
+		t.Errorf("unsigned body = %+v", b.Error)
 	}
-	if rec, _ := get(t, e, "GET", "/.whisk/img/01UP?w=200", nil, ""); rec.Code != 401 || !strings.Contains(rec.Body.String(), "AUTH_REQUIRED") {
-		t.Errorf("unsigned, signed out: %d", rec.Code)
+	for path, want := range map[string]string{"/.whisk/media/01V": "no video or audio", "/.whisk/file/01D": "no file to give", "/.whisk/img/01I": ""} {
+		got := mediaNotKept(path)
+		if (want == "") != (got == nil) || (got != nil && (!strings.Contains(got.Error.Message, want) || got.Error.Fix == "")) {
+			t.Errorf("mediaNotKept(%q) = %+v, want one saying %q", path, got, want)
+		}
 	}
-	if rec, _ := get(t, e, "GET", "/.whisk/img/01UP?w=200", map[string]string{"Sec-Fetch-Mode": "navigate", "Accept": "text/html"}, ""); rec.Code != 302 {
-		t.Errorf("unsigned navigation, signed out: %d", rec.Code)
+	if b := imageSizeBody(errors.New("w=0 is wrong")); b.Error.Code != "INVALID_REQUEST" || b.Error.Fix == "" {
+		t.Errorf("image size body = %+v", b.Error)
 	}
-	if rec, _ := get(t, e, "GET", "/.whisk/img/01UP?h=90", map[string]string{"Cookie": sessionCookie + "=sess"}, ""); rec.Code != 200 || rec.Header().Get("Content-Type") != "image/png" {
-		t.Errorf("unsigned, signed in: %d", rec.Code)
+	if !mediaPath("/.whisk/img/x") || !mediaPath("/.whisk/media/x") || !mediaPath("/.whisk/file/x") || mediaPath("/notes") || mediaPath("/.whisk/login") {
+		t.Error("mediaPath")
 	}
-	if rec, _ := get(t, e, "GET", links.Links[1].Path, nil, ""); rec.Code != 404 || !strings.Contains(rec.Body.String(), "keeps no uploads") {
-		t.Errorf("a signed media link verifies and finds nothing kept: %d %s", rec.Code, rec.Body.String())
+}
+
+func TestMediaCacheControl(t *testing.T) {
+	now := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		name    string
+		signed  bool
+		expires time.Time
+		want    string
+	}{
+		{"signed in", false, time.Time{}, "private, max-age=300"},
+		{"a link with a day left", true, now.Add(24 * time.Hour), "private, max-age=300"},
+		{"a link with a minute left", true, now.Add(time.Minute), "private, max-age=60"},
+		{"a link that just ended", true, now.Add(-time.Second), "private, max-age=0"},
+	} {
+		if got := mediaCacheControl(tc.signed, tc.expires, now); got != tc.want {
+			t.Errorf("%s: %q, want %q", tc.name, got, tc.want)
+		}
 	}
-	if rec, _ := get(t, e, "GET", "/.whisk/file/01DOC", nil, ""); rec.Code != 401 || !strings.Contains(rec.Body.String(), "AUTH_REQUIRED") {
-		t.Errorf("a file, signed out: %d", rec.Code)
+}
+
+func TestJudgeLink(t *testing.T) {
+	s := &stub{mediaKey: []byte("0123456789abcdef0123456789abcdef"), appID: "01APP"}
+	now := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
+	path := "/.whisk/img/01UP"
+	sign := func(exp time.Time, kid int, query string) url.Values {
+		q, _ := url.ParseQuery(query)
+		res, _ := medialink.Resource(path, q)
+		sig := medialink.Sign(s.mediaKey, s.appID, res, exp.Unix(), kid)
+		q.Set("exp", itoa(exp.Unix()))
+		q.Set("kid", itoa(int64(kid)))
+		q.Set("sig", sig)
+		return q
 	}
-	if rec, _ := get(t, e, "GET", "/.whisk/file/01DOC", map[string]string{"Cookie": sessionCookie + "=sess"}, ""); rec.Code != 404 || !strings.Contains(rec.Body.String(), "keeps no uploads") {
-		t.Errorf("a file, signed in: %d %s", rec.Code, rec.Body.String())
+	future := now.Add(10 * time.Minute)
+	good := sign(future, 1, "w=200")
+	if exp, refused := s.judgeLink(path, good, now); refused != nil || !exp.Equal(future) {
+		t.Fatalf("a good link: %v, %v", exp, refused)
+	}
+	changed := sign(future, 1, "w=200")
+	changed.Set("w", "400")
+	other := sign(future, 1, "w=200")
+	for name, tc := range map[string]struct {
+		path string
+		q    url.Values
+		code string
+	}{
+		"a larger size":      {path, changed, "MEDIA_LINK_INVALID"},
+		"another upload":     {"/.whisk/img/01UQ", good, "MEDIA_LINK_INVALID"},
+		"another key":        {path, sign(future, 2, "w=200"), "MEDIA_LINK_INVALID"},
+		"no signature":       {path, url.Values{"exp": {"1"}, "kid": {"1"}}, "MEDIA_LINK_INVALID"},
+		"an unsignable path": {"/notes", other, "MEDIA_LINK_INVALID"},
+		"expired":            {path, sign(now.Add(-time.Minute), 1, "w=200"), "MEDIA_LINK_EXPIRED"},
+	} {
+		_, refused := s.judgeLink(tc.path, tc.q, now)
+		if refused == nil || refused.Error.Code != tc.code || refused.Error.Fix == "" {
+			t.Errorf("%s: refused = %+v, want %s", name, refused, tc.code)
+		}
+	}
+}
+
+func TestLinksRules(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		expiresIn int64
+		paths     []string
+		ok        bool
+	}{
+		{"one image", 0, []string{"/.whisk/img/01UP"}, true},
+		{"ten minutes", 600, []string{"/.whisk/img/01UP"}, true},
+		{"too short", 5, []string{"/.whisk/img/01UP"}, false},
+		{"too long", 43201, []string{"/.whisk/img/01UP"}, false},
+		{"no paths", 0, nil, false},
+		{"too many paths", 0, make([]string, medialink.MaxLinks+1), false},
+	} {
+		ttl, problem := linksProblem(tc.expiresIn, tc.paths)
+		if (problem == nil) != tc.ok || (tc.ok && ttl <= 0) || (!tc.ok && (problem.Error.Code != "INVALID_REQUEST" || problem.Error.Fix == "")) {
+			t.Errorf("%s: linksProblem = %v, %+v", tc.name, ttl, problem)
+		}
+	}
+	if b := linksBodyInvalid(); b.Error.Code != "INVALID_REQUEST" || b.Error.Fix == "" {
+		t.Errorf("body invalid = %+v", b.Error)
+	}
+	for _, tc := range []struct {
+		name string
+		raw  string
+		bad  bool
+		res  string
+	}{
+		{"an image", "/.whisk/img/01UP?w=200", false, "img/01UP?w=200"},
+		{"a video", "/.whisk/media/01VID/embed", false, ""},
+		{"not an upload", "/notes", true, ""},
+		{"a zero width", "/.whisk/img/01UP?w=0", true, ""},
+		{"already signed", "/.whisk/img/01UP?w=1&sig=x", true, ""},
+	} {
+		kind, id, q, err := medialink.Address(tc.raw)
+		plan, problem := planLink(3, tc.raw, kind, id, q, err)
+		if (problem != nil) != tc.bad {
+			t.Errorf("%s: planLink = %+v, %+v", tc.name, plan, problem)
+			continue
+		}
+		if problem != nil && (problem.Error.Code != "INVALID_REQUEST" || problem.Error.Details["index"] != 3 || problem.Error.Details["path"] != tc.raw) {
+			t.Errorf("%s: problem = %+v", tc.name, problem.Error)
+		}
+		if problem == nil && (plan.ID != id || plan.Raw != tc.raw || plan.Resource == "") {
+			t.Errorf("%s: plan = %+v", tc.name, plan)
+		}
 	}
 }

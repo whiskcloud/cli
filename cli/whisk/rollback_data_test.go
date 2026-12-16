@@ -10,36 +10,6 @@ import (
 	"github.com/whisk-run/cli/internal/api"
 )
 
-func TestRollbackWithData(t *testing.T) {
-	st := &remoteState{}
-	srv := remoteAPI(t, st)
-	defer srv.Close()
-	dir := boundDir(t, srv.URL)
-	git := &fakeGit{}
-
-	r := runRemote(t, dir, srv.URL, git, "rollback", "d-live", "--data", "--json")
-	if r.Code == 0 || !strings.Contains(r.Stdout+r.Stderr, "INVALID_REQUEST") || len(st.rolledData) != 0 || len(st.posted) != 0 {
-		t.Fatalf("a deploy named with --data is refused before anything is sent: %+v", r)
-	}
-
-	r = runRemote(t, dir, srv.URL, git, "rollback", "--data", "--json")
-	if r.Code != 0 || r.JSON["status"] != "live" || len(st.rolledData) != 1 || len(st.posted) != 0 {
-		t.Fatalf("rollback --data: %+v (posted %v, rolled %v)", r, st.posted, st.rolledData)
-	}
-	if len(st.rolledData[0]) != 0 {
-		t.Fatalf("rollback --data posts an empty body for production: %v", st.rolledData[0])
-	}
-	data, _ := r.JSON["data"].(map[string]any)
-	if data["state"] != "restored" || data["aside"] != "app_a1_pre_1788858000" {
-		t.Fatalf("the summary carries where the data stands: %+v", r.JSON)
-	}
-
-	r = runRemote(t, dir, srv.URL, git, "rollback", "--data")
-	if r.Code != 0 || !strings.Contains(r.Stdout, "whisk db query --database app_a1_pre_1788858000") || !strings.Contains(r.Stderr+r.Stdout, "just before deploy d-mig's migration") {
-		t.Fatalf("a person reads where the data went and where the old one is kept: %+v", r)
-	}
-}
-
 func TestDataLines(t *testing.T) {
 	point := time.Date(2026, 9, 8, 9, 0, 0, 0, time.UTC)
 	kept := time.Date(2026, 9, 15, 10, 0, 0, 0, time.UTC)

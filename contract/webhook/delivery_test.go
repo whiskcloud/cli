@@ -4,17 +4,16 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"net/http"
-	"os"
-	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/whisk-run/contract/fixtures"
 )
 
 func loadDeliveryFixture(t *testing.T) (key []byte, h http.Header, body []byte, sig string) {
 	t.Helper()
-	dir := filepath.Join("..", "fixtures", "deliveries")
 	read := func(name string) []byte {
-		b, err := os.ReadFile(filepath.Join(dir, name))
+		b, err := fixtures.FS.ReadFile("deliveries/" + name)
 		if err != nil {
 			t.Fatal(err)
 		}

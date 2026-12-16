@@ -1,131 +1,127 @@
 package stub
 
 import (
-	"encoding/json"
-	"io"
-	"net/http"
-	"net/http/httptest"
-	"net/url"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/whisk-run/contract/inbound"
-	"github.com/whisk-run/contract/manifest"
-	"github.com/whisk-run/contract/webhook"
 )
-
-const inboxManifest = `
-whisk: 1
-name: lab-results
-inbox:
-  handler: /inbound/email
-  allow_from: ["@lab.example"]
-`
 
 const labMessage = "From: Lab <results@lab.example>\r\nTo: lab-results.dev+batch@in.localhost\r\nSubject: Batch 12\r\n" +
 	"Message-ID: <b12@lab.example>\r\nContent-Type: multipart/mixed; boundary=x\r\n\r\n" +
 	"--x\r\nContent-Type: text/plain\r\n\r\nResults attached.\r\n" +
 	"--x\r\nContent-Type: application/pdf\r\nContent-Disposition: attachment; filename=\"batch-12.pdf\"\r\nContent-Transfer-Encoding: base64\r\n\r\nJVBERi0xLjQK\r\n--x--\r\n"
 
-func TestInbox(t *testing.T) {
-	type hit struct {
-		h    http.Header
-		body []byte
-	}
-	seen := make(chan hit, 4)
-	app := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		body, _ := io.ReadAll(r.Body)
-		seen <- hit{r.Header.Clone(), body}
-		w.WriteHeader(204)
-	}))
-	defer app.Close()
-	m, err := manifest.Parse([]byte(inboxManifest))
+func TestInboxTarget(t *testing.T) {
+	fallback := inbound.Target{Address: "lab-results.dev@in.localhost"}
+	msg, err := inbound.Parse([]byte(labMessage))
 	if err != nil {
 		t.Fatal(err)
 	}
-	up, _ := url.Parse(app.URL)
-	s := &stub{manifest: m, orgID: newULID(), appID: newULID(), upstream: up, serviceToken: "whsk_service_test",
-		deliveryKey: randomBytes(32), deliveryMarker: randomToken(16), secrets: map[string]string{}, urlTokens: map[string]string{},
-		bodyLimit: 8 << 20, store: newStore()}
-	s.hooks = newHooks(s)
-	internal := httptest.NewServer(newInternal(s))
-	defer internal.Close()
-	s.internalURL, s.apiURL = internal.URL, "http://api.test"
-	a := newAPI(s)
-
-	rec, _ := get(t, a, "POST", "/v1/stub/inbox", nil, labMessage)
-	if rec.Code != 202 {
-		t.Fatalf("send: %d %s", rec.Code, rec.Body.String())
+	got := inboxTarget(msg, "lab-results", fallback)
+	if got.App != "lab-results" || got.Tag != "batch" || got.Address == "" {
+		t.Errorf("a message to the app's address routes to it with its tag: %+v", got)
 	}
-	var got hit
-	select {
-	case got = <-seen:
-	case <-time.After(10 * time.Second):
-		t.Fatal("no delivery")
+	if got := inboxTarget(msg, "another-app", fallback); got != fallback {
+		t.Errorf("a message for another app falls back to the stub's own address: %+v", got)
 	}
-	if got.h.Get("X-Whisk-Webhook-Source") != inbound.SourceName || webhook.VerifyDelivery(s.deliveryKey, got.h, got.body) != "" {
-		t.Fatalf("delivery not signed as the inbox's: %v", got.h)
+	if got := inboxTarget(inbound.Message{To: []string{"someone@elsewhere.example"}}, "lab-results", fallback); got != fallback {
+		t.Errorf("a message to nobody here falls back: %+v", got)
 	}
-	var d inbound.Delivery
-	if err := json.Unmarshal(got.body, &d); err != nil {
-		t.Fatal(err)
-	}
-	if d.Subject != "Batch 12" || d.FromAddress != "results@lab.example" || d.Tag != "batch" || len(d.Attachments) != 1 || d.Raw.UploadID == "" {
-		t.Fatalf("delivery: %s", got.body)
-	}
-	prefix := "/v1/orgs/" + s.orgID + "/apps/" + s.appID
-	rec, _ = get(t, a, "GET", prefix+"/uploads/"+d.Attachments[0].UploadID, nil, "")
-	if rec.Code != 401 {
-		t.Fatalf("an upload without the service token: %d", rec.Code)
-	}
-	rec, out := get(t, a, "GET", prefix+"/uploads/"+d.Raw.UploadID, map[string]string{"Authorization": "Bearer whsk_service_test"}, "")
-	if rec.Code != 200 || !strings.HasPrefix(out["url"], "http://api.test/v1/stub/files/") {
-		t.Fatalf("raw upload: %d %s", rec.Code, rec.Body.String())
-	}
-	rec, _ = get(t, a, "GET", strings.TrimPrefix(out["url"], "http://api.test"), nil, "")
-	if rec.Body.String() != labMessage {
-		t.Fatalf("the stored message differs from what was sent")
-	}
-
-	rec, _ = get(t, a, "POST", "/v1/stub/inbox", nil, strings.Replace(labMessage, "results@lab.example", "x@spam.example", 1))
-	if rec.Code != 202 || !strings.Contains(rec.Body.String(), inbound.ReasonSenderNotAllowed) {
-		t.Fatalf("a refused sender: %d %s", rec.Code, rec.Body.String())
-	}
-	rec, _ = get(t, a, "GET", prefix+"/webhooks/inbox/events", nil, "")
-	var list struct {
-		Events []webhookEvent `json:"events"`
-	}
-	_ = json.Unmarshal(rec.Body.Bytes(), &list)
-	if len(list.Events) != 2 || list.Events[1].Reason != inbound.ReasonSenderNotAllowed {
-		t.Fatalf("inbox history: %s", rec.Body.String())
-	}
-	rec, _ = get(t, a, "POST", prefix+"/webhooks/inbox/events/"+list.Events[0].ID+"/replay", nil, "")
-	if rec.Code != 202 {
-		t.Fatalf("replay: %d", rec.Code)
-	}
-	select {
-	case again := <-seen:
-		if again.h.Get("X-Whisk-Webhook-Id") != got.h.Get("X-Whisk-Webhook-Id") {
-			t.Fatal("a replay keeps the id")
-		}
-	case <-time.After(10 * time.Second):
-		t.Fatal("no replay")
-	}
-	rec, _ = get(t, a, "POST", prefix+"/webhooks/inbox/events/"+list.Events[1].ID+"/replay", nil, "")
-	if rec.Code != 409 || !strings.Contains(rec.Body.String(), "INBOX_MESSAGE_DROPPED") {
-		t.Fatalf("replay of a dropped message: %d %s", rec.Code, rec.Body.String())
-	}
-	rec, _ = get(t, a, "POST", "/v1/stub/inbox", nil, "\x00")
-	if rec.Code != 400 {
-		t.Fatalf("not a message: %d", rec.Code)
+	cc := inbound.Message{To: []string{"x@elsewhere.example"}, Cc: []string{"lab-results.dev@in.localhost"}}
+	if got := inboxTarget(cc, "lab-results", fallback); got.App != "lab-results" {
+		t.Errorf("a Cc counts: %+v", got)
 	}
 }
 
-func TestInboxNotDeclared(t *testing.T) {
-	s := newTestStub(t, httptest.NewServer(http.NotFoundHandler()))
-	rec, _ := get(t, newAPI(s), "POST", "/v1/stub/inbox", nil, labMessage)
-	if rec.Code != 404 || !strings.Contains(rec.Body.String(), "INBOX_NOT_DECLARED") {
-		t.Fatalf("%d %s", rec.Code, rec.Body.String())
+func TestInboxFileSpecs(t *testing.T) {
+	atts := make([]inbound.Attachment, inbound.MaxAttachments+3)
+	for i := range atts {
+		atts[i] = inbound.Attachment{Filename: "a b.pdf", ContentType: "application/pdf", Content: []byte("x")}
+	}
+	if got := inboxFileSpecs(false, "01APP", "01EVT", []byte("raw"), atts); got == nil || len(got) != 0 {
+		t.Errorf("a dropped message keeps nothing: %#v", got)
+	}
+	got := inboxFileSpecs(true, "01APP", "01EVT", []byte("raw"), atts)
+	if len(got) != 1+inbound.MaxAttachments {
+		t.Fatalf("the message and the first %d attachments: got %d", inbound.MaxAttachments, len(got))
+	}
+	if got[0].Key != "app/01APP/inbox/01EVT/message.eml" || got[0].ContentType != "message/rfc822" || string(got[0].Content) != "raw" {
+		t.Errorf("raw = %+v", got[0])
+	}
+	if got[1].Key != "app/01APP/inbox/01EVT/1-"+inbound.SafeName("a b.pdf") || got[1].Filename != "a b.pdf" || strings.Contains(got[1].Key, " ") {
+		t.Errorf("first attachment = %+v", got[1])
+	}
+	if got := inboxFileSpecs(true, "a", "e", nil, nil); len(got) != 1 {
+		t.Errorf("a message with no attachments keeps only itself: %+v", got)
+	}
+}
+
+func TestInboxDeliveryAndEvent(t *testing.T) {
+	at := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
+	msg, err := inbound.Parse([]byte(labMessage))
+	if err != nil {
+		t.Fatal(err)
+	}
+	target := inbound.Target{Address: "lab-results.dev+batch@in.localhost", Tag: "batch"}
+	kept := inboxDelivery(msg, target, []inbound.File{{UploadID: "r", Key: "k"}, {UploadID: "a1", Key: "k1"}}, at)
+	if kept.Raw.UploadID != "r" || len(kept.Attachments) != 1 || kept.Attachments[0].UploadID != "a1" || kept.Subject != "Batch 12" || kept.FromAddress != "results@lab.example" || kept.Tag != "batch" {
+		t.Errorf("delivery = %+v", kept)
+	}
+	dropped := inboxDelivery(msg, target, nil, at)
+	if dropped.Raw.UploadID != "" || len(dropped.Attachments) != 0 || dropped.AttachmentsOmitted != 1 {
+		t.Errorf("a dropped delivery names no files: %+v", dropped)
+	}
+	if evt := inboxEvent("01E", at, "", []byte("{}")); evt.DeliveryStatus != "queued" || !evt.Verified || evt.Source != inbound.SourceName || evt.Reason != "" || evt.BodyText != "{}" {
+		t.Errorf("event = %+v", evt)
+	}
+	if evt := inboxEvent("01E", at, inbound.ReasonSenderNotAllowed, []byte("{}")); evt.DeliveryStatus != "skipped" || evt.Reason != inbound.ReasonSenderNotAllowed || !inbound.Dropped(evt.Reason) {
+		t.Errorf("a dropped event = %+v", evt)
+	}
+	if a := inboxDroppedAnswer("01E", "sender_not_allowed"); a["delivered"] != false || a["reason"] != "sender_not_allowed" {
+		t.Errorf("dropped answer = %v", a)
+	}
+	if a := inboxDeliveredAnswer("01E", target, kept); a["delivered"] != true || a["recipient"] != target.Address {
+		t.Errorf("delivered answer = %v", a)
+	}
+	if !admittedMail("") || admittedMail(inbound.ReasonTooLarge) {
+		t.Error("a message is kept when nothing refuses it")
+	}
+	allow := inbound.Admit(inbound.Admission{Bytes: int64(len(labMessage)), From: msg.From, AllowFrom: []string{"@lab.example"}})
+	spam := inbound.Admit(inbound.Admission{Bytes: int64(len(labMessage)), From: "x@spam.example", AllowFrom: []string{"@lab.example"}})
+	if allow != "" || spam != inbound.ReasonSenderNotAllowed {
+		t.Errorf("admission: %q, %q", allow, spam)
+	}
+}
+
+func TestStoredFilesAndBodies(t *testing.T) {
+	at := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
+	f := storedFileOf(fileSpec{Key: "k", Filename: "a.pdf", Content: []byte("abc")}, "01F", at)
+	if f.ContentType != "application/octet-stream" || f.Bytes != 3 || f.Status != "clean" || f.Visibility != "private" || f.AuthorisedBy != "platform" || string(f.content) != "abc" {
+		t.Errorf("file = %+v", f)
+	}
+	if got := storedFileOf(fileSpec{ContentType: "message/rfc822"}, "01G", at); got.ContentType != "message/rfc822" {
+		t.Errorf("a given type stays: %+v", got)
+	}
+	ans := fileAnswer(f, "http://api.test")
+	if ans.URL != "http://api.test/v1/stub/files/01F" || ans.content != nil || ans.ID != "01F" || f.URL != "" {
+		t.Errorf("answer = %+v", ans)
+	}
+	for _, b := range []struct{ code, fix string }{
+		{inboxNotDeclaredBody().Error.Code, inboxNotDeclaredBody().Error.Fix},
+		{notAMessageBody().Error.Code, notAMessageBody().Error.Fix},
+		{uploadMissingBody("01F").Error.Code, uploadMissingBody("01F").Error.Fix},
+		{fileMissingBody("01F").Error.Code, fileMissingBody("01F").Error.Fix},
+	} {
+		if b.code == "" || b.fix == "" {
+			t.Errorf("a refusal lacks its code or fix: %+v", b)
+		}
+	}
+	if inboxNotDeclaredBody().Error.Code != "INBOX_NOT_DECLARED" {
+		t.Error("the inbox-not-declared code is stable")
+	}
+	if _, err := inbound.Parse([]byte("\x00")); err == nil {
+		t.Error("a body with no header is not a message")
 	}
 }

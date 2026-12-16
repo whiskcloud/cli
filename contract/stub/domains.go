@@ -1,10 +1,9 @@
 package stub
 
 import (
-	"encoding/json"
-	"io"
+	"cmp"
 	"net/http"
-	"sort"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -15,10 +14,10 @@ import (
 
 type domains struct {
 	mu    sync.Mutex
-	items map[string]*apitypes.Domain
+	items []apitypes.Domain
 }
 
-func newDomains() *domains { return &domains{items: map[string]*apitypes.Domain{}} }
+func newDomains() *domains { return &domains{items: []apitypes.Domain{}} }
 
 func stubVerifies(hostname string) bool {
 	return strings.HasSuffix(hostname, ".test") || strings.HasSuffix(hostname, ".example")
@@ -41,120 +40,108 @@ func validHostname(h string) bool {
 	return true
 }
 
-func (a *api) domainTarget() string {
-	name := strings.ToLower(a.stub.manifest.Name)
-	if name == "" {
-		name = "app"
-	}
-	return name + ".whisk.localhost"
+func domainTargetOf(name string) string {
+	return cmp.Or(strings.ToLower(name), "app") + ".whisk.localhost"
 }
 
-func (a *api) domains(w http.ResponseWriter, r *http.Request, rest string) {
-	if !a.bearerOK(r) {
-		writeError(w, r, 401, authRequired("The domain routes need the app's service token.", "Send Authorization: Bearer $WHISK_SERVICE_TOKEN."))
-		return
-	}
-	d := a.stub.store.domains
+func domainAction(method, rest string) (string, string) {
 	id, verb, _ := strings.Cut(strings.TrimPrefix(rest, "/"), "/")
 	switch {
-	case id == "" && r.Method == http.MethodGet:
-		writeJSON(w, 200, apitypes.List[apitypes.Domain]{Items: d.list()})
-	case id == "" && r.Method == http.MethodPost:
-		var in apitypes.DomainRequest
-		if err := json.NewDecoder(io.LimitReader(r.Body, 1<<14)).Decode(&in); err != nil {
-			writeError(w, r, 400, werrors.New("INVALID_REQUEST", "The body is not JSON.", `Send {"hostname": "results.lab.example"}.`, nil))
-			return
-		}
-		host := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(in.Hostname), "."))
-		if !validHostname(host) {
-			writeError(w, r, 400, werrors.New("INVALID_REQUEST", "That is not a hostname.", "Pass a hostname like app.acme.com: letters, digits and hyphens, with a non-ASCII name in its xn-- form.", nil))
-			return
-		}
-		if under(host, "whisk.run") || under(host, "whisk.page") || under(host, "localhost") {
-			writeError(w, r, 400, werrors.New("INVALID_REQUEST", host+" is one of Whisk's own names, not a domain you own.", "Pass a hostname on a domain you control, like app.acme.com.", nil))
-			return
-		}
-		dom, ok := d.add(host, a.domainTarget())
-		if !ok {
-			writeError(w, r, 409, werrors.New("DOMAIN_TAKEN", "That hostname is already registered on Whisk.", "Use a hostname you control that is not already added.", map[string]any{"hostname": host}))
-			return
-		}
-		a.stub.logf("custom domain %s added (%s); names under .test or .example verify at once here", host, dom.ID)
-		writeJSON(w, 201, dom)
-	case id != "" && verb == "verify" && r.Method == http.MethodPost:
-		dom, ok := d.verify(id)
-		if !ok {
-			writeError(w, r, 404, werrors.New("NOT_FOUND", "That domain was not found.", "List the app's domains with GET .../domains.", nil))
-			return
-		}
-		if !dom.Verified {
-			writeError(w, r, 409, werrors.New("DOMAIN_UNVERIFIED", dom.Hostname+" is not verified: the TXT record and a CNAME (or A records) pointing at the app were not found yet.",
-				"The local stub reads no DNS: names under .test or .example verify at once, any other answers this. On Whisk, create the records, then POST .../domains/"+dom.ID+"/verify again.",
-				map[string]any{"hostname": dom.Hostname, "records": dom.Records, "addresses": dom.Addresses, "missing": []string{"TXT", "CNAME"}}))
-			return
-		}
-		writeJSON(w, 200, dom)
-	case id != "" && verb == "" && r.Method == http.MethodDelete:
-		if !d.remove(id) {
-			writeError(w, r, 404, werrors.New("NOT_FOUND", "That domain was not found.", "List the app's domains with GET .../domains.", nil))
-			return
-		}
-		w.WriteHeader(http.StatusNoContent)
-	default:
-		writeError(w, r, 405, werrors.New("INVALID_REQUEST", r.Method+" is not a domain route.", "GET or POST .../domains, POST .../domains/{id}/verify, DELETE .../domains/{id}.", nil))
+	case id == "" && method == http.MethodGet:
+		return "list", ""
+	case id == "" && method == http.MethodPost:
+		return "add", ""
+	case id != "" && verb == "verify" && method == http.MethodPost:
+		return "verify", id
+	case id != "" && verb == "" && method == http.MethodDelete:
+		return "remove", id
 	}
+	return "unknown", id
+}
+
+func domainHost(raw string) (string, *werrors.Body) {
+	host := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(raw), "."))
+	if !validHostname(host) {
+		b := werrors.New("INVALID_REQUEST", "That is not a hostname.", "Pass a hostname like app.acme.com: letters, digits and hyphens, with a non-ASCII name in its xn-- form.", nil)
+		return host, &b
+	}
+	if under(host, "whisk.run") || under(host, "whisk.page") || under(host, "localhost") {
+		b := werrors.New("INVALID_REQUEST", host+" is one of Whisk's own names, not a domain you own.", "Pass a hostname on a domain you control, like app.acme.com.", nil)
+		return host, &b
+	}
+	return host, nil
 }
 
 func under(host, domain string) bool { return host == domain || strings.HasSuffix(host, "."+domain) }
 
-func (d *domains) list() []apitypes.Domain {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	out := make([]apitypes.Domain, 0, len(d.items))
-	for _, x := range d.items {
-		out = append(out, *x)
-	}
-	sort.Slice(out, func(i, j int) bool { return out[i].Hostname < out[j].Hostname })
-	return out
+func domainTaken(list []apitypes.Domain, host string) bool {
+	return slices.ContainsFunc(list, func(d apitypes.Domain) bool { return d.Hostname == host })
 }
 
-func (d *domains) add(host, target string) (apitypes.Domain, bool) {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	for _, x := range d.items {
-		if x.Hostname == host {
-			return apitypes.Domain{}, false
-		}
-	}
-	token := "whisk-verify-" + strings.ToLower(randomToken(9))
-	dom := &apitypes.Domain{ID: newULID(), Hostname: host, Kind: apitypes.DomainCustom, CertStatus: apitypes.CertPending,
+func pendingDomain(id, host, target, token string, at time.Time) apitypes.Domain {
+	return apitypes.Domain{ID: id, Hostname: host, Kind: apitypes.DomainCustom, CertStatus: apitypes.CertPending,
 		TXTRecord: "_whisk-verify." + host, TXTValue: token, CNAMETarget: target, Addresses: []string{"127.0.0.1"}, ApexTarget: "domains.whisk.localhost",
 		Records: []apitypes.DNSRecord{{Type: "TXT", Name: "_whisk-verify." + host, Value: token}, {Type: "CNAME", Name: host, Value: target}},
-		Status:  apitypes.DomainPendingDNS, AddedBy: apitypes.DomainAddedByApp, CreatedAt: time.Now().UTC()}
-	d.items[dom.ID] = dom
-	return *dom, true
+		Status:  apitypes.DomainPendingDNS, AddedBy: apitypes.DomainAddedByApp, CreatedAt: at}
 }
 
-func (d *domains) verify(id string) (apitypes.Domain, bool) {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	x, ok := d.items[id]
-	if !ok {
+func verifiedDomain(d apitypes.Domain) apitypes.Domain {
+	if !stubVerifies(d.Hostname) {
+		return d
+	}
+	return apitypes.Domain{ID: d.ID, Hostname: d.Hostname, Kind: d.Kind, Verified: true, CertStatus: apitypes.CertIssued, CDN: d.CDN,
+		RedirectTo: d.RedirectTo, Main: d.Main, Status: apitypes.DomainActive, AddedBy: d.AddedBy, CertError: d.CertError, CreatedAt: d.CreatedAt}
+}
+
+func unverifiedDomain(d apitypes.Domain) werrors.Body {
+	return werrors.New("DOMAIN_UNVERIFIED", d.Hostname+" is not verified: the TXT record and a CNAME (or A records) pointing at the app were not found yet.",
+		"The local stub reads no DNS: names under .test or .example verify at once, any other answers this. On Whisk, create the records, then POST .../domains/"+d.ID+"/verify again.",
+		map[string]any{"hostname": d.Hostname, "records": d.Records, "addresses": d.Addresses, "missing": []string{"TXT", "CNAME"}})
+}
+
+func domainsByHostname(list []apitypes.Domain) []apitypes.Domain {
+	sorted := slices.SortedFunc(slices.Values(list), func(a, b apitypes.Domain) int { return cmp.Compare(a.Hostname, b.Hostname) })
+	return append([]apitypes.Domain{}, sorted...)
+}
+
+func domainByID(list []apitypes.Domain, id string) (apitypes.Domain, bool) {
+	at := slices.IndexFunc(list, func(d apitypes.Domain) bool { return d.ID == id })
+	if at < 0 {
 		return apitypes.Domain{}, false
 	}
-	if stubVerifies(x.Hostname) {
-		x.Verified, x.CertStatus, x.Status = true, apitypes.CertIssued, apitypes.DomainActive
-		x.TXTRecord, x.TXTValue, x.CNAMETarget, x.Addresses, x.ApexTarget, x.Records = "", "", "", nil, "", nil
-	}
-	return *x, true
+	return list[at], true
 }
 
-func (d *domains) remove(id string) bool {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	if _, ok := d.items[id]; !ok {
-		return false
+func keptDomain(list []apitypes.Domain, made apitypes.Domain, taken bool) []apitypes.Domain {
+	if taken {
+		return list
 	}
-	delete(d.items, id)
-	return true
+	return slices.Concat(list, []apitypes.Domain{made})
+}
+
+func replacedDomain(list []apitypes.Domain, next apitypes.Domain, found bool) []apitypes.Domain {
+	if !found {
+		return list
+	}
+	return slices.Collect(func(yield func(apitypes.Domain) bool) {
+		for _, d := range list {
+			if d.ID == next.ID {
+				d = next
+			}
+			if !yield(d) {
+				return
+			}
+		}
+	})
+}
+
+func withoutDomain(list []apitypes.Domain, id string) ([]apitypes.Domain, bool) {
+	kept := slices.Collect(func(yield func(apitypes.Domain) bool) {
+		for _, d := range list {
+			if d.ID != id && !yield(d) {
+				return
+			}
+		}
+	})
+	return kept, len(kept) != len(list)
 }

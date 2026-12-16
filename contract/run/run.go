@@ -2,10 +2,8 @@ package run
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"runtime/debug"
-	"sync"
 	"sync/atomic"
 	"time"
 )
@@ -41,24 +39,6 @@ func Safely(ctx context.Context, fn func(context.Context) error) (err error) {
 	return fn(ctx)
 }
 
-func once(ctx context.Context, name string, timeout time.Duration, fn func(context.Context) error) error {
-	ctx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-	err := Safely(ctx, fn)
-	if err != nil && !errors.Is(context.Cause(ctx), context.Canceled) {
-		Report(name, err)
-	}
-	return err
-}
-
-func Backoff(failures int) time.Duration {
-	if failures < 1 {
-		return 0
-	}
-	d := time.Second << min(failures-1, 6)
-	return min(d, time.Minute)
-}
-
 const healthy = time.Minute
 
 func Go(ctx context.Context, name string, fn func(context.Context) error) {
@@ -89,58 +69,6 @@ func loop(ctx context.Context, name string, fn func(context.Context) error, afte
 func Detach(ctx context.Context, name string, timeout time.Duration, fn func(context.Context) error) {
 	ctx = context.WithoutCancel(ctx)
 	go func() { _ = once(ctx, name, timeout, fn) }()
-}
-
-func Spawn(ctx context.Context, name string, fn func(context.Context) error) {
-	go func() {
-		if err := Safely(ctx, fn); err != nil && ctx.Err() == nil {
-			Report(name, err)
-		}
-	}()
-}
-
-func All(ctx context.Context, fns ...func(context.Context) error) error {
-	errs := make([]error, len(fns))
-	var wg sync.WaitGroup
-	for i, fn := range fns {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			errs[i] = Safely(ctx, fn)
-		}()
-	}
-	wg.Wait()
-	for _, err := range errs {
-		if err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func Each[T any](ctx context.Context, limit int, items []T, fn func(context.Context, T) error) error {
-	if limit < 1 {
-		limit = 1
-	}
-	errs := make([]error, len(items))
-	slots := make(chan struct{}, limit)
-	var wg sync.WaitGroup
-	for i, item := range items {
-		slots <- struct{}{}
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			defer func() { <-slots }()
-			errs[i] = Safely(ctx, func(ctx context.Context) error { return fn(ctx, item) })
-		}()
-	}
-	wg.Wait()
-	for _, err := range errs {
-		if err != nil {
-			return err
-		}
-	}
-	return nil
 }
 
 func Ticker(every time.Duration) *time.Ticker { return time.NewTicker(every) }

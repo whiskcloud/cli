@@ -1,10 +1,6 @@
 package stub
 
 import (
-	"crypto/ecdh"
-	"crypto/rand"
-	"encoding/base64"
-	"encoding/json"
 	"fmt"
 	"net/http"
 	"slices"
@@ -24,9 +20,13 @@ const keptPushDetail = "whisk dev kept this notification rather than sending it;
 type pushStore struct {
 	key     string
 	mu      sync.Mutex
-	devices []apitypes.PushDevice
-	ends    map[string]string
+	devices []keptDevice
 	sends   []keptPush
+}
+
+type keptDevice struct {
+	Device   apitypes.PushDevice
+	Endpoint string
 }
 
 type keptPush struct {
@@ -38,15 +38,6 @@ type keptPush struct {
 	Fallback     string                  `json:"fallback_email,omitempty"`
 	CreatedAt    time.Time               `json:"created_at"`
 	Deliveries   []apitypes.PushDelivery `json:"-"`
-}
-
-func newPushStore() *pushStore {
-	k, err := ecdh.P256().GenerateKey(rand.Reader)
-	key := ""
-	if err == nil {
-		key = base64.RawURLEncoding.EncodeToString(k.PublicKey().Bytes())
-	}
-	return &pushStore{key: key, ends: map[string]string{}}
 }
 
 func (e *edge) servePush(w http.ResponseWriter, r *http.Request) bool {
@@ -79,166 +70,119 @@ func pushScript(w http.ResponseWriter, body []byte, cache string) {
 	_, _ = w.Write(body)
 }
 
-func pushProblem(w http.ResponseWriter, r *http.Request, p *webpush.Problem) {
-	status := 400
-	writeError(w, r, status, werrors.New(p.Code, p.Message, p.Fix, p.Details))
-}
-
-func (a *api) push(w http.ResponseWriter, r *http.Request, rest string) {
-	if !a.bearerOK(r) {
-		writeError(w, r, 401, authRequired("The push endpoints need the service token.", "Send Authorization: Bearer $WHISK_SERVICE_TOKEN."))
-		return
-	}
-	ps := a.stub.push
+func pushAction(rest, method string) (string, string) {
 	switch {
-	case rest == "/devices" && r.Method == http.MethodPost:
-		ps.addDevice(w, r)
-	case rest == "/devices" && r.Method == http.MethodGet:
-		writeJSON(w, 200, apitypes.List[apitypes.PushDevice]{Items: ps.list(r.URL.Query().Get("user"))})
-	case rest == "/devices" && r.Method == http.MethodDelete:
-		ps.removeDevices(w, r)
-	case rest == "/send" && r.Method == http.MethodPost:
-		ps.send(w, r)
-	case rest == "/sent" && r.Method == http.MethodGet:
-		writeJSON(w, 200, map[string]any{"notifications": ps.sent()})
-	case strings.HasPrefix(rest, "/sends/") && r.Method == http.MethodGet:
-		ps.status(w, r, strings.TrimPrefix(rest, "/sends/"))
-	default:
-		writeError(w, r, 404, werrors.New("NOT_FOUND", "No such push route.", "The push routes are …/push/devices, …/push/send, …/push/sent and …/push/sends/{id}.", nil))
+	case rest == "/devices" && method == http.MethodPost:
+		return "add", ""
+	case rest == "/devices" && method == http.MethodGet:
+		return "list", ""
+	case rest == "/devices" && method == http.MethodDelete:
+		return "remove", ""
+	case rest == "/send" && method == http.MethodPost:
+		return "send", ""
+	case rest == "/sent" && method == http.MethodGet:
+		return "sent", ""
+	case strings.HasPrefix(rest, "/sends/") && method == http.MethodGet:
+		return "status", strings.TrimPrefix(rest, "/sends/")
 	}
+	return "unknown", ""
 }
 
-func (ps *pushStore) addDevice(w http.ResponseWriter, r *http.Request) {
-	var in apitypes.AddPushDeviceRequest
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&in); err != nil {
-		writeError(w, r, 400, werrors.New("INVALID_REQUEST", "The request body is not JSON.", "Send {user, subscription, label}.", nil))
-		return
-	}
-	if p := webpush.CheckUser(in.User); p != nil {
-		pushProblem(w, r, p)
-		return
-	}
-	sub, p := webpush.CheckSubscription(in.Subscription.Endpoint, in.Subscription.Keys.P256DH, in.Subscription.Keys.Auth)
-	if p != nil {
-		pushProblem(w, r, p)
-		return
-	}
-	writeJSON(w, 201, ps.keep(in, sub.Endpoint))
+func pushProblemBody(p *webpush.Problem) werrors.Body {
+	return werrors.New(p.Code, p.Message, p.Fix, p.Details)
 }
 
-func (ps *pushStore) keep(in apitypes.AddPushDeviceRequest, endpoint string) apitypes.PushDevice {
-	ps.mu.Lock()
-	defer ps.mu.Unlock()
-	for i, d := range ps.devices {
-		if ps.ends[d.ID] == endpoint {
-			ps.devices[i].User, ps.devices[i].Label = in.User, in.Label
-			return ps.devices[i]
-		}
-	}
-	service, _ := webpush.Service(endpoint)
-	d := apitypes.PushDevice{ID: newULID(), User: in.User, Label: in.Label, Service: service, CreatedAt: time.Now().UTC()}
-	ps.devices = append(ps.devices, d)
-	ps.ends[d.ID] = endpoint
-	return d
+func pushBodyInvalid(fix string) werrors.Body {
+	return werrors.New("INVALID_REQUEST", "The request body is not JSON.", fix, nil)
 }
 
-func (ps *pushStore) list(user string) []apitypes.PushDevice {
-	ps.mu.Lock()
-	defer ps.mu.Unlock()
+func pushUnknownRouteBody() werrors.Body {
+	return werrors.New("NOT_FOUND", "No such push route.", "The push routes are …/push/devices, …/push/send, …/push/sent and …/push/sends/{id}.", nil)
+}
+
+func deviceUpserted(list []keptDevice, in apitypes.AddPushDeviceRequest, endpoint, service, id string, at time.Time) ([]keptDevice, apitypes.PushDevice) {
+	known := slices.IndexFunc(list, func(d keptDevice) bool { return d.Endpoint == endpoint })
+	if known < 0 {
+		made := apitypes.PushDevice{ID: id, User: in.User, Label: in.Label, Service: service, CreatedAt: at}
+		return slices.Concat(list, []keptDevice{{Device: made, Endpoint: endpoint}}), made
+	}
+	was := list[known].Device
+	updated := apitypes.PushDevice{ID: was.ID, User: in.User, Label: in.Label, Service: was.Service, CreatedAt: was.CreatedAt, LastOKAt: was.LastOKAt}
+	return slices.Concat(list[:known], []keptDevice{{Device: updated, Endpoint: endpoint}}, list[known+1:]), updated
+}
+
+func devicesOf(list []keptDevice, user string) []apitypes.PushDevice {
 	out := []apitypes.PushDevice{}
-	for _, d := range ps.devices {
-		if user == "" || d.User == user {
-			out = append(out, d)
+	for _, d := range list {
+		if user == "" || d.Device.User == user {
+			out = append(out, d.Device)
 		}
 	}
 	return out
 }
 
-func (ps *pushStore) removeDevices(w http.ResponseWriter, r *http.Request) {
-	user, endpoint := r.URL.Query().Get("user"), r.URL.Query().Get("endpoint")
-	if user == "" && endpoint == "" {
-		writeError(w, r, 400, werrors.New("INVALID_REQUEST", "Name the person, the device's endpoint, or both.",
-			"Send ?user=<key> to turn off every device of theirs, or ?endpoint=<subscription endpoint> for one.", nil))
-		return
-	}
-	ps.mu.Lock()
-	defer ps.mu.Unlock()
-	kept, removed := ps.devices[:0], 0
-	for _, d := range ps.devices {
-		if (user == "" || d.User == user) && (endpoint == "" || ps.ends[d.ID] == endpoint) {
-			delete(ps.ends, d.ID)
-			removed++
-			continue
+func removeTargetBody() werrors.Body {
+	return werrors.New("INVALID_REQUEST", "Name the person, the device's endpoint, or both.",
+		"Send ?user=<key> to turn off every device of theirs, or ?endpoint=<subscription endpoint> for one.", nil)
+}
+
+func devicesWithout(list []keptDevice, user, endpoint string) ([]keptDevice, int) {
+	kept := []keptDevice{}
+	for _, d := range list {
+		matches := (user == "" || d.Device.User == user) && (endpoint == "" || d.Endpoint == endpoint)
+		if !matches {
+			kept = append(kept, d)
 		}
-		kept = append(kept, d)
 	}
-	ps.devices = kept
-	writeJSON(w, 200, apitypes.PushDevicesRemoved{Removed: removed})
+	return kept, len(list) - len(kept)
 }
 
-func (ps *pushStore) send(w http.ResponseWriter, r *http.Request) {
-	var in apitypes.SendPushRequest
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&in); err != nil {
-		writeError(w, r, 400, werrors.New("INVALID_REQUEST", "The request body is not JSON.", "Send {to, title, body, url}.", nil))
-		return
-	}
-	send, p := webpush.CheckSend(in)
-	if p != nil {
-		pushProblem(w, r, p)
-		return
-	}
-	k := keptPush{PushSent: apitypes.PushSent{ID: newULID()}, To: send.Users, Notification: send.Notification,
-		TTL: send.TTL, Urgency: send.Urgency, Fallback: send.FallbackEmail, CreatedAt: time.Now().UTC()}
-	k.Notification.Send = k.ID
-	ps.mu.Lock()
-	defer ps.mu.Unlock()
-	k.Deliveries = ps.copies(send.Users, k.CreatedAt)
-	k.Devices, k.Status = len(k.Deliveries), "queued"
-	if k.Devices == 0 {
-		k.Status = "no_devices"
-	}
-	ps.sends = append(ps.sends, k)
-	if len(ps.sends) > pushKeep {
-		ps.sends = ps.sends[len(ps.sends)-pushKeep:]
-	}
-	writeJSON(w, 202, k.PushSent)
-}
-
-func (ps *pushStore) copies(users []string, at time.Time) []apitypes.PushDelivery {
+func deliveriesFor(list []keptDevice, users []string, at time.Time) []apitypes.PushDelivery {
 	out := []apitypes.PushDelivery{}
-	for _, d := range ps.devices {
-		if slices.Contains(users, d.User) {
-			out = append(out, apitypes.PushDelivery{Device: d.ID, User: d.User, Status: "kept", Detail: keptPushDetail, At: &at})
+	for _, d := range list {
+		if slices.Contains(users, d.Device.User) {
+			out = append(out, apitypes.PushDelivery{Device: d.Device.ID, User: d.Device.User, Status: "kept", Detail: keptPushDetail, At: &at})
 		}
 	}
 	return out
 }
 
-func (ps *pushStore) sent() []keptPush {
-	ps.mu.Lock()
-	defer ps.mu.Unlock()
-	out := make([]keptPush, 0, len(ps.sends))
-	for i := len(ps.sends) - 1; i >= 0; i-- {
-		out = append(out, ps.sends[i])
+func keptPushOf(id string, send webpush.Send, deliveries []apitypes.PushDelivery, at time.Time) keptPush {
+	status := "queued"
+	if len(deliveries) == 0 {
+		status = "no_devices"
+	}
+	was := send.Notification
+	n := webpush.Notification{Title: was.Title, Body: was.Body, URL: was.URL, Tag: was.Tag, Icon: was.Icon, Data: was.Data, Send: id}
+	return keptPush{PushSent: apitypes.PushSent{ID: id, Devices: len(deliveries), Status: status}, To: send.Users, Notification: n,
+		TTL: send.TTL, Urgency: send.Urgency, Fallback: send.FallbackEmail, CreatedAt: at, Deliveries: deliveries}
+}
+
+func lastSends(sends []keptPush, k keptPush) []keptPush {
+	all := slices.Concat(sends, []keptPush{k})
+	return all[max(len(all)-pushKeep, 0):]
+}
+
+func newestFirst(sends []keptPush) []keptPush {
+	out := []keptPush{}
+	for i := len(sends) - 1; i >= 0; i-- {
+		out = append(out, sends[i])
 	}
 	return out
 }
 
-func (ps *pushStore) status(w http.ResponseWriter, r *http.Request, id string) {
-	ps.mu.Lock()
-	defer ps.mu.Unlock()
-	for _, k := range ps.sends {
-		if k.ID != id {
-			continue
-		}
-		status := "kept"
-		if k.Devices == 0 {
-			status = "no_devices"
-		}
-		writeJSON(w, 200, apitypes.PushSend{ID: k.ID, Status: status, CreatedAt: k.CreatedAt, Deliveries: k.Deliveries})
-		return
+func pushSendAnswer(sends []keptPush, id string) (apitypes.PushSend, *werrors.Body) {
+	at := slices.IndexFunc(sends, func(k keptPush) bool { return k.ID == id })
+	if at < 0 {
+		b := werrors.New("PUSH_SEND_NOT_FOUND", fmt.Sprintf("whisk dev took no notification with id %s.", id),
+			fmt.Sprintf("Send the id POST …/push/send answered in this whisk dev run; the stub keeps its last %d notifications in memory.", pushKeep),
+			map[string]any{"id": id})
+		return apitypes.PushSend{}, &b
 	}
-	writeError(w, r, 404, werrors.New("PUSH_SEND_NOT_FOUND", fmt.Sprintf("whisk dev took no notification with id %s.", id),
-		fmt.Sprintf("Send the id POST …/push/send answered in this whisk dev run; the stub keeps its last %d notifications in memory.", pushKeep),
-		map[string]any{"id": id}))
+	k := sends[at]
+	status := "kept"
+	if k.Devices == 0 {
+		status = "no_devices"
+	}
+	return apitypes.PushSend{ID: k.ID, Status: status, CreatedAt: k.CreatedAt, Deliveries: k.Deliveries}, nil
 }

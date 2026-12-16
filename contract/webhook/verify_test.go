@@ -2,12 +2,15 @@ package webhook
 
 import (
 	"encoding/json"
+	"io/fs"
 	"net/http"
-	"os"
-	"path/filepath"
+	"path"
+
 	"strconv"
 	"testing"
 	"time"
+
+	"github.com/whisk-run/contract/fixtures"
 )
 
 type fixture struct {
@@ -31,13 +34,13 @@ func TestPresetsLoad(t *testing.T) {
 }
 
 func TestFixtures(t *testing.T) {
-	files, _ := filepath.Glob("../fixtures/webhooks/*/*.json")
+	files, _ := fs.Glob(fixtures.FS, "webhooks/*/*.json")
 	if len(files) == 0 {
 		t.Fatal("no webhook fixtures")
 	}
 	covered := map[string]bool{}
 	for _, f := range files {
-		raw, err := os.ReadFile(f)
+		raw, err := fixtures.FS.ReadFile(f)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -59,7 +62,7 @@ func TestFixtures(t *testing.T) {
 		}
 		got := Verify(p, fx.Secret, Request{Method: fx.Method, URL: fx.URL, Header: h, Body: []byte(fx.Body)}, now)
 		if got != fx.Expect {
-			t.Errorf("%s: got %+v, want %+v", filepath.Base(filepath.Dir(f))+"/"+filepath.Base(f), got, fx.Expect)
+			t.Errorf("%s: got %+v, want %+v", path.Base(path.Dir(f))+"/"+path.Base(f), got, fx.Expect)
 		}
 		covered[fx.Preset] = true
 	}

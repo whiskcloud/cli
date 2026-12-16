@@ -6,7 +6,8 @@ import (
 	"io"
 	"net/http"
 	"slices"
-	"time"
+
+	"github.com/whisk-run/contract/manifest"
 )
 
 type setupItem struct {
@@ -69,28 +70,23 @@ func setupLines(path string, ready bool, left []setupItem) []string {
 	return append(out, "Walk the person through each, required ones first; whisk call GET "+path+" shows the list again.")
 }
 
-func (s *session) setupOf(appURL string) (map[string]any, []string) {
-	m, err := loadManifest(s.env.Dir)
-	if err != nil || m.Admin == nil || m.Admin.Setup == "" || appURL == "" {
-		return nil, nil
+func setupPathOf(m manifest.Manifest, loadErr error, appURL string) string {
+	if loadErr != nil || m.Admin == nil || appURL == "" {
+		return ""
 	}
-	token, key, err := s.callCredential()
-	if err != nil {
-		return nil, nil
-	}
-	u, err := callTarget(appURL, m.Admin.Setup)
-	if err != nil {
-		return nil, nil
-	}
-	a, _, err := s.sendCall(callHTTPClient(30*time.Second), http.MethodGet, u, http.Header{}, nil, token, key, 30*time.Second)
-	if err != nil || a.Status != http.StatusOK || a.Truncated {
-		return nil, nil
-	}
-	ready, left, ok := setupLeft(a.Body)
+	return m.Admin.Setup
+}
+
+func setupAnswerUsable(a callAnswer, err error) bool {
+	return err == nil && a.Status == http.StatusOK && !a.Truncated
+}
+
+func setupView(path string, body []byte) (map[string]any, []string) {
+	ready, left, ok := setupLeft(body)
 	if !ok {
 		return nil, nil
 	}
-	return map[string]any{"path": m.Admin.Setup, "ready": ready, "left": left}, setupLines(m.Admin.Setup, ready, left)
+	return map[string]any{"path": path, "ready": ready, "left": left}, setupLines(path, ready, left)
 }
 
 func printSetup(w io.Writer, lines []string) {

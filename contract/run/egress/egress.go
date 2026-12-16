@@ -45,17 +45,16 @@ func (p Policy) control(_, address string, _ syscall.RawConn) error {
 	return nil
 }
 
-func (p Policy) Dialer() *net.Dialer {
-	return &net.Dialer{Timeout: 5 * time.Second, KeepAlive: 30 * time.Second, Control: p.control}
-}
-
-func (p Policy) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
-	c, err := p.Dialer().DialContext(ctx, network, address)
+func refusalOf(err error) error {
 	var re *RefusedError
 	if errors.As(err, &re) {
-		return nil, re
+		return re
 	}
-	return c, err
+	return err
+}
+
+func (p Policy) Dialer() *net.Dialer {
+	return &net.Dialer{Timeout: 5 * time.Second, KeepAlive: 30 * time.Second, Control: p.control}
 }
 
 func (p Policy) Transport(responseHeader time.Duration) *http.Transport {

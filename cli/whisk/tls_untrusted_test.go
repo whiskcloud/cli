@@ -8,8 +8,6 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
-
-	"github.com/whisk-run/cli/internal/config"
 )
 
 func TestAPITLSUntrusted(t *testing.T) {
@@ -52,12 +50,14 @@ func TestAPITLSUntrusted(t *testing.T) {
 	}
 }
 
-func TestUntrustedPlatformCertificateIsTLSUntrusted(t *testing.T) {
+func TestARealUntrustedCertificateIsRecognised(t *testing.T) {
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
 	defer srv.Close()
-	r := runCLI(t, t.TempDir(), map[string]string{"WHISK_API": srv.URL, "WHISK_TOKEN": "whsk_agent_test", "WHISK_AGENT": "claude"}, &memStore{m: map[string]config.Credential{}}, "whoami", "--json")
-	e, _ := r.JSON["error"].(map[string]any)
-	if r.Code == 0 || e == nil || e["code"] != "TLS_UNTRUSTED" {
-		t.Fatalf("whoami against an untrusted certificate: %+v", r)
+	_, err := http.Get(srv.URL)
+	if !isTLSUntrusted(err) {
+		t.Fatalf("the error a real handshake gives is not taken for an untrusted certificate: %v", err)
+	}
+	if e := apiTLSUntrusted(err, "linux", func(string) string { return "" }); e == nil || e.Code != "TLS_UNTRUSTED" {
+		t.Fatalf("%+v", e)
 	}
 }

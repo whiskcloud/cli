@@ -1,14 +1,12 @@
 package whisk
 
 import (
-	"context"
-	"net/http"
-	"net/http/httptest"
-	"os"
-	"path/filepath"
+	"errors"
 	"reflect"
 	"strings"
 	"testing"
+
+	"github.com/whisk-run/contract/manifest"
 )
 
 func TestSetupLeft(t *testing.T) {
@@ -67,46 +65,56 @@ Walk the person through each, required ones first; whisk call GET /admin/whisk/s
 	}
 }
 
-func TestSetupOfTheLiveApp(t *testing.T) {
-	var auth, path string
-	answer := `{"ready": false, "items": [{"key": "orders", "label": "Who hears of orders", "required": true, "done": false, "fix": "Enter it."}]}`
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		auth, path = r.Header.Get("Authorization"), r.URL.Path
-		if r.URL.Path != "/admin/whisk/setup" {
-			http.NotFound(w, r)
-			return
-		}
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(answer))
-	}))
-	defer srv.Close()
-	session := func(yaml string) *session {
-		dir := t.TempDir()
-		must(t, os.WriteFile(filepath.Join(dir, "whisk.yaml"), []byte(yaml), 0o644))
-		env := map[string]string{"WHISK_TOKEN": "whsk_agent_test"}
-		return &session{ctx: context.Background(), env: Env{Dir: dir, Getenv: func(k string) string { return env[k] }}}
-	}
-	shop := "whisk: 1\nname: shop\nadmin:\n  path: /app\n  setup: /admin/whisk/setup\n"
-
-	got, lines := session(shop).setupOf(srv.URL)
-	if got == nil || got["ready"] != false || got["path"] != "/admin/whisk/setup" || len(got["left"].([]setupItem)) != 1 || len(lines) != 3 {
-		t.Fatalf("setupOf = %v %q", got, lines)
-	}
-	if auth != "Bearer whsk_agent_test" || path != "/admin/whisk/setup" {
-		t.Errorf("sent %q to %q", auth, path)
-	}
-
-	for name, yaml := range map[string]string{
-		"no admin":      "whisk: 1\nname: site\n",
-		"no setup list": "whisk: 1\nname: site\nadmin:\n  path: /app\n",
-		"not answered":  "whisk: 1\nname: shop\nadmin:\n  path: /app\n  setup: /missing\n",
+func TestSetupPathOf(t *testing.T) {
+	shop, _ := manifest.Parse([]byte("whisk: 1\nname: shop\nadmin:\n  path: /app\n  setup: /admin/whisk/setup\n"))
+	noList, _ := manifest.Parse([]byte("whisk: 1\nname: site\nadmin:\n  path: /app\n"))
+	noAdmin, _ := manifest.Parse([]byte("whisk: 1\nname: site\n"))
+	for _, c := range []struct {
+		name   string
+		m      manifest.Manifest
+		err    error
+		appURL string
+		want   string
+	}{
+		{"a setup list", shop, nil, "https://shop.example", "/admin/whisk/setup"},
+		{"no admin", noAdmin, nil, "https://shop.example", ""},
+		{"no setup list", noList, nil, "https://shop.example", ""},
+		{"no manifest", shop, errors.New("missing"), "https://shop.example", ""},
+		{"no address for the app", shop, nil, "", ""},
 	} {
-		if got, lines := session(yaml).setupOf(srv.URL); got != nil || lines != nil {
-			t.Errorf("%s: setupOf = %v %q", name, got, lines)
+		if got := setupPathOf(c.m, c.err, c.appURL); got != c.want {
+			t.Errorf("%s: %q", c.name, got)
 		}
 	}
-	answer = `<html>not a list</html>`
-	if got, _ := session(shop).setupOf(srv.URL); got != nil {
-		t.Errorf("an answer that is no list: %v", got)
+}
+
+func TestSetupAnswerUsable(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		a    callAnswer
+		err  error
+		want bool
+	}{
+		{"an answer", callAnswer{Status: 200}, nil, true},
+		{"not found", callAnswer{Status: 404}, nil, false},
+		{"cut short", callAnswer{Status: 200, Truncated: true}, nil, false},
+		{"no answer", callAnswer{}, errors.New("timeout"), false},
+	} {
+		if got := setupAnswerUsable(c.a, c.err); got != c.want {
+			t.Errorf("%s: %v", c.name, got)
+		}
+	}
+}
+
+func TestSetupView(t *testing.T) {
+	got, lines := setupView("/admin/whisk/setup", []byte(`{"ready": false, "items": [{"key": "orders", "label": "Who hears of orders", "required": true, "done": false, "fix": "Enter it."}]}`))
+	if got == nil || got["ready"] != false || got["path"] != "/admin/whisk/setup" || len(got["left"].([]setupItem)) != 1 || len(lines) != 3 {
+		t.Fatalf("setupView = %v %q", got, lines)
+	}
+	if got, lines := setupView("/s", []byte(`<html>not a list</html>`)); got != nil || lines != nil {
+		t.Errorf("an answer that is no list: %v %q", got, lines)
+	}
+	if got, lines := setupView("/s", []byte(`{"ready": true, "items": []}`)); got == nil || got["ready"] != true || len(lines) != 0 {
+		t.Errorf("all done: %v %q", got, lines)
 	}
 }

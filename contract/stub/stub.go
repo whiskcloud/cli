@@ -12,7 +12,6 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"slices"
 	"sort"
 	"strings"
@@ -492,29 +491,20 @@ func prefixed(ctx context.Context, label string, log io.Writer) *os.File {
 	return w
 }
 
-func readSecrets(path string) (map[string]string, error) {
+func parseSecrets(name, text string) (map[string]string, error) {
 	out := map[string]string{}
-	f, err := os.Open(path)
-	if errors.Is(err, os.ErrNotExist) {
-		return out, nil
-	}
-	if err != nil {
-		return nil, err
-	}
-	defer f.Close()
-	sc := bufio.NewScanner(f)
-	for sc.Scan() {
-		line := strings.TrimSpace(sc.Text())
+	for _, raw := range strings.Split(text, "\n") {
+		line := strings.TrimSpace(raw)
 		if line == "" || strings.HasPrefix(line, "#") {
 			continue
 		}
 		k, v, ok := strings.Cut(line, "=")
 		if !ok {
-			return nil, fmt.Errorf("%s: line %q is not NAME=value", filepath.Base(path), line)
+			return nil, fmt.Errorf("%s: line %q is not NAME=value", name, line)
 		}
 		out[strings.TrimSpace(k)] = strings.Trim(strings.TrimSpace(v), `"`)
 	}
-	return out, sc.Err()
+	return out, nil
 }
 
 func SplitList(s string) []string {

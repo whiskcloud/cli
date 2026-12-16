@@ -1,14 +1,9 @@
 package supply
 
 import (
-	"context"
-	"encoding/json"
-	"fmt"
-	"net/http"
-	"net/http/httptest"
+	"errors"
 	"reflect"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 )
@@ -229,58 +224,68 @@ func TestNeedsAsksOnlyWhatDecideReads(t *testing.T) {
 	}
 }
 
-func TestAgesAsksEachRegistry(t *testing.T) {
-	when := time.Date(2026, 11, 1, 10, 0, 0, 0, time.UTC)
-	var mu sync.Mutex
-	var paths []string
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		mu.Lock()
-		paths = append(paths, r.URL.EscapedPath())
-		mu.Unlock()
-		switch {
-		case r.URL.EscapedPath() == "/@types%2Fnode":
-			_ = json.NewEncoder(w).Encode(map[string]any{"time": map[string]string{"24.1.0": when.Format(time.RFC3339), "created": "x"}})
-		case r.URL.Path == "/github.com/!burnt!sushi/toml/@v/v1.4.0.info":
-			_ = json.NewEncoder(w).Encode(map[string]any{"Version": "v1.4.0", "Time": when})
-		case r.URL.Path == "/se/rd/serde":
-			_, _ = fmt.Fprintf(w, "{\"vers\":\"1.0.227\",\"pubtime\":\"2020-01-01T00:00:00Z\"}\n{\"vers\":\"1.0.228\",\"pubtime\":%q}\n", when.Format(time.RFC3339))
-		case r.URL.Path == "/pypi/fastapi/0.120.0/json":
-			_ = json.NewEncoder(w).Encode(map[string]any{"urls": []map[string]any{
-				{"upload_time_iso_8601": when.Add(time.Hour)}, {"upload_time_iso_8601": when}}})
-		default:
-			http.NotFound(w, r)
-		}
-	}))
-	defer srv.Close()
+func TestAsksForGroupsEachRegistrysQuestions(t *testing.T) {
+	r := Registries{NPM: "https://npm.test", Go: "https://goproxy.test", PyPI: "https://pypi.test", Crates: "https://crates.test"}
 	ps := []Package{
 		{Ecosystem: NPM, Name: "@types/node", Version: "24.1.0"},
 		{Ecosystem: NPM, Name: "@types/node", Version: "9.9.9"},
 		{Ecosystem: Go, Name: "github.com/BurntSushi/toml", Version: "v1.4.0"},
 		{Ecosystem: PyPI, Name: "fastapi", Version: "0.120.0"},
-		{Ecosystem: PyPI, Name: "gone", Version: "1.0.0"},
 		{Ecosystem: Crate, Name: "serde", Version: "1.0.228"},
 		{Ecosystem: Crate, Name: "serde", Version: "9.9.9"},
+		{Ecosystem: NPM, Name: "known", Version: "1.0.0"},
 	}
-	o := Options{NPM: srv.URL, GoProxy: srv.URL, PyPI: srv.URL, Crates: srv.URL, Client: srv.Client()}
-	got := Ages(context.Background(), o, ps)
-	for _, p := range []Package{ps[0], ps[2], ps[3], ps[5]} {
+	known := map[string]time.Time{AgeKey(ps[6]): time.Unix(1, 0)}
+	want := []Ask{
+		{Ecosystem: Go, Name: "github.com/BurntSushi/toml", Versions: []string{"v1.4.0"}, URL: "https://goproxy.test/github.com/!burnt!sushi/toml/@v/v1.4.0.info"},
+		{Ecosystem: PyPI, Name: "fastapi", Versions: []string{"0.120.0"}, URL: "https://pypi.test/pypi/fastapi/0.120.0/json"},
+		{Ecosystem: Crate, Name: "serde", Versions: []string{"1.0.228", "9.9.9"}, URL: "https://crates.test/se/rd/serde"},
+		{Ecosystem: NPM, Name: "@types/node", Versions: []string{"24.1.0", "9.9.9"}, URL: "https://npm.test/@types%2Fnode"},
+	}
+	got := AsksFor(ps, known, r)
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("AsksFor =\n%+v\nwant\n%+v", got, want)
+	}
+}
+
+func TestAgesOfReadsEachRegistrysAnswer(t *testing.T) {
+	when := time.Date(2026, 11, 1, 10, 0, 0, 0, time.UTC)
+	stamp := when.Format(time.RFC3339)
+	npm := Ask{Ecosystem: NPM, Name: "@types/node", Versions: []string{"24.1.0", "9.9.9"}, URL: "https://npm.test/@types%2Fnode"}
+	goAsk := Ask{Ecosystem: Go, Name: "github.com/BurntSushi/toml", Versions: []string{"v1.4.0"}, URL: "https://goproxy.test/x"}
+	pypi := Ask{Ecosystem: PyPI, Name: "fastapi", Versions: []string{"0.120.0"}, URL: "https://pypi.test/fastapi"}
+	gone := Ask{Ecosystem: PyPI, Name: "gone", Versions: []string{"1.0.0"}, URL: "https://pypi.test/gone"}
+	crate := Ask{Ecosystem: Crate, Name: "serde", Versions: []string{"1.0.228", "9.9.9"}, URL: "https://crates.test/se/rd/serde"}
+	answers := []Answer{
+		{Ask: npm, Body: []byte(`{"time":{"24.1.0":"` + stamp + `","created":"x"}}`)},
+		{Ask: goAsk, Body: []byte(`{"Version":"v1.4.0","Time":"` + stamp + `"}`)},
+		{Ask: pypi, Body: []byte(`{"urls":[{"upload_time_iso_8601":"` + when.Add(time.Hour).Format(time.RFC3339) + `"},{"upload_time_iso_8601":"` + stamp + `"}]}`)},
+		{Ask: gone, Err: errors.New("the registry does not have it")},
+		{Ask: crate, Body: []byte("{\"vers\":\"1.0.227\",\"pubtime\":\"2020-01-01T00:00:00Z\"}\n{\"vers\":\"1.0.228\",\"pubtime\":\"" + stamp + "\"}\n")},
+	}
+	got := AgesOf(map[string]time.Time{}, answers)
+	for _, p := range []Package{
+		{Ecosystem: NPM, Name: "@types/node", Version: "24.1.0"},
+		{Ecosystem: Go, Name: "github.com/BurntSushi/toml", Version: "v1.4.0"},
+		{Ecosystem: PyPI, Name: "fastapi", Version: "0.120.0"},
+		{Ecosystem: Crate, Name: "serde", Version: "1.0.228"},
+	} {
 		if a := got[AgeKey(p)]; !a.Published.Equal(when) || a.Err != "" {
 			t.Errorf("%s: got %+v, want %v", AgeKey(p), a, when)
 		}
 	}
-	for _, p := range []Package{ps[1], ps[4], ps[6]} {
+	for _, p := range []Package{
+		{Ecosystem: NPM, Name: "@types/node", Version: "9.9.9"},
+		{Ecosystem: PyPI, Name: "gone", Version: "1.0.0"},
+		{Ecosystem: Crate, Name: "serde", Version: "9.9.9"},
+	} {
 		if a := got[AgeKey(p)]; a.Err == "" || !a.Published.IsZero() {
 			t.Errorf("%s: got %+v, want why it is unknown", AgeKey(p), a)
 		}
 	}
-	npmAsks := 0
-	for _, p := range paths {
-		if strings.HasPrefix(p, "/@types") {
-			npmAsks++
-		}
-	}
-	if npmAsks != 1 {
-		t.Errorf("npm was asked %d times for one package's two versions", npmAsks)
+	kept := AgesOf(map[string]time.Time{"npm known 1.0.0": when}, nil)
+	if a := kept["npm known 1.0.0"]; !a.Published.Equal(when) || a.Err != "" {
+		t.Errorf("a version already learned stays: %+v", a)
 	}
 }
 

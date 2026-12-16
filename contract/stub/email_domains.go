@@ -1,10 +1,9 @@
 package stub
 
 import (
-	"encoding/json"
-	"io"
+	"cmp"
 	"net/http"
-	"sort"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -32,11 +31,11 @@ type emailDomain struct {
 }
 
 type emailDomains struct {
-	mu   sync.Mutex
-	byID map[string]*emailDomain
+	mu    sync.Mutex
+	items []emailDomain
 }
 
-func newEmailDomains() *emailDomains { return &emailDomains{byID: map[string]*emailDomain{}} }
+func newEmailDomains() *emailDomains { return &emailDomains{items: []emailDomain{}} }
 
 func stubDomainRecords(domain string) []emailDNSRecord {
 	return []emailDNSRecord{
@@ -60,116 +59,118 @@ func stubDomainName(raw string) (string, bool) {
 	return name, true
 }
 
-func (a *api) emailDomains(w http.ResponseWriter, r *http.Request, rest string) {
-	if !a.bearerOK(r) {
-		writeError(w, r, 401, authRequired("Sending domains need the service token.", "Send Authorization: Bearer $WHISK_SERVICE_TOKEN."))
-		return
-	}
-	d := a.sendingDomains
+func emailDomainAction(method, rest string) (string, string) {
 	id, action, _ := strings.Cut(strings.TrimPrefix(rest, "/"), "/")
 	switch {
-	case id == "" && r.Method == http.MethodGet:
-		d.mu.Lock()
-		items := make([]emailDomain, 0, len(d.byID))
-		for _, e := range d.byID {
-			items = append(items, *e)
-		}
-		d.mu.Unlock()
-		sort.Slice(items, func(i, j int) bool { return items[i].Domain < items[j].Domain })
-		writeJSON(w, 200, map[string]any{"items": items})
-	case id == "" && r.Method == http.MethodPost:
-		a.addEmailDomain(w, r)
-	case id != "" && action == "" && r.Method == http.MethodGet:
-		if e, ok := d.get(id); ok {
-			writeJSON(w, 200, e)
-			return
-		}
-		writeError(w, r, 404, emailDomainNotFound(id))
-	case id != "" && action == "verify" && r.Method == http.MethodPost:
-		d.mu.Lock()
-		e, ok := d.byID[id]
-		if ok {
-			now := time.Now().UTC()
-			e.CheckedAt = &now
-			if e.Status == "pending" {
-				e.Status, e.VerifiedAt = "verified", &now
-			}
-		}
-		var out emailDomain
-		if ok {
-			out = *e
-		}
-		d.mu.Unlock()
-		if !ok {
-			writeError(w, r, 404, emailDomainNotFound(id))
-			return
-		}
-		a.stub.logf("sending domain %s verified (locally there is no DNS to wait for)", out.Domain)
-		writeJSON(w, 200, out)
-	case id != "" && action == "" && r.Method == http.MethodDelete:
-		d.mu.Lock()
-		e, ok := d.byID[id]
-		delete(d.byID, id)
-		d.mu.Unlock()
-		if !ok {
-			writeError(w, r, 404, emailDomainNotFound(id))
-			return
-		}
-		a.stub.logf("sending domain %s removed", e.Domain)
-		w.WriteHeader(http.StatusNoContent)
-	default:
-		writeError(w, r, 404, werrors.New("NOT_FOUND", "No such route.", "See CONTROL-PLANE.md §6.12 for the sending domain routes.", nil))
+	case id == "" && method == http.MethodGet:
+		return "list", ""
+	case id == "" && method == http.MethodPost:
+		return "add", ""
+	case id != "" && action == "" && method == http.MethodGet:
+		return "get", id
+	case id != "" && action == "verify" && method == http.MethodPost:
+		return "verify", id
+	case id != "" && action == "" && method == http.MethodDelete:
+		return "remove", id
 	}
+	return "unknown", id
 }
 
-func (a *api) addEmailDomain(w http.ResponseWriter, r *http.Request) {
-	var in struct {
-		Domain string `json:"domain"`
-	}
-	if err := json.NewDecoder(io.LimitReader(r.Body, 4<<10)).Decode(&in); err != nil {
-		writeError(w, r, 400, werrors.New("INVALID_REQUEST", "The request body is not JSON.", "Send {domain}.", nil))
-		return
-	}
-	name, ok := stubDomainName(in.Domain)
-	if !ok {
-		writeError(w, r, 400, werrors.New("INVALID_REQUEST", "That is not a domain.", "Send the domain your customer sends from, like mail.theirbusiness.com.", map[string]any{"domain": name}))
-		return
-	}
-	for _, own := range []string{"whisk.run", "whisk.page"} {
-		if name == own || strings.HasSuffix(name, "."+own) {
-			writeError(w, r, 409, werrors.New("EMAIL_DOMAIN_TAKEN", name+" is one of Whisk's own domains, so no business can send from it.",
-				"Send from a domain your business owns, such as mail.yourbusiness.com.", map[string]any{"domain": name}))
-			return
-		}
-	}
-	d := a.sendingDomains
-	d.mu.Lock()
-	for _, e := range d.byID {
-		if e.Domain == name {
-			out := *e
-			d.mu.Unlock()
-			writeJSON(w, 200, out)
-			return
-		}
-	}
-	e := &emailDomain{ID: newULID(), Domain: name, App: a.stub.manifest.Name, Status: "pending", DNSRecords: stubDomainRecords(name), CreatedAt: time.Now().UTC()}
-	d.byID[e.ID] = e
-	out := *e
-	d.mu.Unlock()
-	a.stub.logf("sending domain %s registered; publish its records, then check it", name)
-	writeJSON(w, 201, out)
+func ownEmailDomain(name string) bool {
+	return slices.ContainsFunc([]string{"whisk.run", "whisk.page"}, func(own string) bool {
+		return name == own || strings.HasSuffix(name, "."+own)
+	})
 }
 
-func (d *emailDomains) get(id string) (emailDomain, bool) {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	e, ok := d.byID[id]
+func emailDomainProblem(raw string) (string, int, *werrors.Body) {
+	name, ok := stubDomainName(raw)
 	if !ok {
+		b := werrors.New("INVALID_REQUEST", "That is not a domain.", "Send the domain your customer sends from, like mail.theirbusiness.com.", map[string]any{"domain": name})
+		return name, 400, &b
+	}
+	if ownEmailDomain(name) {
+		b := werrors.New("EMAIL_DOMAIN_TAKEN", name+" is one of Whisk's own domains, so no business can send from it.",
+			"Send from a domain your business owns, such as mail.yourbusiness.com.", map[string]any{"domain": name})
+		return name, 409, &b
+	}
+	return name, 0, nil
+}
+
+func pendingEmailDomain(id, name, app string, at time.Time) emailDomain {
+	return emailDomain{ID: id, Domain: name, App: app, Status: "pending", DNSRecords: stubDomainRecords(name), CreatedAt: at}
+}
+
+func checkedEmailDomain(e emailDomain, now time.Time) emailDomain {
+	verified := e.VerifiedAt
+	status := e.Status
+	if e.Status == "pending" {
+		status, verified = "verified", &now
+	}
+	return emailDomain{ID: e.ID, Domain: e.Domain, App: e.App, Status: status, DNSRecords: e.DNSRecords, BounceRate: e.BounceRate,
+		ComplaintRate: e.ComplaintRate, VerifiedAt: verified, CheckedAt: &now, CreatedAt: e.CreatedAt}
+}
+
+func emailDomainsByName(list []emailDomain) []emailDomain {
+	sorted := slices.SortedFunc(slices.Values(list), func(a, b emailDomain) int { return cmp.Compare(a.Domain, b.Domain) })
+	return append([]emailDomain{}, sorted...)
+}
+
+func emailDomainNamed(list []emailDomain, name string) (emailDomain, bool) {
+	at := slices.IndexFunc(list, func(e emailDomain) bool { return e.Domain == name })
+	if at < 0 {
 		return emailDomain{}, false
 	}
-	return *e, true
+	return list[at], true
+}
+
+func emailDomainByID(list []emailDomain, id string) (emailDomain, bool) {
+	at := slices.IndexFunc(list, func(e emailDomain) bool { return e.ID == id })
+	if at < 0 {
+		return emailDomain{}, false
+	}
+	return list[at], true
+}
+
+func keptEmailDomain(list []emailDomain, made emailDomain, existed bool) []emailDomain {
+	if existed {
+		return list
+	}
+	return slices.Concat(list, []emailDomain{made})
+}
+
+func replacedEmailDomain(list []emailDomain, next emailDomain, found bool) []emailDomain {
+	if !found {
+		return list
+	}
+	return slices.Collect(func(yield func(emailDomain) bool) {
+		for _, e := range list {
+			if e.ID == next.ID {
+				e = next
+			}
+			if !yield(e) {
+				return
+			}
+		}
+	})
+}
+
+func withoutEmailDomain(list []emailDomain, id string) []emailDomain {
+	return slices.Collect(func(yield func(emailDomain) bool) {
+		for _, e := range list {
+			if e.ID != id && !yield(e) {
+				return
+			}
+		}
+	})
 }
 
 func emailDomainNotFound(id string) werrors.Body {
 	return werrors.New("NOT_FOUND", "The sending domain was not found.", "List the app's sending domains and use an id from there.", map[string]any{"id": id})
+}
+
+func preferred(existing, made emailDomain, existed bool) emailDomain {
+	if existed {
+		return existing
+	}
+	return made
 }

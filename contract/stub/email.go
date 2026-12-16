@@ -1,24 +1,21 @@
 package stub
 
 import (
-	"context"
+	"cmp"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"net/mail"
-	"net/url"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/whisk-run/contract/apitypes"
 	werrors "github.com/whisk-run/contract/errors"
 	"github.com/whisk-run/contract/mailattach"
-	"github.com/whisk-run/contract/run/runhttp"
 )
 
 type sentMail struct {
@@ -54,77 +51,74 @@ type sendRequest struct {
 	Attachments []apitypes.EmailAttachment `json:"attachments"`
 }
 
-func (a *api) sendEmail(w http.ResponseWriter, r *http.Request) {
-	if !a.bearerOK(r) {
-		writeError(w, r, 401, authRequired("The email endpoint needs the service token.", "Send Authorization: Bearer $WHISK_SERVICE_TOKEN."))
-		return
-	}
-	var req sendRequest
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, mailattach.MaxRequestBytes)).Decode(&req); err != nil {
-		var tooLarge *http.MaxBytesError
-		if errors.As(err, &tooLarge) {
-			writeError(w, r, 413, werrors.New(mailattach.CodeTooLarge, fmt.Sprintf("The message is over %d MB; attachments may hold %d MB together.", mailattach.MaxRequestBytes>>20, mailattach.MaxBytes>>20),
-				"Send smaller files, fewer of them, or a link to the file in storage instead of the file.", map[string]any{"limit_bytes": mailattach.MaxBytes}))
-			return
-		}
-		writeError(w, r, 400, werrors.New("INVALID_REQUEST", "The request body is not JSON.", "Send {to, subject, html, text, from, reply_to, attachments}.", nil))
-		return
-	}
-	to, why := checkMessage(req)
-	if why != "" {
-		writeError(w, r, 400, werrors.New("INVALID_REQUEST", why, "Send to (an address or a list of up to 20), a subject, and html, text or both.", nil))
-		return
-	}
-	files, problem := mailattach.Plan(req.Attachments, req.HTML, a.stub.env("WHISK_STORAGE_PREFIX"))
-	if problem == nil {
-		files, problem = a.stub.readFiles(r.Context(), files)
-	}
-	if problem != nil {
-		status := map[string]int{mailattach.CodeInvalid: 400, mailattach.CodeTooLarge: 413, mailattach.CodeBlocked: 422, mailattach.CodeNotFound: 404}[problem.Code]
-		if status == 0 {
-			status = 503
-		}
-		writeError(w, r, status, werrors.New(problem.Code, problem.Message, problem.Fix, problem.Details))
-		return
-	}
-	m := sentMail{ID: newULID(), To: to, From: req.From, ReplyTo: req.ReplyTo, Subject: req.Subject, HTML: req.HTML, Text: req.Text,
-		Attachments: []sentFile{}, SentAt: time.Now().UTC()}
-	names := []string{}
-	for _, f := range files {
-		sum := sha256.Sum256(f.Content)
-		m.Attachments = append(m.Attachments, sentFile{Filename: f.Filename, ContentType: f.ContentType, ContentID: f.ContentID,
-			StorageKey: f.StorageKey, Bytes: len(f.Content), SHA256: hex.EncodeToString(sum[:])})
-		label := f.Filename
-		if f.Inline() {
-			label += " inline cid:" + f.ContentID
-		}
-		names = append(names, label)
-	}
-	a.stub.store.putMail(&m)
-	line := fmt.Sprintf("email %s to %s: %q (kept here, not sent)", m.ID, strings.Join(to, ", "), m.Subject)
-	if len(names) > 0 {
-		line += "; attachments: " + strings.Join(names, ", ")
-	}
-	a.stub.logf("%s", line)
-	writeJSON(w, 202, map[string]any{"id": m.ID, "recipients": len(to), "sent_at": m.SentAt})
-}
-
 const keptDetail = "whisk dev kept this message rather than sending it; on Whisk the status moves on as the provider reports"
 
-func (a *api) emailSend(w http.ResponseWriter, r *http.Request, id string) {
-	if !a.bearerOK(r) {
-		writeError(w, r, 401, authRequired("The email endpoint needs the service token.", "Send Authorization: Bearer $WHISK_SERVICE_TOKEN."))
-		return
-	}
-	m, ok := a.stub.store.mail(id)
-	if !ok || strings.Contains(id, "/") {
-		writeError(w, r, 404, werrors.New("EMAIL_SEND_NOT_FOUND", fmt.Sprintf("whisk dev took no message with id %s.", id),
+func emailSendAnswer(m *sentMail, found bool, id string) (apitypes.EmailSend, *werrors.Body) {
+	if !found || strings.Contains(id, "/") {
+		b := werrors.New("EMAIL_SEND_NOT_FOUND", fmt.Sprintf("whisk dev took no message with id %s.", id),
 			"Send the id POST …/email/send answered in this whisk dev run; the stub keeps its last 200 messages in memory.",
-			map[string]any{"id": id}))
-		return
+			map[string]any{"id": id})
+		return apitypes.EmailSend{}, &b
 	}
-	writeJSON(w, 200, apitypes.EmailSend{ID: m.ID, Status: apitypes.EmailSendSent, Detail: keptDetail, UpdatedAt: m.SentAt,
-		Events: []apitypes.EmailSendEvent{{Status: apitypes.EmailSendSent, At: m.SentAt}}})
+	return apitypes.EmailSend{ID: m.ID, Status: apitypes.EmailSendSent, Detail: keptDetail, UpdatedAt: m.SentAt,
+		Events: []apitypes.EmailSendEvent{{Status: apitypes.EmailSendSent, At: m.SentAt}}}, nil
+}
+
+func tooLargeBody() werrors.Body {
+	return werrors.New(mailattach.CodeTooLarge, fmt.Sprintf("The message is over %d MB; attachments may hold %d MB together.", mailattach.MaxRequestBytes>>20, mailattach.MaxBytes>>20),
+		"Send smaller files, fewer of them, or a link to the file in storage instead of the file.", map[string]any{"limit_bytes": mailattach.MaxBytes})
+}
+
+func messageProblem(why string) *werrors.Body {
+	if why == "" {
+		return nil
+	}
+	b := werrors.New("INVALID_REQUEST", why, "Send to (an address or a list of up to 20), a subject, and html, text or both.", nil)
+	return &b
+}
+
+func attachmentProblem(p mailattach.Problem) (int, werrors.Body) {
+	status := map[string]int{mailattach.CodeInvalid: 400, mailattach.CodeTooLarge: 413, mailattach.CodeBlocked: 422, mailattach.CodeNotFound: 404}[p.Code]
+	return cmp.Or(status, 503), werrors.New(p.Code, p.Message, p.Fix, p.Details)
+}
+
+func sentFilesOf(files []mailattach.File) []sentFile {
+	return slices.Collect(func(yield func(sentFile) bool) {
+		for _, f := range files {
+			sum := sha256.Sum256(f.Content)
+			if !yield(sentFile{Filename: f.Filename, ContentType: f.ContentType, ContentID: f.ContentID,
+				StorageKey: f.StorageKey, Bytes: len(f.Content), SHA256: hex.EncodeToString(sum[:])}) {
+				return
+			}
+		}
+	})
+}
+
+func sentMailOf(req sendRequest, to []string, files []mailattach.File, id string, at time.Time) sentMail {
+	return sentMail{ID: id, To: to, From: req.From, ReplyTo: req.ReplyTo, Subject: req.Subject, HTML: req.HTML, Text: req.Text,
+		Attachments: append([]sentFile{}, sentFilesOf(files)...), SentAt: at}
+}
+
+func attachmentLabels(files []mailattach.File) []string {
+	return slices.Collect(func(yield func(string) bool) {
+		for _, f := range files {
+			label := f.Filename
+			if f.Inline() {
+				label += " inline cid:" + f.ContentID
+			}
+			if !yield(label) {
+				return
+			}
+		}
+	})
+}
+
+func sentMailLine(m sentMail, files []mailattach.File) string {
+	line := fmt.Sprintf("email %s to %s: %q (kept here, not sent)", m.ID, strings.Join(m.To, ", "), m.Subject)
+	if names := attachmentLabels(files); len(names) > 0 {
+		line += "; attachments: " + strings.Join(names, ", ")
+	}
+	return line
 }
 
 func checkMessage(req sendRequest) ([]string, string) {
@@ -173,80 +167,78 @@ func (s *stub) env(name string) string {
 	return ""
 }
 
-const fileTimeout = 30 * time.Second
-
-func (s *stub) readFiles(ctx context.Context, files []mailattach.File) ([]mailattach.File, *mailattach.Problem) {
-	out := make([]mailattach.File, len(files))
-	copy(out, files)
-	for i := range out {
-		f := &out[i]
-		if f.StorageKey == "" {
-			continue
-		}
-		room := mailattach.Budget(out)
-		content, size, err := s.getObject(ctx, f.StorageKey, room)
-		switch {
-		case errors.Is(err, errObjectMissing):
-			return nil, &mailattach.Problem{Code: mailattach.CodeNotFound,
-				Message: fmt.Sprintf("Attachment %s names %s, which the app's storage does not hold.", f.Filename, f.StorageKey),
-				Fix:     "Send the key of a file the app wrote, its WHISK_STORAGE_PREFIX followed by its name, or send the file itself as content.",
-				Details: map[string]any{"attachment": i, "filename": f.Filename, "storage_key": f.StorageKey}}
-		case errors.Is(err, errObjectTooLarge):
-			return nil, mailattach.TooLarge(mailattach.Total(out) + size)
-		case err != nil:
-			return nil, &mailattach.Problem{Code: "PLATFORM_UNAVAILABLE", Message: "The attachment could not be read from local storage: " + err.Error(),
-				Fix: "Check that whisk dev's storage container is running, then send again."}
-		}
-		f.Content = content
-	}
-	if p := mailattach.Check(out); p != nil {
-		return nil, p
-	}
-	return out, nil
-}
-
 var (
 	errObjectMissing  = errors.New("no such object")
 	errObjectTooLarge = errors.New("the object is larger than the room left")
 )
 
-func (s *stub) getObject(ctx context.Context, key string, room int64) ([]byte, int64, error) {
-	endpoint, bucket := strings.TrimRight(s.env("WHISK_STORAGE_ENDPOINT"), "/"), s.env("WHISK_STORAGE_BUCKET")
-	if endpoint == "" || bucket == "" {
-		return nil, 0, errObjectMissing
+func objectAddress(endpoint, bucket, key string) (string, error) {
+	if strings.TrimRight(endpoint, "/") == "" || bucket == "" {
+		return "", errObjectMissing
 	}
-	u, err := url.Parse(endpoint + "/" + bucket + "/" + escapeKey(key))
-	if err != nil {
-		return nil, 0, err
-	}
-	ctx, cancel := context.WithTimeout(ctx, fileTimeout)
-	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
-	if err != nil {
-		return nil, 0, err
-	}
-	signV4(req, s.env("WHISK_STORAGE_ACCESS_KEY"), s.env("WHISK_STORAGE_SECRET_KEY"), orDefault(s.env("WHISK_STORAGE_REGION"), "us-east-1"), time.Now().UTC())
-	res, err := runhttp.Client(fileTimeout).Do(req)
-	if err != nil {
-		return nil, 0, err
-	}
-	defer res.Body.Close()
+	return strings.TrimRight(endpoint, "/") + "/" + bucket + "/" + escapeKey(key), nil
+}
+
+func objectVerdict(status int, statusText string, length, room int64) (int64, error) {
 	switch {
-	case res.StatusCode == http.StatusNotFound:
-		return nil, 0, errObjectMissing
-	case res.StatusCode/100 != 2:
-		return nil, 0, fmt.Errorf("storage answered %s", res.Status)
-	case res.ContentLength > room:
-		return nil, res.ContentLength, errObjectTooLarge
+	case status == http.StatusNotFound:
+		return 0, errObjectMissing
+	case status/100 != 2:
+		return 0, fmt.Errorf("storage answered %s", statusText)
+	case length > room:
+		return length, errObjectTooLarge
 	}
-	body, err := io.ReadAll(io.LimitReader(res.Body, room+1))
-	if err != nil {
-		return nil, 0, err
+	return 0, nil
+}
+
+func bodyVerdict(n int, room int64) (int64, error) {
+	if int64(n) > room {
+		return int64(n), errObjectTooLarge
 	}
-	if int64(len(body)) > room {
-		return nil, int64(len(body)), errObjectTooLarge
+	return int64(n), nil
+}
+
+func readProblem(err error, i int, f mailattach.File, held []mailattach.File, size int64) *mailattach.Problem {
+	switch {
+	case err == nil:
+		return nil
+	case errors.Is(err, errObjectMissing):
+		return &mailattach.Problem{Code: mailattach.CodeNotFound,
+			Message: fmt.Sprintf("Attachment %s names %s, which the app's storage does not hold.", f.Filename, f.StorageKey),
+			Fix:     "Send the key of a file the app wrote, its WHISK_STORAGE_PREFIX followed by its name, or send the file itself as content.",
+			Details: map[string]any{"attachment": i, "filename": f.Filename, "storage_key": f.StorageKey}}
+	case errors.Is(err, errObjectTooLarge):
+		return mailattach.TooLarge(mailattach.Total(held) + size)
 	}
-	return body, int64(len(body)), nil
+	return &mailattach.Problem{Code: "PLATFORM_UNAVAILABLE", Message: "The attachment could not be read from local storage: " + err.Error(),
+		Fix: "Check that whisk dev's storage container is running, then send again."}
+}
+
+func withFileContent(files []mailattach.File, at int, content []byte) []mailattach.File {
+	return slices.Collect(func(yield func(mailattach.File) bool) {
+		for i, f := range files {
+			if i == at {
+				f = mailattach.File{Filename: f.Filename, ContentType: f.ContentType, ContentID: f.ContentID, StorageKey: f.StorageKey, Content: content}
+			}
+			if !yield(f) {
+				return
+			}
+		}
+	})
+}
+
+func filesUnless(files []mailattach.File, p *mailattach.Problem) []mailattach.File {
+	if p != nil {
+		return nil
+	}
+	return files
+}
+
+func objectBody(body []byte, over error) []byte {
+	if over != nil {
+		return nil
+	}
+	return body
 }
 
 func orDefault(v, d string) string {

@@ -15,12 +15,6 @@ import (
 	"github.com/whisk-run/cli/internal/output"
 )
 
-func errCode(r result) string {
-	e, _ := r.JSON["error"].(map[string]any)
-	code, _ := e["code"].(string)
-	return code
-}
-
 func TestDbUrlGate(t *testing.T) {
 	expires := time.Date(2026, 9, 7, 14, 28, 0, 0, time.UTC)
 	public := api.DBURL{URL: "postgres://x", Environment: "production", Reachable: "public", ExpiresAt: expires}

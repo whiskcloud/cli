@@ -2,7 +2,6 @@ package activation
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -11,7 +10,6 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"time"
 )
 
 const firstFD = 3
@@ -94,17 +92,6 @@ func (l *Listener) Accept() (net.Conn, error) {
 	return &trackedConn{Conn: c, done: l.open.Done}, nil
 }
 
-func (l *Listener) Stop(ctx context.Context, srv *http.Server) error {
-	l.stopped.Store(true)
-	_ = l.Listener.Close()
-	srv.SetKeepAlivesEnabled(false)
-	err := l.Drain(ctx)
-	if serr := srv.Shutdown(ctx); err == nil && !errors.Is(serr, net.ErrClosed) {
-		err = serr
-	}
-	return err
-}
-
 func (l *Listener) Drain(ctx context.Context) error {
 	done := make(chan struct{})
 	go func() { l.open.Wait(); close(done) }()
@@ -125,22 +112,5 @@ type trackedConn struct {
 func (c *trackedConn) Close() error {
 	err := c.Conn.Close()
 	c.once.Do(c.done)
-	return err
-}
-
-func (l *Listener) Serve(ctx context.Context, srv *http.Server, grace time.Duration) error {
-	served := make(chan error, 1)
-	go func() { served <- srv.Serve(l) }()
-	select {
-	case err := <-served:
-		return err
-	case <-ctx.Done():
-	}
-	shut, cancel := context.WithTimeout(context.WithoutCancel(ctx), grace)
-	defer cancel()
-	err := l.Stop(shut, srv)
-	if serr := <-served; err == nil && !errors.Is(serr, http.ErrServerClosed) {
-		err = serr
-	}
 	return err
 }

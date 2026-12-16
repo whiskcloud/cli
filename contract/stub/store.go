@@ -107,14 +107,6 @@ func (s *store) event(id string) (*webhookEvent, bool) {
 	return e, ok
 }
 
-func (s *store) update(id string, f func(*webhookEvent)) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if e, ok := s.events[id]; ok {
-		f(e)
-	}
-}
-
 func (s *store) eventsFor(source string) []webhookEvent {
 	s.mu.Lock()
 	defer s.mu.Unlock()

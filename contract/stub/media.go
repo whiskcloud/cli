@@ -2,19 +2,15 @@ package stub
 
 import (
 	"bytes"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"image"
 	"image/png"
-	"io"
-	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
 	"time"
 
-	"github.com/whisk-run/contract/apitypes"
 	werrors "github.com/whisk-run/contract/errors"
 	"github.com/whisk-run/contract/medialink"
 )
@@ -23,61 +19,6 @@ const stubKeyGeneration = 1
 
 func mediaPath(path string) bool {
 	return strings.HasPrefix(path, "/.whisk/img/") || strings.HasPrefix(path, "/.whisk/media/") || strings.HasPrefix(path, "/.whisk/file/")
-}
-
-func (e *edge) media(w http.ResponseWriter, r *http.Request) {
-	s := e.stub
-	path := r.URL.Path
-	q := r.URL.Query()
-	signed := false
-	var expires time.Time
-	if medialink.Present(q) {
-		var refused *werrors.Body
-		expires, refused = s.judgeLink(path, q, time.Now())
-		if refused != nil {
-			w.Header().Set("Cache-Control", "no-store")
-			writeError(w, r, http.StatusForbidden, *refused)
-			s.logf("%s %s -> 403 %s", r.Method, path, refused.Error.Code)
-			return
-		}
-		signed = true
-	} else if !e.signedIn(r) {
-		w.Header().Set("Cache-Control", "private, no-store")
-		if isNavigation(r) {
-			// nosemgrep: go.lang.security.injection.open-redirect.open-redirect
-			http.Redirect(w, r, "/.whisk/login?return="+url.QueryEscape(r.URL.RequestURI()), http.StatusFound)
-			return
-		}
-		writeError(w, r, http.StatusUnauthorized, werrors.New("AUTH_REQUIRED", "This upload is private to the people who use the app.",
-			"Sign in at /.whisk/login, or have the app's server sign the address with POST …/uploads/links.", nil))
-		return
-	}
-	if strings.HasPrefix(path, "/.whisk/media/") {
-		w.Header().Set("Cache-Control", "no-store")
-		writeError(w, r, http.StatusNotFound, werrors.New("NOT_FOUND", "The stub keeps no uploads, so there is no video or audio to play here.",
-			"Play uploads on the platform; the stub only checks who may have them.", nil))
-		return
-	}
-	if strings.HasPrefix(path, "/.whisk/file/") {
-		w.Header().Set("Cache-Control", "no-store")
-		writeError(w, r, http.StatusNotFound, werrors.New("NOT_FOUND", "The stub keeps no uploads, so there is no file to give here.",
-			"Open uploads on the platform; the stub only checks who may have them.", nil))
-		return
-	}
-	wide, high, err := stubImageSize(q)
-	if err != nil {
-		w.Header().Set("Cache-Control", "no-store")
-		writeError(w, r, http.StatusBadRequest, werrors.New("INVALID_REQUEST", err.Error(), "Ask for /.whisk/img/<id>?w=800, with w and h from 1 to 4096.", nil))
-		return
-	}
-	maxAge := 300
-	if signed {
-		maxAge = min(maxAge, max(0, int(time.Until(expires)/time.Second)))
-	}
-	w.Header().Set("Cache-Control", fmt.Sprintf("private, max-age=%d", maxAge))
-	w.Header().Set("Content-Type", "image/png")
-	w.Header().Set("X-Content-Type-Options", "nosniff")
-	_, _ = w.Write(greyPNG(wide, high))
 }
 
 func (s *stub) judgeLink(path string, q url.Values, now time.Time) (time.Time, *werrors.Body) {
@@ -106,53 +47,6 @@ func (s *stub) judgeLink(path string, q url.Values, now time.Time) (time.Time, *
 		return time.Time{}, invalid("The link's signature does not match what it asks for: it was changed, or it was made for another size, file or app.")
 	}
 	return time.Unix(c.Expires, 0), nil
-}
-
-func (a *api) links(w http.ResponseWriter, r *http.Request) {
-	s := a.stub
-	if !a.bearerOK(r) {
-		writeError(w, r, 401, authRequired("Signing links needs the service token.", "Send Authorization: Bearer $WHISK_SERVICE_TOKEN."))
-		return
-	}
-	var in struct {
-		Paths     []string `json:"paths"`
-		ExpiresIn int64    `json:"expires_in"`
-	}
-	if err := json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&in); err != nil {
-		writeError(w, r, 400, werrors.New("INVALID_REQUEST", "The request body is not JSON.", `Send {"paths": ["/.whisk/img/<id>?w=800", "/.whisk/media/<id>"], "expires_in": 3600}.`, nil))
-		return
-	}
-	ttl, ok := medialink.Lifetime(in.ExpiresIn)
-	if !ok {
-		writeError(w, r, 400, werrors.New("INVALID_REQUEST", fmt.Sprintf("expires_in %d is not from 60 to 43200 seconds.", in.ExpiresIn),
-			"Leave expires_in out for an hour, or send the seconds the page needs the links for.", map[string]any{"expires_in": in.ExpiresIn}))
-		return
-	}
-	if len(in.Paths) == 0 || len(in.Paths) > medialink.MaxLinks {
-		writeError(w, r, 400, werrors.New("INVALID_REQUEST", fmt.Sprintf("Ask for 1 to %d links at once; this asked for %d.", medialink.MaxLinks, len(in.Paths)),
-			"Split a longer list.", map[string]any{"paths": len(in.Paths), "max": medialink.MaxLinks}))
-		return
-	}
-	exp := medialink.Expiry(time.Now(), ttl)
-	out := apitypes.MediaLinks{ExpiresAt: exp, Links: make([]apitypes.MediaLink, 0, len(in.Paths))}
-	for i, raw := range in.Paths {
-		kind, id, q, err := medialink.Address(raw)
-		if err == nil && kind == medialink.KindImage {
-			_, _, err = stubImageSize(q)
-		}
-		if err != nil {
-			writeError(w, r, 400, werrors.New("INVALID_REQUEST", err.Error()+".",
-				"Send each address as the page writes it: /.whisk/img/<id>?w=800 for an image, /.whisk/media/<id> for video and audio.",
-				map[string]any{"path": raw, "index": i}))
-			return
-		}
-		path, _, _ := strings.Cut(raw, "?")
-		resource, _ := medialink.Resource(path, q)
-		signed := medialink.SignedPath(raw, exp.Unix(), stubKeyGeneration, medialink.Sign(s.mediaKey, s.appID, resource, exp.Unix(), stubKeyGeneration))
-		out.Links = append(out.Links, apitypes.MediaLink{ID: id, Path: signed, URL: s.edgeURL + signed})
-	}
-	w.Header().Set("Cache-Control", "no-store")
-	writeJSON(w, 200, out)
 }
 
 func stubImageSize(q url.Values) (int, int, error) {
@@ -194,4 +88,95 @@ func greyPNG(wide, high int) []byte {
 	var buf bytes.Buffer
 	_ = png.Encode(&buf, img)
 	return buf.Bytes()
+}
+
+const (
+	gateRefuseLink = "refuse-link"
+	gateLogin      = "login"
+	gateUnsigned   = "unsigned"
+	gateServe      = "serve"
+)
+
+func mediaGate(present bool, refused *werrors.Body, signedIn, navigation bool) string {
+	switch {
+	case present && refused != nil:
+		return gateRefuseLink
+	case present:
+		return gateServe
+	case signedIn:
+		return gateServe
+	case navigation:
+		return gateLogin
+	}
+	return gateUnsigned
+}
+
+func mediaUnsignedBody() werrors.Body {
+	return werrors.New("AUTH_REQUIRED", "This upload is private to the people who use the app.",
+		"Sign in at /.whisk/login, or have the app's server sign the address with POST …/uploads/links.", nil)
+}
+
+func mediaNotKept(path string) *werrors.Body {
+	switch {
+	case strings.HasPrefix(path, "/.whisk/media/"):
+		b := werrors.New("NOT_FOUND", "The stub keeps no uploads, so there is no video or audio to play here.",
+			"Play uploads on the platform; the stub only checks who may have them.", nil)
+		return &b
+	case strings.HasPrefix(path, "/.whisk/file/"):
+		b := werrors.New("NOT_FOUND", "The stub keeps no uploads, so there is no file to give here.",
+			"Open uploads on the platform; the stub only checks who may have them.", nil)
+		return &b
+	}
+	return nil
+}
+
+func imageSizeBody(err error) werrors.Body {
+	return werrors.New("INVALID_REQUEST", err.Error(), "Ask for /.whisk/img/<id>?w=800, with w and h from 1 to 4096.", nil)
+}
+
+func mediaCacheControl(signed bool, expires, now time.Time) string {
+	maxAge := 300
+	if signed {
+		maxAge = min(maxAge, max(0, int(expires.Sub(now)/time.Second)))
+	}
+	return fmt.Sprintf("private, max-age=%d", maxAge)
+}
+
+func linksBodyInvalid() werrors.Body {
+	return werrors.New("INVALID_REQUEST", "The request body is not JSON.", `Send {"paths": ["/.whisk/img/<id>?w=800", "/.whisk/media/<id>"], "expires_in": 3600}.`, nil)
+}
+
+func linksProblem(expiresIn int64, paths []string) (time.Duration, *werrors.Body) {
+	ttl, ok := medialink.Lifetime(expiresIn)
+	if !ok {
+		b := werrors.New("INVALID_REQUEST", fmt.Sprintf("expires_in %d is not from 60 to 43200 seconds.", expiresIn),
+			"Leave expires_in out for an hour, or send the seconds the page needs the links for.", map[string]any{"expires_in": expiresIn})
+		return 0, &b
+	}
+	if len(paths) == 0 || len(paths) > medialink.MaxLinks {
+		b := werrors.New("INVALID_REQUEST", fmt.Sprintf("Ask for 1 to %d links at once; this asked for %d.", medialink.MaxLinks, len(paths)),
+			"Split a longer list.", map[string]any{"paths": len(paths), "max": medialink.MaxLinks})
+		return 0, &b
+	}
+	return ttl, nil
+}
+
+type linkPlan struct {
+	ID, Raw, Resource string
+}
+
+func planLink(i int, raw string, kind string, id string, q url.Values, addressErr error) (linkPlan, *werrors.Body) {
+	err := addressErr
+	if err == nil && kind == medialink.KindImage {
+		_, _, err = stubImageSize(q)
+	}
+	if err != nil {
+		b := werrors.New("INVALID_REQUEST", err.Error()+".",
+			"Send each address as the page writes it: /.whisk/img/<id>?w=800 for an image, /.whisk/media/<id> for video and audio.",
+			map[string]any{"path": raw, "index": i})
+		return linkPlan{}, &b
+	}
+	path, _, _ := strings.Cut(raw, "?")
+	resource, _ := medialink.Resource(path, q)
+	return linkPlan{ID: id, Raw: raw, Resource: resource}, nil
 }

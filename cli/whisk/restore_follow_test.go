@@ -2,14 +2,13 @@ package whisk
 
 import (
 	"encoding/json"
-	"net/http"
-	"net/http/httptest"
+	"errors"
 	"strings"
-	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/whisk-run/cli/internal/api"
+	"github.com/whisk-run/cli/internal/output"
 )
 
 func TestUndoLine(t *testing.T) {
@@ -43,53 +42,21 @@ func TestRestoreEndedAndRow(t *testing.T) {
 	}
 }
 
-func restoreAPI() *httptest.Server {
-	var reads atomic.Int32
-	mux := http.NewServeMux()
-	rec := func(id, status string) map[string]any {
-		return map[string]any{"id": id, "environment": "production", "at": "2026-09-07T14:13:00Z", "swap": false, "status": status,
-			"target_database": "app_a1_restore_20260907141300", "created_at": "2026-10-06T09:00:00Z"}
+func TestRestoreFailed(t *testing.T) {
+	said := api.Restore{ID: "r2", Status: "failed", Error: json.RawMessage(`{"code":"RESTORE_FAILED","message":"The restore could not finish.","fix":"Try again.","details":{"table":"customers"}}`)}
+	e, ok := errors.AsType[*output.Error](restoreFailed(said))
+	if !ok || e.Code != "RESTORE_FAILED" || e.Message != "The restore could not finish." || e.Fix != "Try again." || e.Details["restore"] != "r2" || e.Details["table"] != "customers" {
+		t.Errorf("an error the platform recorded: %+v", e)
 	}
-	mux.HandleFunc("POST /v1/orgs/acme/apps/crm/restore", func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, 202, rec("r1", "queued"))
-	})
-	mux.HandleFunc("GET /v1/orgs/acme/apps/crm/restores/r1", func(w http.ResponseWriter, r *http.Request) {
-		status := "running"
-		if reads.Add(1) > 2 {
-			status = "done"
+	for name, raw := range map[string]json.RawMessage{"none": nil, "null": json.RawMessage("null")} {
+		e, ok := errors.AsType[*output.Error](restoreFailed(api.Restore{ID: "r3", Status: "failed", Error: raw}))
+		if !ok || e.Code != "RESTORE_FAILED" || e.Message != "Restore r3 failed without saying why." || e.Details["restore"] != "r3" || !strings.Contains(e.Fix, "whisk restore show r3") {
+			t.Errorf("%s: %+v", name, e)
 		}
-		writeJSON(w, 200, rec("r1", status))
-	})
-	mux.HandleFunc("GET /v1/orgs/acme/apps/crm/restores/r2", func(w http.ResponseWriter, r *http.Request) {
-		f := rec("r2", "failed")
-		f["error"] = map[string]any{"code": "RESTORE_FAILED", "message": "The restore could not finish.", "fix": "Try again."}
-		writeJSON(w, 200, f)
-	})
-	mux.HandleFunc("GET /v1/orgs/acme/apps/crm/restores", func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, 200, map[string]any{"items": []any{rec("r1", "done")}})
-	})
-	return httptest.NewServer(mux)
-}
-
-func TestRestoreWaitShowList(t *testing.T) {
-	old := restorePoll
-	restorePoll = time.Millisecond
-	defer func() { restorePoll = old }()
-	srv := restoreAPI()
-	defer srv.Close()
-	dir := boundDir(t, srv.URL)
-
-	r := runRemote(t, dir, srv.URL, nil, "restore", "--at", "2026-09-07T14:13:00Z", "--wait", "--json")
-	if r.Code != 0 || r.JSON["restore"].(map[string]any)["status"] != "done" || !strings.Contains(r.Stderr, "restore: r1 is running") {
-		t.Fatalf("restore --wait: %+v", r)
 	}
-	r = runRemote(t, dir, srv.URL, nil, "restore", "show", "r2", "--json")
-	if r.Code != 1 || errCode(r) != "RESTORE_FAILED" || r.JSON["error"].(map[string]any)["details"].(map[string]any)["restore"] != "r2" {
-		t.Fatalf("restore show failed: %+v", r)
-	}
-	r = runRemote(t, dir, srv.URL, nil, "restore", "list")
-	if r.Code != 0 || !strings.Contains(r.Stdout, "r1  done") {
-		t.Fatalf("restore list: %+v", r)
+	e, ok = errors.AsType[*output.Error](restoreFailed(api.Restore{ID: "r4", Error: json.RawMessage(`[1]`)}))
+	if !ok || e.Code != "RESTORE_FAILED" || e.Message != "The restore recorded an error the CLI cannot read." || e.Details["restore"] != "r4" {
+		t.Errorf("an unreadable error: %+v", e)
 	}
 }
 

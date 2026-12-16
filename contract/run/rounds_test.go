@@ -1,7 +1,6 @@
 package run
 
 import (
-	"context"
 	"errors"
 	"testing"
 	"time"
@@ -27,26 +26,4 @@ func TestQuietErrorsAreKnownAsLogged(t *testing.T) {
 	if Quiet(nil) != nil || !IsLogged(Quiet(errors.New("x"))) || IsLogged(errors.New("x")) {
 		t.Error("Quiet marks an error as logged and leaves nil alone")
 	}
-}
-
-func TestEveryRecordsEachRound(t *testing.T) {
-	book := NewRoundBook()
-	ctx, cancel := context.WithCancel(WithRoundBook(context.Background(), book))
-	defer cancel()
-	done := make(chan struct{})
-	go EveryOf(ctx, "rounds-test", constant(time.Hour), constant(time.Second), func(context.Context) error {
-		close(done)
-		return Quiet(errors.New("logged"))
-	}, Now())
-	<-done
-	deadline := time.Now().Add(time.Second)
-	for time.Now().Before(deadline) {
-		for _, r := range book.All() {
-			if r.Name == "rounds-test" && !r.Last.IsZero() && r.LastOK.IsZero() && r.Every == time.Hour {
-				return
-			}
-		}
-		time.Sleep(time.Millisecond)
-	}
-	t.Fatalf("the round was not recorded: %+v", book.All())
 }

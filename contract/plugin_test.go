@@ -150,6 +150,8 @@ func TestPluginListing(t *testing.T) {
 			t.Errorf("negative case %q needs a description and a prompt", c.Description)
 		}
 	}
+	checkPluginServer(t)
+	checkPluginSkills(t)
 }
 
 func checkIcon(t *testing.T, rel string) {
@@ -199,7 +201,8 @@ func luminance(hex string) (float64, bool) {
 	return 0.2126*channel(hex[1:3]) + 0.7152*channel(hex[3:5]) + 0.0722*channel(hex[5:7]), true
 }
 
-func TestPluginServer(t *testing.T) {
+func checkPluginServer(t *testing.T) {
+	t.Helper()
 	var m struct {
 		Schema  string `json:"$schema"`
 		Servers map[string]struct {
@@ -234,7 +237,8 @@ func TestPluginServer(t *testing.T) {
 	}
 }
 
-func TestPluginSkills(t *testing.T) {
+func checkPluginSkills(t *testing.T) {
+	t.Helper()
 	dirs, err := os.ReadDir(filepath.Join("plugin", "skills"))
 	if err != nil || len(dirs) == 0 {
 		t.Fatalf("plugin/skills: %v (%d skills)", err, len(dirs))
@@ -314,4 +318,26 @@ func TestClaudePlugin(t *testing.T) {
 		}
 		return nil
 	})
+}
+
+func TestContrast(t *testing.T) {
+	for _, tc := range []struct {
+		a, b    string
+		atLeast float64
+		atMost  float64
+	}{
+		{"#000000", "#ffffff", 21, 21},
+		{"#ffffff", "#ffffff", 1, 1},
+		{"#ffffff", "#000000", 21, 21},
+		{"#777777", "#ffffff", 4.4, 4.6},
+		{"#FFFFFF", "#ffffff", 1, 1},
+		{"white", "#ffffff", 0, 0},
+		{"#fff", "#ffffff", 0, 0},
+		{"#gggggg", "#ffffff", 0, 0},
+	} {
+		got := contrast(tc.a, tc.b)
+		if got < tc.atLeast-0.01 || got > tc.atMost+0.01 {
+			t.Errorf("contrast(%q, %q) = %.2f, want %.2f to %.2f", tc.a, tc.b, got, tc.atLeast, tc.atMost)
+		}
+	}
 }

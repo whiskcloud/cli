@@ -62,32 +62,30 @@ func RetryStatus(code int) bool {
 
 var SocketWaits = []time.Duration{100 * time.Millisecond, 200 * time.Millisecond, 400 * time.Millisecond, 500 * time.Millisecond}
 
-func DialSocket(path string, attempt time.Duration) func(ctx context.Context, network, addr string) (net.Conn, error) {
-	return func(ctx context.Context, _, _ string) (net.Conn, error) {
-		d := net.Dialer{Timeout: attempt}
-		var missed error
-		for i := 0; ; i++ {
-			c, err := d.DialContext(ctx, "unix", path)
-			if err != nil && missed != nil && ended(ctx, err) {
-				return nil, missed
-			}
-			if err == nil || !notYetServed(err) {
-				return c, err
-			}
-			missed = err
-			wait := SocketWaits[min(i, len(SocketWaits)-1)]
-			select {
-			case <-ctx.Done():
-				return nil, err
-			case <-time.After(wait):
-			}
-		}
-	}
-}
-
 func ended(ctx context.Context, err error) bool {
 	var ne net.Error
 	return ctx.Err() != nil || errors.As(err, &ne) && ne.Timeout()
+}
+
+type dialStep struct {
+	conn   net.Conn
+	err    error
+	retry  bool
+	missed error
+}
+
+func nextDial(c net.Conn, err, missed error, over, absent bool) dialStep {
+	if err != nil && missed != nil && over {
+		return dialStep{err: missed, missed: missed}
+	}
+	if err == nil || !absent {
+		return dialStep{conn: c, err: err, missed: missed}
+	}
+	return dialStep{err: err, retry: true, missed: err}
+}
+
+func socketWait(waits []time.Duration, i int) time.Duration {
+	return waits[min(i, len(waits)-1)]
 }
 
 func notYetServed(err error) bool {

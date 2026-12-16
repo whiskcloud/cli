@@ -15,7 +15,6 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"github.com/whisk-run/contract/apitypes"
 	"github.com/whisk-run/contract/endpoints"
 	"github.com/whisk-run/contract/tokensig"
 
@@ -125,39 +124,32 @@ func runProgram(ctx context.Context, args []string, env Env, name string, build 
 }
 
 func (s *session) noticeSecurity() {
-	if s.printer.JSON {
-		return
-	}
-	for _, n := range s.security.All() {
-		fmt.Fprintln(s.env.Stderr, "\n"+n)
+	for _, line := range securityLines(s.security.All(), s.printer.JSON) {
+		fmt.Fprintln(s.env.Stderr, line)
 	}
 }
 
 func (s *session) noticeUpdate() {
-	if line := s.update.Sentence(); line != "" && !s.printer.JSON && !s.printer.Quiet {
+	for _, line := range updateLines(s.update.Sentence(), s.printer.JSON, s.printer.Quiet) {
 		fmt.Fprintln(s.env.Stderr, line)
 	}
 }
 
 func unknownInput(err error) error {
-	msg := err.Error()
+	return inputFault(err, Version, usageFactsOf(err))
+}
+
+func usageFactsOf(err error) usageFacts {
 	var uf *usageFault
-	if errors.As(err, &uf) && uf.kind == apitypes.MissArgs && uf.cmd != nil {
-		return output.New("CLI_ERROR", uf.cmd.CommandPath()+" "+strings.TrimSpace(firstLine(msg))+".",
-			"Run it as "+uf.cmd.UseLine()+"; "+uf.cmd.CommandPath()+" --help says more.", map[string]any{"usage": uf.cmd.UseLine()})
+	if !errors.As(err, &uf) || uf.cmd == nil {
+		return usageFacts{}
 	}
-	if !strings.HasPrefix(msg, "unknown command") && !strings.HasPrefix(msg, "unknown flag") && !strings.HasPrefix(msg, "unknown shorthand flag") {
-		return err
-	}
-	first := firstLine(msg)
-	fix := "Run whisk update to install the platform's current CLI, then retry; run whisk --help for what this build offers."
-	if errors.As(err, &uf) && uf.cmd != nil {
-		if hint := flagHint(uf.cmd.CommandPath(), unknownFlag(first)); hint != "" {
-			fix = hint
-		}
-	}
-	return output.New("UNKNOWN_COMMAND", "This whisk ("+Version+") has no such command or flag: "+strings.TrimSpace(first)+".",
-		fix, map[string]any{"whisk_cli": Version})
+	return usageFacts{Has: true, Kind: uf.kind, Path: uf.cmd.CommandPath(), Line: useLine(uf.cmd)}
+}
+
+func useLine(c *cobra.Command) string {
+	own := *c
+	return own.UseLine()
 }
 
 func unknownFlag(msg string) string {
@@ -341,28 +333,16 @@ func (s *session) anonymousClient() *api.Client {
 }
 
 func (s *session) target() (org, app string, err error) {
-	if s.orgFlag != "" && s.appFlag != "" {
-		return s.orgFlag, s.appFlag, nil
+	b, bound, loadErr := config.LoadBinding(s.env.Dir)
+	plan := planTarget(s.orgFlag, s.appFlag, b, bound, loadErr)
+	if plan.Err != nil {
+		return "", "", plan.Err
 	}
-	b, ok, err := config.LoadBinding(s.env.Dir)
-	if err != nil {
-		return "", "", err
-	}
-	if !ok && s.appFlag == "" {
-		return "", "", output.New("INVALID_REQUEST", "This directory is not bound to an app.", "Run whisk use <org>/<app>, whisk init, or pass --org and --app.", nil)
-	}
-	if !ok {
+	if plan.AskOrg {
 		org, err := s.org()
-		return org, s.appFlag, err
+		return org, plan.App, err
 	}
-	org, app = b.Org, b.App
-	if s.orgFlag != "" {
-		org = s.orgFlag
-	}
-	if s.appFlag != "" {
-		app = s.appFlag
-	}
-	return org, app, nil
+	return plan.Org, plan.App, nil
 }
 
 func needsHumanLogin(ae *api.Error) *output.Error {

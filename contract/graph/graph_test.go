@@ -1,50 +1,52 @@
 package graph
 
 import (
-	"os"
-	"path/filepath"
+	"io/fs"
+	"path"
 	"strings"
 	"testing"
+
+	"github.com/whisk-run/contract/fixtures"
 )
 
 func TestFixturesValid(t *testing.T) {
-	files, _ := filepath.Glob("../fixtures/graphs/valid/*.graph.yaml")
+	files, _ := fs.Glob(fixtures.FS, "graphs/valid/*.graph.yaml")
 	if len(files) == 0 {
 		t.Fatal("no valid graph fixtures")
 	}
 	for _, f := range files {
-		src, err := os.ReadFile(f)
+		src, err := fixtures.FS.ReadFile(f)
 		if err != nil {
 			t.Fatal(err)
 		}
 		if _, err := Parse(src); err != nil {
-			t.Errorf("%s: %v", filepath.Base(f), err)
+			t.Errorf("%s: %v", path.Base(f), err)
 		}
 	}
 }
 
 func TestFixturesInvalid(t *testing.T) {
-	files, _ := filepath.Glob("../fixtures/graphs/invalid/*.graph.yaml")
+	files, _ := fs.Glob(fixtures.FS, "graphs/invalid/*.graph.yaml")
 	if len(files) == 0 {
 		t.Fatal("no invalid graph fixtures")
 	}
 	for _, f := range files {
-		src, err := os.ReadFile(f)
+		src, err := fixtures.FS.ReadFile(f)
 		if err != nil {
 			t.Fatal(err)
 		}
 		first, _, _ := strings.Cut(string(src), "\n")
 		want := strings.TrimSpace(strings.TrimPrefix(first, "# expect:"))
 		if !strings.HasPrefix(first, "# expect:") || want == "" {
-			t.Fatalf("%s: first line must be '# expect: <substring>'", filepath.Base(f))
+			t.Fatalf("%s: first line must be '# expect: <substring>'", path.Base(f))
 		}
 		_, err = Parse(src)
 		if err == nil {
-			t.Errorf("%s: expected an error containing %q, got none", filepath.Base(f), want)
+			t.Errorf("%s: expected an error containing %q, got none", path.Base(f), want)
 			continue
 		}
 		if !strings.Contains(err.Error(), want) {
-			t.Errorf("%s: error %q does not contain %q", filepath.Base(f), err.Error(), want)
+			t.Errorf("%s: error %q does not contain %q", path.Base(f), err.Error(), want)
 		}
 	}
 }

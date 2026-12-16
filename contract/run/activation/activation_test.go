@@ -3,6 +3,8 @@ package activation
 import (
 	"bufio"
 	"context"
+	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -199,17 +201,22 @@ func TestStopAnswersARequestThatArrivesAfterItBegins(t *testing.T) {
 	}
 }
 
-func TestAStopIsNoError(t *testing.T) {
-	lis, err := Listen("none", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {})}
-	go func() { _ = srv.Serve(lis) }()
-	time.Sleep(20 * time.Millisecond)
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	if err := lis.Stop(ctx, srv); err != nil {
-		t.Errorf("a stop asked for ended in %v", err)
+func TestSettled(t *testing.T) {
+	late, other := errors.New("drain ran out"), errors.New("shutdown failed")
+	for _, tc := range []struct {
+		name                  string
+		first, second, expect error
+		want                  error
+	}{
+		{"both fine", nil, nil, net.ErrClosed, nil},
+		{"the expected end is no error", nil, net.ErrClosed, net.ErrClosed, nil},
+		{"the expected end wrapped is no error", nil, fmt.Errorf("serve: %w", http.ErrServerClosed), http.ErrServerClosed, nil},
+		{"another failure after a clean first", nil, other, net.ErrClosed, other},
+		{"the first failure wins", late, other, net.ErrClosed, late},
+		{"the first failure stands over the expected end", late, net.ErrClosed, net.ErrClosed, late},
+	} {
+		if got := settled(tc.first, tc.second, tc.expect); !errors.Is(got, tc.want) {
+			t.Errorf("%s: settled = %v, want %v", tc.name, got, tc.want)
+		}
 	}
 }

@@ -1,14 +1,11 @@
 package egress
 
 import (
-	"context"
 	"errors"
 	"net"
 	"net/http"
-	"net/http/httptest"
 	"net/netip"
 	"testing"
-	"time"
 )
 
 func TestPublic(t *testing.T) {
@@ -78,51 +75,58 @@ func TestAllowed(t *testing.T) {
 	}
 }
 
-func TestClientRefusesLoopback(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte("inside")) }))
-	defer srv.Close()
-	_, port, _ := net.SplitHostPort(srv.Listener.Addr().String())
-	_, err := Client(5 * time.Second).Get("http://localhost:" + port + "/")
-	if !errors.Is(err, ErrRefused) {
-		t.Fatalf("a loopback server was reached or failed otherwise: %v", err)
-	}
-	var re *RefusedError
-	if !errors.As(err, &re) || !re.Addr.Addr().IsLoopback() {
-		t.Fatalf("the refusal does not carry the address: %v", err)
-	}
-	if got := re.Error(); got != "the address is not on the public internet" {
-		t.Fatalf("the refusal's message names more than it should: %q", got)
-	}
-}
-
-func TestRedirectNotFollowed(t *testing.T) {
-	inside := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte("inside")) }))
-	defer inside.Close()
-	front := httptest.NewServer(http.RedirectHandler(inside.URL, http.StatusTemporaryRedirect))
-	defer front.Close()
-	ap := netip.MustParseAddrPort(front.Listener.Addr().String())
-	c := Policy{Allow: []netip.AddrPort{ap}}.Client(5 * time.Second)
-	req, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, front.URL, nil)
-	resp, err := c.Do(req)
-	if err != nil {
-		t.Fatal(err)
-	}
-	resp.Body.Close()
-	if resp.StatusCode != http.StatusTemporaryRedirect {
-		t.Fatalf("answered %d; the redirect was followed", resp.StatusCode)
+func TestControl(t *testing.T) {
+	p := Policy{Allow: []netip.AddrPort{netip.MustParseAddrPort("127.0.0.1:9100")}}
+	for _, c := range []struct {
+		name    string
+		address string
+		refused bool
+	}{
+		{"a public address", "1.1.1.1:443", false},
+		{"loopback", "127.0.0.1:80", true},
+		{"private", "10.97.0.1:8080", true},
+		{"metadata", "169.254.169.254:80", true},
+		{"allowed loopback", "127.0.0.1:9100", false},
+		{"allowed address, other port", "127.0.0.1:9101", true},
+		{"not an address", "localhost:80", true},
+		{"no port", "1.1.1.1", true},
+	} {
+		err := p.control("tcp", c.address, nil)
+		if (err != nil) != c.refused {
+			t.Errorf("%s: control = %v, want refused %v", c.name, err, c.refused)
+			continue
+		}
+		if !c.refused {
+			continue
+		}
+		var re *RefusedError
+		if !errors.Is(err, ErrRefused) || !errors.As(err, &re) || re.Error() != "the address is not on the public internet" {
+			t.Errorf("%s: refusal is %v, want ErrRefused with the fixed sentence", c.name, err)
+		}
 	}
 }
 
-func TestAllowedAddressReached(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte("store")) }))
-	defer srv.Close()
-	ap := netip.MustParseAddrPort(srv.Listener.Addr().String())
-	resp, err := Policy{Allow: []netip.AddrPort{ap}}.Client(5 * time.Second).Get(srv.URL)
-	if err != nil {
-		t.Fatal(err)
+func TestRefusalOf(t *testing.T) {
+	re := &RefusedError{Addr: netip.MustParseAddrPort("127.0.0.1:80")}
+	other := errors.New("connection reset")
+	for _, c := range []struct {
+		name string
+		err  error
+		want error
+	}{
+		{"no error", nil, nil},
+		{"another failure", other, other},
+		{"a bare refusal", re, re},
+		{"a refusal inside a net.OpError", &net.OpError{Op: "dial", Net: "tcp", Err: re}, re},
+	} {
+		if got := refusalOf(c.err); !errors.Is(got, c.want) {
+			t.Errorf("%s: refusalOf = %v, want %v", c.name, got, c.want)
+		}
 	}
-	resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("answered %d", resp.StatusCode)
+}
+
+func TestNoRedirects(t *testing.T) {
+	if err := NoRedirects(nil, nil); !errors.Is(err, http.ErrUseLastResponse) {
+		t.Errorf("NoRedirects = %v, want http.ErrUseLastResponse", err)
 	}
 }

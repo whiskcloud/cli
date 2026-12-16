@@ -1,11 +1,8 @@
 package stub
 
 import (
-	"encoding/json"
 	"fmt"
-	"io"
-	"net/http"
-	"strings"
+	"slices"
 	"time"
 
 	werrors "github.com/whisk-run/contract/errors"
@@ -30,96 +27,90 @@ type stubFile struct {
 
 func (s *stub) inboxAddress() string { return inbound.Address(s.manifest.Name, "dev", stubDomain) }
 
-func (a *api) receiveMail(w http.ResponseWriter, r *http.Request) {
-	s := a.stub
-	if s.manifest.Inbox == nil {
-		writeError(w, r, 404, werrors.New("INBOX_NOT_DECLARED", "This app declares no inbox, so it receives no email.",
-			"Add inbox: with handler: /inbound/email (or the route of your choice) to whisk.yaml and restart whisk dev.", nil))
-		return
-	}
-	raw, err := io.ReadAll(io.LimitReader(r.Body, inbound.MaxMessageBytes+1))
-	if err != nil {
-		writeError(w, r, 400, werrors.New("INVALID_REQUEST", "The message could not be read: "+err.Error(), "POST the raw message (an .eml file) as the body.", nil))
-		return
-	}
-	msg, err := inbound.Parse(raw)
-	if err != nil {
-		writeError(w, r, 400, werrors.New("INVALID_REQUEST", "The body is not an email message: it has no header.",
-			"POST a raw message, such as an .eml file saved from a mail client, with From, To and Subject headers.", nil))
-		return
-	}
-	target := inbound.Target{Address: s.inboxAddress()}
-	for _, t := range inbound.Route(append(append([]string{}, msg.To...), msg.Cc...), stubDomain) {
-		if t.App == s.manifest.Name {
-			target = t
-			break
-		}
-	}
-	now := time.Now().UTC()
-	evt := &webhookEvent{ID: newULID(), Source: inbound.SourceName, ReceivedAt: now,
-		Headers: map[string]string{"Content-Type": "application/json"}, Verified: true, DeliveryStatus: "queued"}
-	reason := inbound.Admit(inbound.Admission{Bytes: int64(len(raw)), From: msg.From, AllowFrom: s.manifest.Inbox.AllowFrom})
-	var delivery inbound.Delivery
-	if reason == "" {
-		prefix := "app/" + s.appID + "/inbox/" + evt.ID + "/"
-		rawFile := s.keep(prefix+"message.eml", "message.eml", "message/rfc822", raw)
-		files := []inbound.File{}
-		for i, att := range msg.Attachments {
-			if i >= inbound.MaxAttachments {
-				break
-			}
-			files = append(files, s.keep(fmt.Sprintf("%s%d-%s", prefix, i+1, inbound.SafeName(att.Filename)), att.Filename, att.ContentType, att.Content))
-		}
-		delivery = inbound.Build(msg, target, rawFile, files, nil, now)
-	} else {
-		delivery = inbound.Build(msg, target, inbound.File{}, nil, nil, now)
-		evt.Reason, evt.DeliveryStatus = reason, "skipped"
-	}
-	evt.Body, _ = json.Marshal(delivery)
-	evt.BodyText = string(evt.Body)
-	s.store.putEvent(evt)
-	if reason != "" {
-		s.logf("inbox: dropped %s from %s (%s)", evt.ID, msg.From, reason)
-		writeJSON(w, 202, map[string]any{"id": evt.ID, "delivered": false, "reason": reason})
-		return
-	}
-	s.logf("inbox: %s from %s, %d attachments; delivering to %s", evt.ID, msg.From, len(delivery.Attachments), s.manifest.Inbox.Handler)
-	s.hooks.deliverLater(r.Context(), evt.ID)
-	writeJSON(w, 202, map[string]any{"id": evt.ID, "delivered": true, "recipient": target.Address, "raw": delivery.Raw, "attachments": delivery.Attachments})
+type fileSpec struct {
+	Key, Filename, ContentType string
+	Content                    []byte
 }
 
-func (s *stub) keep(key, filename, contentType string, content []byte) inbound.File {
+func inboxNotDeclaredBody() werrors.Body {
+	return werrors.New("INBOX_NOT_DECLARED", "This app declares no inbox, so it receives no email.",
+		"Add inbox: with handler: /inbound/email (or the route of your choice) to whisk.yaml and restart whisk dev.", nil)
+}
+
+func messageUnreadBody(err error) werrors.Body {
+	return werrors.New("INVALID_REQUEST", "The message could not be read: "+err.Error(), "POST the raw message (an .eml file) as the body.", nil)
+}
+
+func notAMessageBody() werrors.Body {
+	return werrors.New("INVALID_REQUEST", "The body is not an email message: it has no header.",
+		"POST a raw message, such as an .eml file saved from a mail client, with From, To and Subject headers.", nil)
+}
+
+func inboxTarget(msg inbound.Message, app string, fallback inbound.Target) inbound.Target {
+	routed := inbound.Route(slices.Concat(msg.To, msg.Cc), stubDomain)
+	at := slices.IndexFunc(routed, func(t inbound.Target) bool { return t.App == app })
+	if at < 0 {
+		return fallback
+	}
+	return routed[at]
+}
+
+func inboxFileSpecs(kept bool, appID, eventID string, raw []byte, attachments []inbound.Attachment) []fileSpec {
+	if !kept {
+		return []fileSpec{}
+	}
+	prefix := "app/" + appID + "/inbox/" + eventID + "/"
+	specs := []fileSpec{{Key: prefix + "message.eml", Filename: "message.eml", ContentType: "message/rfc822", Content: raw}}
+	for i, att := range attachments[:min(len(attachments), inbound.MaxAttachments)] {
+		specs = append(specs, fileSpec{Key: fmt.Sprintf("%s%d-%s", prefix, i+1, inbound.SafeName(att.Filename)), Filename: att.Filename, ContentType: att.ContentType, Content: att.Content})
+	}
+	return specs
+}
+
+func inboxDelivery(msg inbound.Message, target inbound.Target, files []inbound.File, at time.Time) inbound.Delivery {
+	if len(files) == 0 {
+		return inbound.Build(msg, target, inbound.File{}, nil, nil, at)
+	}
+	return inbound.Build(msg, target, files[0], files[1:], nil, at)
+}
+
+func inboxEvent(id string, at time.Time, reason string, body []byte) webhookEvent {
+	status := "queued"
+	if reason != "" {
+		status = "skipped"
+	}
+	return webhookEvent{ID: id, Source: inbound.SourceName, ReceivedAt: at, Headers: map[string]string{"Content-Type": "application/json"},
+		Verified: true, DeliveryStatus: status, Reason: reason, Body: body, BodyText: string(body)}
+}
+
+func inboxDroppedAnswer(id, reason string) map[string]any {
+	return map[string]any{"id": id, "delivered": false, "reason": reason}
+}
+
+func inboxDeliveredAnswer(id string, target inbound.Target, d inbound.Delivery) map[string]any {
+	return map[string]any{"id": id, "delivered": true, "recipient": target.Address, "raw": d.Raw, "attachments": d.Attachments}
+}
+
+func storedFileOf(spec fileSpec, id string, at time.Time) stubFile {
+	contentType := spec.ContentType
 	if contentType == "" {
 		contentType = "application/octet-stream"
 	}
-	f := &stubFile{ID: newULID(), Key: key, Filename: filename, Bytes: int64(len(content)), ContentType: contentType,
-		Status: "clean", AuthorisedBy: "platform", AuthorisedAt: time.Now().UTC(), Visibility: "private", content: content}
-	s.store.putFile(f)
-	return inbound.File{UploadID: f.ID, Key: f.Key, Bytes: f.Bytes, ContentType: f.ContentType}
+	return stubFile{ID: id, Key: spec.Key, Filename: spec.Filename, Bytes: int64(len(spec.Content)), ContentType: contentType,
+		Status: "clean", AuthorisedBy: "platform", AuthorisedAt: at, Visibility: "private", content: spec.Content}
 }
 
-func (a *api) upload(w http.ResponseWriter, r *http.Request, id string) {
-	if !a.bearerOK(r) {
-		writeError(w, r, 401, authRequired("Reading an upload needs the service token.", "Send Authorization: Bearer $WHISK_SERVICE_TOKEN."))
-		return
-	}
-	f, ok := a.stub.store.file(id)
-	if !ok {
-		writeError(w, r, 404, werrors.New("NOT_FOUND", "No upload "+id+" in this run.", "Use an upload_id from a delivery; the stub keeps files in memory until it stops.", nil))
-		return
-	}
-	out := *f
-	out.URL = a.stub.apiURL + "/v1/stub/files/" + f.ID
-	writeJSON(w, 200, out)
+func fileAnswer(f stubFile, apiURL string) stubFile {
+	return stubFile{ID: f.ID, Key: f.Key, Filename: f.Filename, Bytes: f.Bytes, ContentType: f.ContentType, Status: f.Status,
+		AuthorisedBy: f.AuthorisedBy, AuthorisedAt: f.AuthorisedAt, Visibility: f.Visibility, URL: apiURL + "/v1/stub/files/" + f.ID}
 }
 
-func (a *api) fileContent(w http.ResponseWriter, r *http.Request, id string) {
-	f, ok := a.stub.store.file(strings.Trim(id, "/"))
-	if !ok {
-		writeError(w, r, 404, werrors.New("NOT_FOUND", "No file "+id+" in this run.", "Read the link from GET .../uploads/<id> again.", nil))
-		return
-	}
-	w.Header().Set("Content-Type", f.ContentType)
-	w.WriteHeader(200)
-	_, _ = w.Write(f.content)
+func fileMissingBody(id string) werrors.Body {
+	return werrors.New("NOT_FOUND", "No file "+id+" in this run.", "Read the link from GET .../uploads/<id> again.", nil)
 }
+
+func uploadMissingBody(id string) werrors.Body {
+	return werrors.New("NOT_FOUND", "No upload "+id+" in this run.", "Use an upload_id from a delivery; the stub keeps files in memory until it stops.", nil)
+}
+
+func admittedMail(reason string) bool { return reason == "" }

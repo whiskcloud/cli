@@ -2,82 +2,24 @@ package whisk
 
 import (
 	"fmt"
-	"io"
+	"slices"
 	"strings"
+	"time"
 
+	"github.com/samber/lo"
 	"github.com/spf13/cobra"
 
 	"github.com/whisk-run/cli/internal/api"
 	"github.com/whisk-run/cli/internal/output"
-	"github.com/whisk-run/contract/endpoints"
+	werrors "github.com/whisk-run/contract/errors"
 )
 
-func statusCmd(s *session) *cobra.Command {
+func statusCommand(run func(*cobra.Command, []string) error) *cobra.Command {
 	return &cobra.Command{
 		Use:   "status",
 		Short: "The app's state, current deploy, URL and anything waiting on a human",
 		Args:  cobra.NoArgs,
-		RunE: func(cmd *cobra.Command, args []string) error {
-			client, org, app, err := s.appClient()
-			if err != nil {
-				return err
-			}
-			a, err := api.Call(s.ctx, client, endpoints.GetApp, org, app)
-			if err != nil {
-				return wrap(err)
-			}
-			var current *api.Deploy
-			if a.CurrentDeployID != "" {
-				if d, err := api.Call(s.ctx, client, endpoints.GetDeploy, org, app, a.CurrentDeployID); err == nil {
-					current = &d
-				} else if !api.IsCode(err, "NOT_FOUND") {
-					return wrap(err)
-				}
-			}
-			unset := nonNilStrings(a.UnsetSecrets)
-			result := map[string]any{"org": org, "app": a, "state": a.State, "url": a.URL, "deploy": current, "unset_secrets": unset, "last_deploy_at": a.LastDeployAt, "problem": a.Problem}
-			var packages api.Packages
-			if pk, err := api.Call(s.ctx, client, endpoints.GetPackages, org, app); err == nil && pk.Included {
-				packages = pk
-				summary := map[string]any{"checked_at": nil, "counts": nil, "pending": pk.Pending != nil}
-				if pk.Scan != nil {
-					summary["checked_at"], summary["counts"], summary["commit_sha"] = pk.Scan.FinishedAt, pk.Scan.Counts, pk.Scan.CommitSHA
-				}
-				result["packages"] = summary
-			}
-			var block *output.Error
-			if len(unset) > 0 {
-				block = needsHumanSecrets(unset, secretsURL(s.dashboard(), org, app))
-				result["needs_human"] = block.Body()["error"]
-			}
-			s.printer.Result(result, func(w io.Writer) {
-				fmt.Fprintf(w, "%s/%s  %s  %s\n", org, a.Slug, s.printer.Bold(orDash(string(a.State))), a.URL)
-				if current == nil {
-					fmt.Fprintln(w, "  no deploy yet; run whisk deploy")
-				} else {
-					fmt.Fprintf(w, "  deploy %s  %s  %s%s  %s  by %s\n", current.ID, current.Status, short(current.CommitSHA), branchSuffix(current.Branch), at(current.CreatedAt), orDash(current.TriggeredByLabel))
-					if current.Message != "" {
-						fmt.Fprintf(w, "  %s\n", current.Message)
-					}
-					if current.Error != nil {
-						fmt.Fprintf(w, "  %s: %s\n", s.printer.Bad(current.Error.Code), current.Error.Message)
-					}
-				}
-				if a.Problem != nil {
-					fmt.Fprintf(w, "  %s %s (%s)\n", s.printer.Bad(a.Problem.Code+":"), a.Problem.Message, at(a.Problem.At))
-					for _, l := range a.Problem.Log {
-						fmt.Fprintf(w, "    %s\n", l)
-					}
-				}
-				if line := packagesLine(packages); line != "" {
-					fmt.Fprintln(w, "  "+line)
-				}
-				if block != nil {
-					s.printer.Block(w, block)
-				}
-			})
-			return nil
-		},
+		RunE:  run,
 	}
 }
 
@@ -87,48 +29,99 @@ var openTargets = map[string]string{
 	"analytics": "/analytics",
 }
 
-func openCmd(s *session) *cobra.Command {
-	var noBrowser bool
-	c := &cobra.Command{
+func openCommand(run func(*cobra.Command, []string) error) *cobra.Command {
+	return &cobra.Command{
 		Use:   "open [dashboard|app|deploys|logs|runs|secrets|domains|access|errors|analytics]",
 		Short: "Print the dashboard page or the app's URL and open it in a browser when one exists",
 		Args:  cobra.MaximumNArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			target := "dashboard"
-			if len(args) == 1 {
-				target = strings.ToLower(args[0])
-			}
-			page, ok := openTargets[target]
-			if !ok {
-				return output.New("INVALID_REQUEST", fmt.Sprintf("%q is not something whisk open knows.", args[0]), "Pass one of: "+strings.Join(output.SortedKeys(openTargets), ", ")+".", nil)
-			}
-			org, app, err := s.target()
-			if err != nil {
-				return err
-			}
-			var url string
-			if target == "app" {
-				client, _, err := s.client()
-				if err != nil {
-					return err
-				}
-				a, err := api.Call(s.ctx, client, endpoints.GetApp, org, app)
-				if err != nil {
-					return wrap(err)
-				}
-				url = a.URL
-			} else {
-				url = appPage(s.dashboard(), org, app, page)
-			}
-			if !noBrowser && s.env.IsTerminal {
-				openBrowser(url)
-			}
-			s.printer.Result(map[string]any{"org": org, "app": app, "target": target, "url": url}, func(w io.Writer) {
-				fmt.Fprintln(w, url)
-			})
-			return nil
-		},
+		RunE:  run,
 	}
-	c.Flags().BoolVar(&noBrowser, "no-browser", false, "print the URL only")
-	return c
+}
+
+func hasDeployID(a api.App) bool {
+	return a.CurrentDeployID != ""
+}
+
+func packagesIfIncluded(pk api.Packages, err error) api.Packages {
+	return lo.Ternary(err == nil && pk.Included, pk, api.Packages{})
+}
+
+func packagesSummary(pk api.Packages) map[string]any {
+	summary := map[string]any{"checked_at": nil, "counts": nil, "pending": pk.Pending != nil}
+	if pk.Scan != nil {
+		return lo.Assign(summary, map[string]any{"checked_at": pk.Scan.FinishedAt, "counts": pk.Scan.Counts, "commit_sha": pk.Scan.CommitSHA})
+	}
+	return summary
+}
+
+type statusInputs struct {
+	Org      string
+	App      api.App
+	Current  *api.Deploy
+	Packages api.Packages
+	Page     string
+}
+
+type statusView struct {
+	Result map[string]any
+	Lines  []string
+	Block  *output.Error
+}
+
+func statusReport(in statusInputs, bold, bad func(string) string, loc *time.Location) statusView {
+	a := in.App
+	unset := nonNilStrings(a.UnsetSecrets)
+	block := secretsBlockFor(unset, in.Page)
+	result := lo.Assign(
+		map[string]any{"org": in.Org, "app": a, "state": a.State, "url": a.URL, "deploy": in.Current, "unset_secrets": unset, "last_deploy_at": a.LastDeployAt, "problem": a.Problem},
+		entry("packages", in.Packages.Included, packagesSummary(in.Packages)),
+		entry("needs_human", block != nil, blockBody(block)),
+	)
+	return statusView{Result: result, Lines: statusLines(in.Org, a, in.Current, packagesLine(in.Packages), bold, bad, loc), Block: block}
+}
+
+func statusLines(org string, a api.App, current *api.Deploy, packages string, bold, bad func(string) string, loc *time.Location) []string {
+	head := fmt.Sprintf("%s/%s  %s  %s", org, a.Slug, bold(orDash(string(a.State))), a.URL)
+	return slices.Concat([]string{head}, deployLines(current, bad, loc), problemLines(a, bad, loc), lo.Compact([]string{lo.Ternary(packages != "", "  "+packages, "")}))
+}
+
+func deployLines(current *api.Deploy, bad func(string) string, loc *time.Location) []string {
+	if current == nil {
+		return []string{"  no deploy yet; run whisk deploy"}
+	}
+	return slices.Concat(
+		[]string{fmt.Sprintf("  deploy %s  %s  %s%s  %s  by %s", current.ID, current.Status, short(current.CommitSHA), branchSuffix(current.Branch), whenIn(current.CreatedAt, loc), orDash(current.TriggeredByLabel))},
+		lo.Compact([]string{lo.Ternary(current.Message != "", "  "+current.Message, "")}),
+		failureLine(current.Error, bad))
+}
+
+func failureLine(e *werrors.Detail, bad func(string) string) []string {
+	if e == nil {
+		return nil
+	}
+	return []string{fmt.Sprintf("  %s: %s", bad(e.Code), e.Message)}
+}
+
+func problemLines(a api.App, bad func(string) string, loc *time.Location) []string {
+	if a.Problem == nil {
+		return nil
+	}
+	head := fmt.Sprintf("  %s %s (%s)", bad(a.Problem.Code+":"), a.Problem.Message, whenIn(a.Problem.At, loc))
+	return append([]string{head}, lo.Map(a.Problem.Log, func(l string, _ int) string { return "    " + l })...)
+}
+
+func openTarget(args []string) (string, string, *output.Error) {
+	target := "dashboard"
+	if len(args) == 1 {
+		target = strings.ToLower(args[0])
+	}
+	page, ok := openTargets[target]
+	if !ok {
+		return "", "", output.New("INVALID_REQUEST", fmt.Sprintf("%q is not something whisk open knows.", args[0]), "Pass one of: "+strings.Join(output.SortedKeys(openTargets), ", ")+".", nil)
+	}
+	return target, page, nil
+}
+
+func openURL(target, appURL, pageURL string) string {
+	return lo.Ternary(target == "app", appURL, pageURL)
 }

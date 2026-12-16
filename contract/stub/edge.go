@@ -12,7 +12,6 @@ import (
 	"unicode"
 
 	werrors "github.com/whisk-run/contract/errors"
-	"github.com/whisk-run/contract/routes"
 )
 
 type identity struct {
@@ -45,139 +44,12 @@ func newEdge(s *stub) *edge {
 	return &edge{stub: s, proxy: p}
 }
 
-func (e *edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	start := time.Now()
-	s := e.stub
-	reqID := newULID()
-	stripWhiskHeaders(r.Header)
-	for _, c := range quarantineCookies(r.Header) {
-		w.Header().Add("Set-Cookie", c)
-	}
-	r.Header.Set("X-Whisk-Request-Id", reqID)
-	w.Header().Set("X-Whisk-Request-Id", reqID)
-	securityHeaders(w.Header(), false)
-	r.Body = http.MaxBytesReader(w, r.Body, s.bodyLimit)
-
-	path := r.URL.Path
-	if routes.Ambiguous(r.URL.EscapedPath()) {
-		writeError(w, r, http.StatusBadRequest, werrors.New("PATH_AMBIGUOUS", "The request path has a . or .. segment, so the app could serve a different route than the one it names.", "Send the path already resolved, as a browser does: /a/b/../c is /a/c.", nil))
-		return
-	}
-	if e.servePush(w, r) {
-		return
-	}
-	switch {
-	case path == "/.whisk/login":
-		e.login(w, r)
-		return
-	case path == "/.whisk/logout":
-		e.logout(w, r)
-		return
-	case path == "/.whisk/ready":
-		w.WriteHeader(http.StatusOK)
-		return
-	case mediaPath(path):
-		e.media(w, r)
-		return
-	}
-
-	if s.manifest.IsService(path) {
-		writeError(w, r, http.StatusUnauthorized, werrors.New("AUTH_REQUIRED", "This route only accepts platform deliveries.", "Function runs and webhook deliveries reach this route through the platform; nothing else needs to call it.", map[string]any{"route": path}))
-		return
-	}
-
-	if foreignRead(r) && !s.manifest.CSRFExempt(path) {
-		r.Header.Del("Cookie")
-	}
-
-	if len(s.flags) > 0 {
-		r.Header.Set("X-Whisk-Flags", strings.Join(s.flags, ","))
-	}
-	signedIn := e.signedIn(r)
-	public := s.manifest.IsPublic(path)
-	audience := "anonymous"
-	switch {
-	case signedIn:
-		e.inject(r)
-		audience = s.identity.Audience
-	case public:
-		r.Header.Set("X-Whisk-Audience", "anonymous")
-	default:
-		if isNavigation(r) {
-			// nosemgrep: go.lang.security.injection.open-redirect.open-redirect
-			http.Redirect(w, r, "/.whisk/login?return="+url.QueryEscape(r.URL.RequestURI()), http.StatusFound)
-			return
-		}
-		w.Header().Set("WWW-Authenticate", fmt.Sprintf("Whisk realm=%q", r.Host))
-		writeError(w, r, http.StatusUnauthorized, werrors.New("AUTH_REQUIRED", "This route requires a signed-in user.", fmt.Sprintf("Navigate to /.whisk/login?return=%s to sign in, or add the route to routes.public in whisk.yaml if it is meant for everyone.", path), map[string]any{"route": path, "audience": "anonymous"}))
-		return
-	}
-
-	if (signedIn || appCookies(r)) && mutating(r.Method) && !s.manifest.CSRFExempt(path) && r.Header.Get("Authorization") == "" {
-		if !sameOrigin(r) {
-			writeError(w, r, http.StatusForbidden, werrors.New("CSRF_REJECTED", fmt.Sprintf("A %s to %s with cookies came from another site or another app.", r.Method, path), fmt.Sprintf("Send the request from the app's own pages, or list %s under routes.csrf_off in whisk.yaml if a cross-site request is intended.", path), map[string]any{"route": path, "sec_fetch_site": r.Header.Get("Sec-Fetch-Site")}))
-			return
-		}
-	}
-
-	if r.Method == http.MethodPost && s.manifest.NeedsChallenge(path) {
-		if !e.challengePassed(r) {
-			c := s.altcha.newChallenge(time.Now())
-			writeError(w, r, http.StatusForbidden, werrors.New("CHALLENGE_REQUIRED", fmt.Sprintf("POST %s needs a solved challenge.", path), "Solve the challenge in details with the Altcha widget and resend with the payload in the altcha form field or the X-Altcha header.", map[string]any{"route": path, "challenge": c}))
-			return
-		}
-	}
-
-	if !public {
-		w.Header().Set("Cache-Control", "private, no-store")
-	}
-	rec := &statusRecorder{ResponseWriter: w, status: 200}
-	e.proxy.ServeHTTP(rec, r)
-	s.logf("%s %s -> %d (%s) %s", r.Method, path, rec.status, audience, time.Since(start).Round(time.Millisecond))
-}
-
 func (e *edge) signedIn(r *http.Request) bool {
 	if e.stub.identity == nil {
 		return false
 	}
 	c, err := r.Cookie(sessionCookie)
 	return err == nil && c.Value == e.stub.sessionValue
-}
-
-func (e *edge) inject(r *http.Request) {
-	id := e.stub.identity
-	h := r.Header
-	h.Set("X-Whisk-Audience", id.Audience)
-	h.Set("X-Whisk-User-Id", id.UserID)
-	h.Set("X-Whisk-Email", id.Email)
-	h.Set("X-Whisk-Name", id.Name)
-	h.Set("X-Whisk-Org", e.stub.orgID)
-	h.Set("X-Whisk-Session-Id", e.stub.sessionID)
-	if id.Audience == "team" {
-		if len(id.Groups) > 0 {
-			h.Set("X-Whisk-Groups", strings.Join(id.Groups, ","))
-		}
-		h.Set("X-Whisk-Roles", strings.Join(id.Roles, ","))
-	}
-}
-
-func (e *edge) login(w http.ResponseWriter, r *http.Request) {
-	ret := safeReturn(r.URL.Query().Get("return"))
-	if e.stub.identity == nil {
-		writeError(w, r, http.StatusBadRequest, werrors.New("AUTH_REQUIRED", "The stub was started without --as, so nobody can sign in.", "Restart whisk-stub with --as you@example.com to sign in as that person.", nil))
-		return
-	}
-	// nosemgrep: go.lang.security.audit.net.cookie-missing-secure.cookie-missing-secure
-	http.SetCookie(w, &http.Cookie{Name: sessionCookie, Value: e.stub.sessionValue, Path: "/", HttpOnly: true, SameSite: http.SameSiteLaxMode, MaxAge: 12 * 3600})
-	// nosemgrep: go.lang.security.injection.open-redirect.open-redirect
-	http.Redirect(w, r, ret, http.StatusSeeOther)
-}
-
-func (e *edge) logout(w http.ResponseWriter, r *http.Request) {
-	// nosemgrep: go.lang.security.audit.net.cookie-missing-secure.cookie-missing-secure
-	http.SetCookie(w, &http.Cookie{Name: sessionCookie, Value: "", Path: "/", HttpOnly: true, SameSite: http.SameSiteLaxMode, MaxAge: -1})
-	// nosemgrep: go.lang.security.injection.open-redirect.open-redirect
-	http.Redirect(w, r, safeReturn(r.URL.Query().Get("return")), http.StatusSeeOther)
 }
 
 func (e *edge) challengePassed(r *http.Request) bool {
@@ -309,11 +181,10 @@ func quarantineCookies(h http.Header) []string {
 	return clear
 }
 
-func foreignRead(r *http.Request) bool {
-	if mutating(r.Method) {
+func foreignRead(method, site, mode string) bool {
+	if mutating(method) {
 		return false
 	}
-	site, mode := r.Header.Get("Sec-Fetch-Site"), r.Header.Get("Sec-Fetch-Mode")
 	return (site == "same-site" || site == "cross-site") && mode != "" && mode != "navigate"
 }
 
@@ -391,21 +262,37 @@ func (s *statusRecorder) Flush() {
 	}
 }
 
-func writeError(w http.ResponseWriter, r *http.Request, status int, body werrors.Body) {
-	if r != nil && isNavigation(r) && !strings.Contains(r.Header.Get("Accept"), "application/json") {
-		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		w.WriteHeader(status)
-		fmt.Fprintf(w, "<!doctype html><title>%s</title><main style=\"font-family:system-ui;max-width:40rem;margin:4rem auto\"><h1>%s</h1><p>%s</p><p>%s</p><p><small>%s</small></p></main>",
-			html.EscapeString(body.Error.Code), html.EscapeString(body.Error.Code), html.EscapeString(body.Error.Message), html.EscapeString(body.Error.Fix), html.EscapeString(body.Error.Docs))
-		return
-	}
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(body)
-}
-
 func writeJSON(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(v)
+}
+
+func sessionCookieFor(value string, maxAge int) *http.Cookie {
+	// nosemgrep: go.lang.security.audit.net.cookie-missing-secure.cookie-missing-secure
+	return &http.Cookie{Name: sessionCookie, Value: value, Path: "/", HttpOnly: true, SameSite: http.SameSiteLaxMode, MaxAge: maxAge}
+}
+
+func noIdentityBody() werrors.Body {
+	return werrors.New("AUTH_REQUIRED", "The stub was started without --as, so nobody can sign in.", "Restart whisk-stub with --as you@example.com to sign in as that person.", nil)
+}
+
+func loginRedirect(requestURI string) string {
+	return "/.whisk/login?return=" + url.QueryEscape(requestURI)
+}
+
+func pageWanted(r *http.Request) bool {
+	return r != nil && isNavigation(r) && !strings.Contains(r.Header.Get("Accept"), "application/json")
+}
+
+func errorContentType(page bool) string {
+	if page {
+		return "text/html; charset=utf-8"
+	}
+	return "application/json"
+}
+
+func errorPage(body werrors.Body) string {
+	return fmt.Sprintf("<!doctype html><title>%s</title><main style=\"font-family:system-ui;max-width:40rem;margin:4rem auto\"><h1>%s</h1><p>%s</p><p>%s</p><p><small>%s</small></p></main>",
+		html.EscapeString(body.Error.Code), html.EscapeString(body.Error.Code), html.EscapeString(body.Error.Message), html.EscapeString(body.Error.Fix), html.EscapeString(body.Error.Docs))
 }

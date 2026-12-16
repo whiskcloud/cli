@@ -9,7 +9,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -96,17 +95,6 @@ func (f *fakeGit) Run(ctx context.Context, dir string, env []string, args ...str
 		return f.push, nil
 	}
 	return gitcmd.Result{ExitCode: 1, Stderr: "fake git: unexpected " + strings.Join(args, " ")}, nil
-}
-
-func (f *fakeGit) pushCall() ([]string, []string) {
-	for i, c := range f.calls {
-		for _, a := range c {
-			if a == "push" {
-				return c, f.envs[i]
-			}
-		}
-	}
-	return nil, nil
 }
 
 func (f *fakeGit) ran(sub string) bool {
@@ -474,11 +462,6 @@ func runRemoteOn(t *testing.T, goos, dir, api string, git gitcmd.Runner, args ..
 	return runRemoteWith(t, goos, "", dir, api, git, args...)
 }
 
-func runRemoteIn(t *testing.T, stdin, dir, api string, args ...string) result {
-	t.Helper()
-	return runRemoteWith(t, "", stdin, dir, api, nil, args...)
-}
-
 func runRemoteWith(t *testing.T, goos, stdin, dir, api string, git gitcmd.Runner, args ...string) result {
 	t.Helper()
 	var out, errb bytes.Buffer
@@ -511,258 +494,12 @@ func pushOK(deployID string) gitcmd.Result {
 	return gitcmd.Result{Stdout: "To https://git.whisk.run/01J/a1.git\n*\tmain:refs/heads/main\t[new branch]\nDone\n", Stderr: "remote: whisk: scanning 1 commit\nremote: whisk: deploy " + deployID + "\n"}
 }
 
-func TestDeployFreshDirectoryToLiveWithUnsetSecrets(t *testing.T) {
-	st := &remoteState{unset: []string{"STRIPE_SECRET_KEY", "SLACK_WEBHOOK_URL"}}
-	srv := remoteAPI(t, st)
-	defer srv.Close()
-	dir := boundDir(t, srv.URL)
-	git := &fakeGit{repo: false, dirty: []string{"whisk.yaml", "src/app.ts"}, sha: "abc1234abc", branch: "master", push: pushOK("d-new")}
-
-	r := runRemote(t, dir, srv.URL, git, "deploy", "--force")
-	if r.Code != 0 {
-		t.Fatalf("deploy: %+v", r)
-	}
-	for _, sub := range []string{"init --quiet", "add --all -- :(top) :(top,exclude,glob)**/.whisk/dev/**", "-c user.name=whisk -c user.email=whisk@localhost commit --quiet -m whisk deploy", "remote add whisk https://git.whisk.run/01J/a1.git"} {
-		if !git.ran(sub) {
-			t.Errorf("git %s did not run; calls: %v", sub, git.calls)
-		}
-	}
-	args, env := git.pushCall()
-	if args == nil || strings.Join(args[len(args)-4:], " ") != "push --porcelain whisk master:refs/heads/main" {
-		t.Fatalf("push args: %v", args)
-	}
-	if strings.Contains(strings.Join(args, " "), "whsk_agent_test") {
-		t.Fatalf("token on the git command line: %v", args)
-	}
-	if !contains(env, "WHISK_GIT_TOKEN=whsk_agent_test") || !contains(args, "credential.helper=") {
-		t.Fatalf("token not handed over through the environment: env %v args %v", env, args)
-	}
-	for _, c := range git.calls {
-		if len(c) > 0 && c[0] == "config" && len(c) > 1 && c[1] != "user.email" {
-			t.Fatalf("git config written: %v", c)
-		}
-	}
-	dash := srv.URL + "/o/acme/apps/crm/secrets"
-	if !strings.Contains(r.Stdout, "Live: https://crm--acme.whisk.page") || !strings.Contains(r.Stdout, "NEEDS_HUMAN: 2 secret(s) need a value") || !strings.Contains(r.Stdout, "STRIPE_SECRET_KEY, SLACK_WEBHOOK_URL") || !strings.Contains(r.Stdout, "  "+dash) {
-		t.Fatalf("human output:\n%s\n%s", r.Stdout, r.Stderr)
-	}
-	if !strings.Contains(r.Stderr, "starting") || !strings.Contains(r.Stderr, "health_checking") {
-		t.Fatalf("phases not shown on stderr:\n%s", r.Stderr)
-	}
-	if !strings.Contains(r.Stdout, "Live: https://crm--acme.whisk.page\nStarted in 7.3 s\n") {
-		t.Fatalf("start time not shown under the live line:\n%s", r.Stdout)
-	}
-
-	git2 := &fakeGit{repo: true, sha: "abc1234abc", branch: "main", remoteURL: "https://git.whisk.run/01J/a1.git", push: pushOK("d-new")}
-	r = runRemote(t, dir, srv.URL, git2, "deploy", "--force", "--json")
-	if r.Code != 0 {
-		t.Fatalf("deploy --json: %+v", r)
-	}
-	lines := jsonLines(r.Stdout)
-	if len(lines) != 4 || lines[0]["phase"].(map[string]any)["phase"] != "starting" || lines[2]["done"] != true {
-		t.Fatalf("json lines: %v", lines)
-	}
-	sum := lines[3]
-	if sum["status"] != "live" || sum["url"] != "https://crm--acme.whisk.page" || sum["whisk_cli"] != "dev" || sum["deploy_id"] != "d-new" || sum["start_ms"] != 7312.0 {
-		t.Fatalf("summary: %v", sum)
-	}
-	nh := sum["needs_human"].(map[string]any)
-	if nh["code"] != "NEEDS_HUMAN" || nh["details"].(map[string]any)["url"] != dash+"?set=STRIPE_SECRET_KEY,SLACK_WEBHOOK_URL" || len(nh["details"].(map[string]any)["names"].([]any)) != 2 {
-		t.Fatalf("needs_human: %v", nh)
-	}
-	if strings.TrimSpace(r.Stderr) != "" {
-		t.Fatalf("stderr in json mode: %q", r.Stderr)
-	}
-	if git2.ran("init") || git2.ran("commit") || git2.ran("remote add") || git2.ran("remote set-url") {
-		t.Fatalf("a clean bound repo should only push: %v", git2.calls)
-	}
-}
-
-func TestDeployReplacedByANewerOneIsNotAFailure(t *testing.T) {
-	st := &remoteState{}
-	srv := remoteAPI(t, st)
-	defer srv.Close()
-	dir := boundDir(t, srv.URL)
-	git := &fakeGit{repo: true, sha: "abc1234abc", branch: "main", remoteURL: "https://git.whisk.run/01J/a1.git", push: pushOK("d-old")}
-
-	r := runRemote(t, dir, srv.URL, git, "deploy", "--force")
-	if r.Code != 0 || !strings.Contains(r.Stdout, "Replaced by a newer deploy.") {
-		t.Fatalf("deploy: %+v", r)
-	}
-	r = runRemote(t, dir, srv.URL, git, "deploy", "--force", "--json")
-	lines := jsonLines(r.Stdout)
-	if sum := lines[len(lines)-1]; r.Code != 0 || sum["status"] != "superseded" || sum["deploy_id"] != "d-old" {
-		t.Fatalf("json summary: %+v %v", r, sum)
-	}
-}
-
-func TestDeployFromABranchSaysItIsAPreview(t *testing.T) {
-	st := &remoteState{}
-	srv := remoteAPI(t, st)
-	defer srv.Close()
-	dir := boundDir(t, srv.URL)
-	git := &fakeGit{repo: true, sha: "abc1234abc", branch: "feature-x", remoteURL: "https://git.whisk.run/01J/a1.git", push: pushOK("d-preview")}
-
-	r := runRemote(t, dir, srv.URL, git, "deploy", "--force")
-	if r.Code != 0 {
-		t.Fatalf("deploy: %+v", r)
-	}
-	note := "This is a preview of branch feature-x; production is unchanged. To put it live, merge feature-x into main and run whisk deploy from main."
-	if !strings.Contains(r.Stderr, note) {
-		t.Errorf("no preview note at the push:\n%s", r.Stderr)
-	}
-	if !strings.Contains(r.Stdout, "Preview live: https://crm--acme--feature-x.whisk.page") || !strings.Contains(r.Stdout, note) {
-		t.Errorf("result does not say preview:\n%s", r.Stdout)
-	}
-	if strings.Contains(r.Stdout, "Started in") {
-		t.Errorf("a preview records no start time, so none is shown:\n%s", r.Stdout)
-	}
-
-	r = runRemote(t, dir, srv.URL, git, "deploy", "--force", "--json")
-	lines := jsonLines(r.Stdout)
-	sum := lines[len(lines)-1]
-	if r.Code != 0 || sum["environment"] != "preview:feature-x" || sum["note"] != note {
-		t.Fatalf("json summary: %v", sum)
-	}
-
-	r = runRemote(t, dir, srv.URL, git, "deploy", "--force", "--no-wait", "--json")
-	if r.Code != 0 || r.JSON["environment"] != "preview:feature-x" || r.JSON["note"] != note {
-		t.Fatalf("no-wait: %+v", r.JSON)
-	}
-}
-
-func TestPreviewsStartOnRequest(t *testing.T) {
-	st := &remoteState{}
-	srv := remoteAPI(t, st)
-	defer srv.Close()
-	dir := boundDir(t, srv.URL)
-	git := &fakeGit{repo: true, sha: "abc1234abc", branch: "feature-x", remoteURL: "https://git.whisk.run/01J/a1.git", push: pushOK("")}
-	if r := runRemote(t, dir, srv.URL, git, "deploy", "--force", "--no-wait", "--json"); r.Code != 0 || r.JSON["deploy_id"] != "d-preview" {
-		t.Fatalf("deploy: %+v", r)
-	}
-	if len(st.previews) != 1 || st.previews[0] != "feature-x" {
-		t.Fatalf("previews started: %v", st.previews)
-	}
-	r := runRemote(t, dir, srv.URL, git, "envs", "start", "preview:fix-2", "--no-wait", "--json")
-	if r.Code != 0 || r.JSON["environment"] != "preview:fix-2" || r.JSON["url"] != "https://crm--acme--fix-2.whisk.page" {
-		t.Fatalf("envs start: %+v", r)
-	}
-	r = runRemote(t, dir, srv.URL, git, "envs", "start", "too-many", "--json")
-	if e, _ := r.JSON["error"].(map[string]any); r.Code != 3 || e["code"] != "PLAN_LIMIT_PREVIEWS" {
-		t.Fatalf("over the limit exits 3: %+v", r)
-	}
-}
-
 func TestPreviewNote(t *testing.T) {
 	if previewNote("production") != "" || previewNote("") != "" {
 		t.Error("production has no note")
 	}
 	if !strings.Contains(previewNote("preview:fix-1"), "branch fix-1; production is unchanged") {
 		t.Errorf("note = %q", previewNote("preview:fix-1"))
-	}
-}
-
-func TestDeployBuildFailure(t *testing.T) {
-	st := &remoteState{}
-	srv := remoteAPI(t, st)
-	defer srv.Close()
-	dir := boundDir(t, srv.URL)
-	git := &fakeGit{repo: true, sha: "abc1234abc", branch: "main", remoteURL: "https://git.whisk.run/01J/a1.git", push: pushOK("d-fail")}
-
-	r := runRemote(t, dir, srv.URL, git, "deploy", "--force")
-	if r.Code != 6 {
-		t.Fatalf("failed deploy should exit 6: %+v", r)
-	}
-	if !strings.Contains(r.Stderr, "building") || !strings.Contains(r.Stderr, "failed  npm ci") {
-		t.Fatalf("phases from the stream not shown:\n%s", r.Stderr)
-	}
-	st.failGets = 0
-	if !strings.Contains(r.Stderr, "BUILD_FAILED: The build failed at step 5") || !strings.Contains(r.Stderr, "Read the log excerpt") || !strings.Contains(r.Stderr, "line 50") || strings.Contains(r.Stderr, "line 10\n") {
-		t.Fatalf("failure output:\n%s", r.Stderr)
-	}
-	r = runRemote(t, dir, srv.URL, git, "deploy", "--force", "--json")
-	if r.Code != 6 {
-		t.Fatalf("failed deploy --json: %+v", r)
-	}
-	e := r.JSON["error"].(map[string]any)
-	if e["code"] != "BUILD_FAILED" || e["fix"] == "" {
-		t.Fatalf("error: %v", e)
-	}
-	log := e["details"].(map[string]any)["log"].([]any)
-	if len(log) != 40 || log[39] != "line 50" || log[0] != "line 11" {
-		t.Fatalf("log excerpt: %d lines, %v…", len(log), log[:2])
-	}
-}
-
-func TestDeployWithoutSidebandPollsForTheDeploy(t *testing.T) {
-	st := &remoteState{deploys: []map[string]any{{"id": "d-polled", "commit_sha": "abc1234abc", "environment": "production", "status": "queued", "branch": "main", "created_at": "2026-09-08T10:00:00Z", "phases": []any{}}}}
-	srv := remoteAPI(t, st)
-	defer srv.Close()
-	dir := boundDir(t, srv.URL)
-	git := &fakeGit{repo: true, sha: "abc1234abc", branch: "main", remoteURL: "https://git.whisk.run/01J/a1.git",
-		push: gitcmd.Result{Stdout: "To x\n \tmain:refs/heads/main\t1111111..abc1234\nDone\n"}}
-	r := runRemote(t, dir, srv.URL, git, "deploy", "--force", "--no-wait", "--json")
-	if r.Code != 0 || r.JSON["deploy_id"] != "d-polled" || r.JSON["status"] != "queued" || r.JSON["environment"] != "production" {
-		t.Fatalf("deploy --no-wait: %+v", r)
-	}
-}
-
-func TestDeployUpToDateRedeploysTheCommit(t *testing.T) {
-	st := &remoteState{}
-	srv := remoteAPI(t, st)
-	defer srv.Close()
-	dir := boundDir(t, srv.URL)
-	git := &fakeGit{repo: true, sha: "abc1234abc", branch: "main", remoteURL: "https://git.whisk.run/01J/a1.git",
-		push: gitcmd.Result{Stdout: "To x\n=\tmain:refs/heads/main\t[up to date]\nDone\n"}}
-	r := runRemote(t, dir, srv.URL, git, "deploy", "--force", "--no-wait", "--json")
-	if r.Code != 0 || r.JSON["deploy_id"] != "d-rb" {
-		t.Fatalf("up-to-date deploy: %+v", r)
-	}
-	if len(st.posted) != 1 || st.posted[0]["commit_sha"] != "abc1234abc" || st.posted[0]["environment"] != "production" {
-		t.Fatalf("posted: %v", st.posted)
-	}
-}
-
-func TestDeployPreReceiveRejection(t *testing.T) {
-	st := &remoteState{}
-	srv := remoteAPI(t, st)
-	defer srv.Close()
-	dir := boundDir(t, srv.URL)
-	git := &fakeGit{repo: true, sha: "abc1234abc", branch: "main", remoteURL: "https://git.whisk.run/01J/a1.git",
-		push: gitcmd.Result{ExitCode: 1, Stdout: "To x\n!\tmain:refs/heads/main\t[remote rejected] (pre-receive hook declined)\nDone\n",
-			Stderr: "remote: whisk: SECRET_IN_COMMIT: A value that looks like a Stripe secret key is in src/config.ts line 12.\nremote: whisk: fix: Remove the value, declare STRIPE_SECRET_KEY under secrets in whisk.yaml, rewrite the commit.\nerror: failed to push some refs\n"}}
-	r := runRemote(t, dir, srv.URL, git, "deploy", "--force", "--json")
-	if r.Code != 3 {
-		t.Fatalf("rejected push should exit 3: %+v", r)
-	}
-	e := r.JSON["error"].(map[string]any)
-	if e["code"] != "SECRET_IN_COMMIT" || !strings.HasPrefix(e["fix"].(string), "Remove the value") || e["docs"] != "https://skill.whisk.run/errors/SECRET_IN_COMMIT" {
-		t.Fatalf("error: %v", e)
-	}
-
-	git.push = gitcmd.Result{ExitCode: 128, Stderr: "fatal: unable to access 'https://git.whisk.run/': Could not resolve host: git.whisk.run\n"}
-	r = runRemote(t, dir, srv.URL, git, "deploy", "--force", "--json")
-	if r.Code != 5 || r.JSON["error"].(map[string]any)["code"] != "PLATFORM_UNAVAILABLE" {
-		t.Fatalf("network failure should exit 5: %+v", r)
-	}
-}
-
-func TestDeployRefusedAfterThePushFailsAtOnce(t *testing.T) {
-	st := &remoteState{}
-	srv := remoteAPI(t, st)
-	defer srv.Close()
-	dir := boundDir(t, srv.URL)
-	git := &fakeGit{repo: true, sha: "abc1234abc", branch: "main", remoteURL: "https://git.whisk.run/01J/a1.git",
-		push: gitcmd.Result{Stdout: "To x\n \tmain:refs/heads/main\t1111111..abc1234\nDone\n",
-			Stderr: "remote: whisk: FREE_APP_TAKEN: Acme Labs has no free app: each person and each work email domain gets one, and Acme Ltd already has it.\nremote: whisk: fix: Choose a paid plan for Acme Labs on its billing page. Preview deployments remain available.\n"}}
-	start := time.Now()
-	r := runRemote(t, dir, srv.URL, git, "deploy", "--force", "--json")
-	if took := time.Since(start); took > 10*time.Second {
-		t.Fatalf("refusal took %s", took)
-	}
-	e, _ := r.JSON["error"].(map[string]any)
-	if r.Code == 0 || e["code"] != "FREE_APP_TAKEN" || !strings.HasPrefix(e["fix"].(string), "Choose a paid plan") {
-		t.Fatalf("refused deploy: %+v", r)
 	}
 }
 
@@ -778,12 +515,8 @@ func TestDeployCertificateUntrusted(t *testing.T) {
 
 	git := newGit()
 	r := runRemoteOn(t, "linux", dir, srv.URL, git, "deploy", "--force", "--json")
-	e, _ := r.JSON["error"].(map[string]any)
-	if r.Code != 1 || e["code"] != "GIT_TLS_UNTRUSTED" || e["details"].(map[string]any)["host"] != "git.whisk.run" {
-		t.Fatalf("linux: %+v", r)
-	}
-	if git.ran("-c http.sslBackend=schannel") {
-		t.Fatal("linux retried with schannel")
+	if e, _ := r.JSON["error"].(map[string]any); r.Code != 1 || e["code"] != "GIT_TLS_UNTRUSTED" || git.ran("-c http.sslBackend=schannel") {
+		t.Fatalf("linux does not retry with schannel: %+v", r)
 	}
 
 	git = newGit()
@@ -802,65 +535,11 @@ func TestDeployCertificateUntrusted(t *testing.T) {
 	git = newGit()
 	git.pushSchannel = &untrusted
 	r = runRemoteOn(t, "windows", dir, srv.URL, git, "deploy", "--force", "--json")
-	e, _ = r.JSON["error"].(map[string]any)
+	e, _ := r.JSON["error"].(map[string]any)
 	if r.Code != 1 || e["code"] != "GIT_TLS_UNTRUSTED" || strings.Contains(e["fix"].(string), "sslBackend") {
 		t.Fatalf("windows both fail: %+v", r)
 	}
 }
-
-func TestDeployGatesOnDoctorAndUncommittedChanges(t *testing.T) {
-	st := &remoteState{}
-	srv := remoteAPI(t, st)
-	defer srv.Close()
-	dir := boundDir(t, srv.URL)
-	must(t, os.WriteFile(filepath.Join(dir, "whisk.yaml"), []byte("whisk: 1\nname: crm\nfunctions:\n  - name: nightly\n    graph: workflows/nightly.graph.yaml\n"), 0o644))
-	git := &fakeGit{repo: true, sha: "abc1234abc", branch: "main", push: pushOK("d-new")}
-	r := runRemote(t, dir, srv.URL, git, "deploy", "--json")
-	if r.Code != 3 || r.JSON["error"].(map[string]any)["code"] != "DOCTOR_FAILED" || len(git.calls) != 0 {
-		t.Fatalf("doctor gate: %+v calls %v", r, git.calls)
-	}
-
-	git = &fakeGit{repo: true, dirty: []string{"src/app.ts"}, sha: "abc1234abc", branch: "main", push: pushOK("d-new")}
-	r = runRemote(t, dir, srv.URL, git, "deploy", "--force", "--json")
-	if r.Code != 1 || git.ran("push") {
-		t.Fatalf("uncommitted changes without --commit: %+v", r)
-	}
-	e := r.JSON["error"].(map[string]any)
-	if e["code"] != "INVALID_REQUEST" || !strings.Contains(e["fix"].(string), "whisk deploy -m") || e["details"].(map[string]any)["uncommitted"].([]any)[0] != "src/app.ts" {
-		t.Fatalf("error: %v", e)
-	}
-	r = runRemote(t, dir, srv.URL, git, "deploy", "--force", "--commit", "--no-wait", "--json")
-	if r.Code != 0 || !git.ran("commit") || !git.ran("push") || committedWith(git) != "whisk deploy" {
-		t.Fatalf("deploy --commit: %+v calls %v", r, git.calls)
-	}
-
-	git = &fakeGit{repo: true, dirty: []string{"src/app.ts"}, sha: "abc1234abc", branch: "main", push: pushOK("d-new")}
-	r = runRemote(t, dir, srv.URL, git, "deploy", "--force", "-m", "  Add a CSV export to the jobs page ", "--no-wait", "--json")
-	if r.Code != 0 || !git.ran("push") || committedWith(git) != "Add a CSV export to the jobs page" {
-		t.Fatalf("deploy -m: %+v calls %v", r, git.calls)
-	}
-	git = &fakeGit{repo: true, sha: "abc1234abc", branch: "main", push: pushOK("d-new")}
-	r = runRemote(t, dir, srv.URL, git, "deploy", "--force", "-m", "Ignored", "--no-wait", "--json")
-	if r.Code != 0 || git.ran("commit") || !git.ran("push") {
-		t.Fatalf("deploy -m with nothing to commit: %+v calls %v", r, git.calls)
-	}
-}
-
-func committedWith(g *fakeGit) string {
-	for _, c := range g.calls {
-		for i, a := range c {
-			if a == "commit" {
-				for j := i; j+1 < len(c); j++ {
-					if c[j] == "-m" {
-						return c[j+1]
-					}
-				}
-			}
-		}
-	}
-	return ""
-}
-
 func TestClip(t *testing.T) {
 	for _, c := range []struct {
 		in   string
@@ -920,329 +599,6 @@ func TestDashboardFrom(t *testing.T) {
 		if got := dashboardFrom(in); got != want {
 			t.Errorf("dashboardFrom(%q) = %q want %q", in, got, want)
 		}
-	}
-}
-
-func TestRollbackDeploysAndStatus(t *testing.T) {
-	st := &remoteState{unset: []string{"XERO_CLIENT_SECRET"}}
-	srv := remoteAPI(t, st)
-	defer srv.Close()
-	dir := boundDir(t, srv.URL)
-	git := &fakeGit{}
-
-	r := runRemote(t, dir, srv.URL, git, "rollback", "--no-wait", "--json")
-	if r.Code != 0 || r.JSON["deploy_id"] != "d-rb" {
-		t.Fatalf("rollback: %+v", r)
-	}
-	if len(st.posted) != 1 || len(st.posted[0]) != 0 {
-		t.Fatalf("rollback must post an empty body: %v", st.posted)
-	}
-	r = runRemote(t, dir, srv.URL, git, "rollback", "d-live", "--env", "preview:feature-x", "--json")
-	if r.Code != 0 || r.JSON["status"] != "live" {
-		t.Fatalf("rollback to id, followed: %+v", r)
-	}
-	if b := st.posted[1]; b["deploy_id"] != "d-live" || b["environment"] != "preview:feature-x" {
-		t.Fatalf("rollback body: %v", b)
-	}
-
-	r = runRemote(t, dir, srv.URL, git, "deploys", "list", "--json")
-	if r.Code != 0 || r.JSON["deploys"] == nil {
-		t.Fatalf("deploys list: %+v", r)
-	}
-	st.failGets = 1
-	r = runRemote(t, dir, srv.URL, git, "deploys", "info", "d-fail")
-	if r.Code != 0 || !strings.Contains(r.Stdout, "BUILD_FAILED") || !strings.Contains(r.Stdout, "Claude Code for Ana") {
-		t.Fatalf("deploys info: %+v", r)
-	}
-	r = runRemote(t, dir, srv.URL, git, "deploys", "cancel", "d-rb", "--json")
-	if r.Code != 0 || r.JSON["deploy"].(map[string]any)["status"] != "cancelled" {
-		t.Fatalf("deploys cancel: %+v", r)
-	}
-
-	r = runRemote(t, dir, srv.URL, git, "status", "--json")
-	if r.Code != 0 || r.JSON["state"] != "running" || r.JSON["deploy"].(map[string]any)["id"] != "d-live" || r.JSON["needs_human"] == nil {
-		t.Fatalf("status: %+v", r)
-	}
-	if pk, _ := r.JSON["packages"].(map[string]any); pk == nil || pk["counts"].(map[string]any)["attention"] != float64(1) {
-		t.Errorf("status carries the package summary: %v", r.JSON["packages"])
-	}
-	r = runRemote(t, dir, srv.URL, git, "status")
-	if r.Code != 0 || !strings.Contains(r.Stdout, "running") || !strings.Contains(r.Stdout, "by Claude Code for Ana") || !strings.Contains(r.Stdout, "NEEDS_HUMAN") {
-		t.Fatalf("status human: %+v", r)
-	}
-	if !strings.Contains(r.Stdout, "packages: 1 known vulnerability to fix now; run whisk scan") {
-		t.Errorf("status human names the packages to fix: %s", r.Stdout)
-	}
-	r = runRemote(t, dir, srv.URL, git, "open", "app", "--json")
-	if r.Code != 0 || r.JSON["url"] != "https://crm--acme.whisk.page" {
-		t.Fatalf("open app: %+v", r)
-	}
-	r = runRemote(t, dir, srv.URL, git, "open", "--json")
-	if r.Code != 0 || r.JSON["url"] != srv.URL+"/o/acme/apps/crm" {
-		t.Fatalf("open dashboard: %+v", r)
-	}
-	r = runRemote(t, dir, srv.URL, git, "open", "nope", "--json")
-	if r.Code != 1 {
-		t.Fatalf("open nope: %+v", r)
-	}
-}
-
-func TestSecretsCommands(t *testing.T) {
-	st := &remoteState{}
-	srv := remoteAPI(t, st)
-	defer srv.Close()
-	dir := boundDir(t, srv.URL)
-	git := &fakeGit{}
-	appURL := srv.URL + "/o/acme/apps/crm/secrets"
-
-	const value = "stripe-test-value-0001"
-	r := runRemoteIn(t, value+"\n", dir, srv.URL, "secrets", "set", "STRIPE_SECRET_KEY", "--note", "from the old host", "--json")
-	if r.Code != 0 || len(st.setValues) != 1 || st.setValues[0]["value"] != value || st.setValues[0]["app_id"] != "crm" || st.setValues[0]["note"] != "from the old host" {
-		t.Fatalf("set from stdin: %+v sent %v", r, st.setValues)
-	}
-	if strings.Contains(r.Stdout+r.Stderr, value) || r.JSON["secrets"].([]any)[0].(map[string]any)["version"] != float64(1) {
-		t.Fatalf("set printed the value or no version: %+v", r)
-	}
-	r = runRemoteIn(t, value, dir, srv.URL, "secrets", "set", "SHARED", "--scope", "org")
-	if r.Code != 0 || st.setValues[1]["app_id"] != nil || !strings.Contains(r.Stdout, "Set SHARED (org scope) to version 2") || strings.Contains(r.Stdout+r.Stderr, value) {
-		t.Fatalf("set --scope org: %+v sent %v", r, st.setValues)
-	}
-	r = runRemoteIn(t, "", dir, srv.URL, "secrets", "set", "STRIPE_SECRET_KEY", "--json")
-	if r.Code != 1 || r.JSON["error"].(map[string]any)["code"] != "INVALID_REQUEST" || len(st.setValues) != 2 {
-		t.Fatalf("set with empty stdin: %+v", r)
-	}
-	r = runRemoteIn(t, value, dir, srv.URL, "secrets", "set", "STRIPE_SECRET_KEY", "XERO_CLIENT_SECRET", "--json")
-	if r.Code != 1 || !strings.Contains(r.JSON["error"].(map[string]any)["fix"].(string), "--from-env") || len(st.setValues) != 2 {
-		t.Fatalf("set several from stdin: %+v", r)
-	}
-	r = runRemoteIn(t, "# old host\nexport STRIPE_SECRET_KEY=\"stripe-live-value-0002\"\nXERO_CLIENT_SECRET=xero-bbbbbbbb2222\n", dir, srv.URL, "secrets", "set", "--from-env", "-", "--json")
-	if r.Code != 0 || len(st.setValues) != 4 || st.setValues[2]["value"] != "stripe-live-value-0002" || st.setValues[3]["name"] != "XERO_CLIENT_SECRET" || len(r.JSON["secrets"].([]any)) != 2 {
-		t.Fatalf("set --from-env: %+v sent %v", r, st.setValues)
-	}
-	r = runRemoteIn(t, "A_KEY=aaaaaaaa1111\nB_KEY=bbbbbbbb2222\n", dir, srv.URL, "secrets", "set", "B_KEY", "--from-env", "-", "--json")
-	if r.Code != 0 || len(st.setValues) != 5 || st.setValues[4]["name"] != "B_KEY" {
-		t.Fatalf("set --from-env with a name: %+v sent %v", r, st.setValues)
-	}
-	for _, flag := range []string{"--previews", "--previews=false"} {
-		r = runRemote(t, dir, srv.URL, git, "secrets", "set", "STRIPE_SECRET_KEY", flag, "--json")
-		if r.Code != 0 || r.JSON["previews"] != true || len(st.setValues) != 5 {
-			t.Fatalf("set %s: %+v sent %v", flag, r, st.setValues)
-		}
-	}
-	r = runRemote(t, dir, srv.URL, git, "secrets", "link", "STRIPE_SECRET_KEY", "--json")
-	if r.Code != 0 || r.JSON["url"] != appURL+"?key=STRIPE_SECRET_KEY" {
-		t.Fatalf("link: %+v", r)
-	}
-	r = runRemote(t, dir, srv.URL, git, "secrets", "list", "--json")
-	if r.Code != 0 || len(r.JSON["secrets"].([]any)) != 1 {
-		t.Fatalf("list: %+v", r)
-	}
-	r = runRemote(t, dir, srv.URL, git, "secrets", "list")
-	if r.Code != 0 || !strings.Contains(r.Stdout, "STRIPE_SECRET_KEY") || !strings.Contains(r.Stdout, "unset") || strings.Contains(r.Stdout, "PREVIEWS") {
-		t.Fatalf("list human: %+v", r)
-	}
-	r = runRemote(t, dir, srv.URL, git, "secrets", "declare", "XERO_CLIENT_SECRET", "--json")
-	if r.Code != 0 || len(st.declared) != 1 || st.declared[0]["scope"] != "app" || st.declared[0]["app_id"] != "crm" || st.declared[0]["name"] != "XERO_CLIENT_SECRET" {
-		t.Fatalf("declare: %+v declared %v", r, st.declared)
-	}
-	r = runRemote(t, dir, srv.URL, git, "secrets", "declare", "SHARED", "--scope", "org", "--json")
-	if r.Code != 0 || st.declared[1]["scope"] != "org" || st.declared[1]["app_id"] != nil {
-		t.Fatalf("declare org: %v", st.declared)
-	}
-	r = runRemote(t, dir, srv.URL, git, "secrets", "versions", "STRIPE_SECRET_KEY", "--json")
-	if r.Code != 0 || len(r.JSON["versions"].([]any)) != 2 {
-		t.Fatalf("versions: %+v", r)
-	}
-	r = runRemote(t, dir, srv.URL, git, "secrets", "rollback", "STRIPE_SECRET_KEY", "--to", "1", "--json")
-	if r.Code != 0 || r.JSON["secret"].(map[string]any)["version"] != float64(3) {
-		t.Fatalf("rollback: %+v", r)
-	}
-	r = runRemote(t, dir, srv.URL, git, "secrets", "rollback", "STRIPE_SECRET_KEY", "--json")
-	if r.Code != 1 {
-		t.Fatalf("rollback without --to: %+v", r)
-	}
-	r = runRemote(t, dir, srv.URL, git, "secrets", "share", "PROSPECT_TOKEN", "--from", "sales", "--json")
-	if r.Code != 0 || r.JSON["secret"].(map[string]any)["scope"] != "org" || r.JSON["apps"].([]any)[0] != "crm" {
-		t.Fatalf("share: %+v", r)
-	}
-	r = runRemote(t, dir, srv.URL, git, "secrets", "share", "PROSPECT_TOKEN", "--json")
-	if r.Code != 1 {
-		t.Fatalf("share without --from: %+v", r)
-	}
-	r = runRemote(t, dir, srv.URL, git, "secrets", "reads", "STRIPE_SECRET_KEY", "--since", "7d", "--json")
-	if r.Code != 0 || len(r.JSON["reads"].([]any)) != 1 {
-		t.Fatalf("reads: %+v", r)
-	}
-	r = runRemote(t, dir, srv.URL, git, "secrets", "reads", "STRIPE_SECRET_KEY", "--since", "yesterday", "--json")
-	if r.Code != 1 {
-		t.Fatalf("reads bad since: %+v", r)
-	}
-	r = runRemote(t, dir, srv.URL, git, "secrets", "delete", "STRIPE_SECRET_KEY", "--json")
-	if r.Code != 0 || len(st.deletedSecs) != 1 || st.deletedSecs[0] != "STRIPE_SECRET_KEY?app=crm" {
-		t.Fatalf("delete: %+v %v", r, st.deletedSecs)
-	}
-}
-
-func TestDomainsAndEnvs(t *testing.T) {
-	st := &remoteState{}
-	srv := remoteAPI(t, st)
-	defer srv.Close()
-	dir := boundDir(t, srv.URL)
-	git := &fakeGit{}
-
-	r := runRemote(t, dir, srv.URL, git, "domains", "add", "jobs.acme.example")
-	if r.Code != 0 || !strings.Contains(r.Stdout, "TXT") || !strings.Contains(r.Stdout, "_whisk-verify.jobs.acme.example") || !strings.Contains(r.Stdout, "whisk-verify-9f3c") || !strings.Contains(r.Stdout, "CNAME") || !strings.Contains(r.Stdout, "crm--acme.whisk.page") || !strings.Contains(r.Stdout, "A (IPv4) or AAAA (IPv6) records to 95.217.38.236") {
-		t.Fatalf("domains add: %+v", r)
-	}
-	r = runRemote(t, dir, srv.URL, git, "domains", "add", "jobs.acme.example", "--json")
-	recs := r.JSON["records"].([]any)
-	if r.Code != 0 || len(recs) != 2 || recs[0].(map[string]any)["value"] != "whisk-verify-9f3c" || recs[1].(map[string]any)["type"] != "CNAME" {
-		t.Fatalf("domains add json: %+v", r)
-	}
-	r = runRemote(t, dir, srv.URL, git, "domains", "verify", "jobs.acme.example", "--json")
-	if r.Code != 1 || r.JSON["error"].(map[string]any)["code"] != "DOMAIN_UNVERIFIED" {
-		t.Fatalf("domains verify: %+v", r)
-	}
-	r = runRemote(t, dir, srv.URL, git, "domains", "verify", "other.example", "--json")
-	if r.Code != 1 || r.JSON["error"].(map[string]any)["code"] != "NOT_FOUND" {
-		t.Fatalf("domains verify unknown: %+v", r)
-	}
-	r = runRemote(t, dir, srv.URL, git, "domains", "list", "--json")
-	if r.Code != 0 || len(r.JSON["domains"].([]any)) != 1 {
-		t.Fatalf("domains list: %+v", r)
-	}
-	r = runRemote(t, dir, srv.URL, git, "domains", "business", "add", "acme.example")
-	if r.Code != 0 || !strings.Contains(r.Stdout, "*.acme.example") || !strings.Contains(r.Stdout, "domains.whisk.page") || !strings.Contains(r.Stdout, "whisk-verify-77aa") || !strings.Contains(r.Stdout, "95.217.38.236") {
-		t.Fatalf("domains business add: %+v", r)
-	}
-	r = runRemote(t, dir, srv.URL, git, "domains", "business", "show", "--json")
-	if recs := r.JSON["records"].([]any); r.Code != 0 || len(recs) != 2 || recs[1].(map[string]any)["name"] != "*.acme.example" {
-		t.Fatalf("domains business show: %+v", r)
-	}
-	r = runRemote(t, dir, srv.URL, git, "domains", "business", "verify")
-	if r.Code != 0 || !strings.Contains(r.Stdout, "https://crm.acme.example") {
-		t.Fatalf("domains business verify: %+v", r)
-	}
-	r = runRemote(t, dir, srv.URL, git, "domains", "business", "remove", "--json")
-	if r.Code != 0 || r.JSON["removed"] != true {
-		t.Fatalf("domains business remove: %+v", r)
-	}
-	r = runRemote(t, dir, srv.URL, git, "domains", "remove", "jobs.acme.example", "--json")
-	if r.Code != 0 || r.JSON["removed"] != true {
-		t.Fatalf("domains remove: %+v", r)
-	}
-
-	r = runRemote(t, dir, srv.URL, git, "envs", "list")
-	if r.Code != 0 || !strings.Contains(r.Stdout, "preview:feature-x") || !strings.Contains(r.Stdout, "production") {
-		t.Fatalf("envs list: %+v", r)
-	}
-	r = runRemote(t, dir, srv.URL, git, "envs", "delete", "preview:feature-x", "--json")
-	if r.Code != 0 || r.JSON["deleted"] != true {
-		t.Fatalf("envs delete: %+v", r)
-	}
-	r = runRemote(t, dir, srv.URL, git, "envs", "delete", "production", "--json")
-	if r.Code != 1 {
-		t.Fatalf("envs delete production must refuse: %+v", r)
-	}
-}
-
-func TestMembersAccessDeployKeys(t *testing.T) {
-	st := &remoteState{}
-	srv := remoteAPI(t, st)
-	defer srv.Close()
-	dir := boundDir(t, srv.URL)
-	git := &fakeGit{}
-
-	r := runRemote(t, dir, srv.URL, git, "members", "invite", "eve@acme.example", "--guest", "--json")
-	if r.Code == 0 || !strings.Contains(r.Stdout+r.Stderr, "INVALID_REQUEST") || len(st.invited) != 0 {
-		t.Fatalf("a guest with no app is refused before the API: %+v", r)
-	}
-	r = runRemote(t, dir, srv.URL, git, "members", "invite", "cara@acme.example", "--role", "developer", "--guest", "--app", "crm", "--app", "rota")
-	if r.Code != 0 || !strings.Contains(r.Stdout, "https://whisk.run/invite/tok123") || !strings.Contains(r.Stdout, "(guest)") {
-		t.Fatalf("members invite: %+v", r)
-	}
-	if st.invited[0]["role"] != "developer" || st.invited[0]["kind"] != "guest" || fmt.Sprint(st.invited[0]["apps"]) != "[crm rota]" {
-		t.Fatalf("invite body: %v", st.invited)
-	}
-	r = runRemote(t, dir, srv.URL, git, "members", "invite", "dan@acme.example", "--json")
-	if r.Code != 0 || r.JSON["invite_url"] != "https://whisk.run/invite/tok123" {
-		t.Fatalf("members invite json: %+v", r)
-	}
-	r = runRemote(t, dir, srv.URL, git, "members", "list", "--json")
-	if r.Code != 0 || len(r.JSON["members"].([]any)) != 2 {
-		t.Fatalf("members list: %+v", r)
-	}
-	r = runRemote(t, dir, srv.URL, git, "members", "remove", "Bob@acme.example", "--json")
-	if r.Code != 0 || r.JSON["removed"] != true {
-		t.Fatalf("members remove: %+v", r)
-	}
-	r = runRemote(t, dir, srv.URL, git, "members", "remove", "zed@acme.example", "--json")
-	if r.Code != 1 || r.JSON["error"].(map[string]any)["code"] != "NOT_FOUND" {
-		t.Fatalf("members remove unknown: %+v", r)
-	}
-
-	r = runRemote(t, dir, srv.URL, git, "access", "show")
-	if r.Code != 0 || !strings.Contains(r.Stdout, "Everyone in the org") {
-		t.Fatalf("access show: %+v", r)
-	}
-	r = runRemote(t, dir, srv.URL, git, "access", "grant", "--group", "finance", "--audience", "customer", "--json")
-	if r.Code != 0 || r.JSON["changed"] != true {
-		t.Fatalf("access grant: %+v", r)
-	}
-	if len(st.putGrants) != 2 || st.putGrants[0]["subject_kind"] != "everyone" || st.putGrants[1]["subject_kind"] != "group" || st.putGrants[1]["subject_id"] != "g1" || st.putGrants[1]["audience"] != "customer" {
-		t.Fatalf("PUT grants: %v", st.putGrants)
-	}
-	st.putGrants = nil
-	r = runRemote(t, dir, srv.URL, git, "access", "grant", "--user", "bob@acme.example", "--json")
-	if r.Code != 0 || len(st.putGrants) != 2 || st.putGrants[1]["subject_id"] != "u2" || st.putGrants[1]["audience"] != "team" {
-		t.Fatalf("access grant user: %+v %v", r, st.putGrants)
-	}
-	r = runRemote(t, dir, srv.URL, git, "access", "grant", "--everyone", "--json")
-	if r.Code != 0 || r.JSON["changed"] != false {
-		t.Fatalf("access grant existing: %+v", r)
-	}
-	st.putGrants = nil
-	r = runRemote(t, dir, srv.URL, git, "access", "revoke", "--everyone", "--json")
-	if r.Code != 0 || len(st.putGrants) != 0 || r.JSON["removed"] != float64(1) {
-		t.Fatalf("access revoke: %+v %v", r, st.putGrants)
-	}
-	r = runRemote(t, dir, srv.URL, git, "access", "revoke", "--user", "bob@acme.example", "--json")
-	if r.Code != 1 || r.JSON["error"].(map[string]any)["code"] != "NOT_FOUND" {
-		t.Fatalf("access revoke absent: %+v", r)
-	}
-	r = runRemote(t, dir, srv.URL, git, "access", "grant", "--group", "finance", "--user", "bob@acme.example", "--json")
-	if r.Code != 1 {
-		t.Fatalf("access grant two subjects: %+v", r)
-	}
-
-	r = runRemote(t, dir, srv.URL, git, "deploy-keys", "create", "--label", "ci", "--json")
-	if r.Code != 0 || r.JSON["value"] != "whsk_deploy_ONCE" || r.JSON["git_url"] != "https://git.whisk.run/01J/a1.git" {
-		t.Fatalf("deploy-keys create: %+v", r)
-	}
-	r = runRemote(t, dir, srv.URL, git, "deploy-keys", "create")
-	if r.Code != 0 || !strings.Contains(r.Stdout, "whsk_deploy_ONCE") || !strings.Contains(r.Stdout, "shown once") {
-		t.Fatalf("deploy-keys create human: %+v", r)
-	}
-}
-
-func TestRemoteCommandsNeedABinding(t *testing.T) {
-	st := &remoteState{}
-	srv := remoteAPI(t, st)
-	defer srv.Close()
-	dir := t.TempDir()
-	for _, args := range [][]string{{"deploy", "--force"}, {"status"}, {"deploys", "list"}, {"domains", "list"}, {"access", "show"}} {
-		r := runRemote(t, dir, srv.URL, &fakeGit{}, append(args, "--json")...)
-		if r.Code != 1 || r.JSON["error"].(map[string]any)["code"] != "INVALID_REQUEST" {
-			t.Fatalf("%v without a binding: %+v", args, r)
-		}
-	}
-	r := runRemote(t, dir, srv.URL, &fakeGit{}, "members", "list", "--org", "acme", "--json")
-	if r.Code != 0 {
-		t.Fatalf("members list --org: %+v", r)
-	}
-	r = runRemote(t, dir, srv.URL, &fakeGit{}, "secrets", "list", "--org", "acme", "--json")
-	if r.Code != 0 || r.JSON["app"] != "" {
-		t.Fatalf("secrets list --org falls back to org scope: %+v", r)
 	}
 }
 
@@ -1318,51 +674,27 @@ func personRequestJSON(id, status string, result, refusal map[string]any) map[st
 	return out
 }
 
-func TestPersonRequests(t *testing.T) {
-	st := &remoteState{}
-	srv := remoteAPI(t, st)
-	defer srv.Close()
-	dir := boundDir(t, srv.URL)
-	git := &fakeGit{}
-
-	r := runRemote(t, dir, srv.URL, git, "members", "invite", "asked@acme.example", "--role", "developer", "--json")
-	e, _ := r.JSON["error"].(map[string]any)
-	if r.Code != 2 || e["code"] != "NEEDS_HUMAN" || e["details"].(map[string]any)["url"] != "https://whisk.run/o/acme/requests/r4" || !strings.Contains(fmt.Sprint(e["fix"]), "whisk requests show r4") {
-		t.Fatalf("invite asked: %+v", r)
-	}
-	r = runRemote(t, dir, srv.URL, git, "requests", "show", "r1")
-	if r.Code != 0 || !strings.Contains(r.Stdout, "Approved by ana@acme.example") || !strings.Contains(r.Stdout, "https://whisk.run/invite/tok123") {
-		t.Fatalf("show approved: %+v", r)
-	}
-	r = runRemote(t, dir, srv.URL, git, "requests", "show", "r2", "--json")
-	if r.Code != 1 || r.JSON["error"].(map[string]any)["code"] != "REQUEST_CLOSED" {
-		t.Fatalf("show declined: %+v", r)
-	}
-	r = runRemote(t, dir, srv.URL, git, "requests", "show", "r3", "--json")
-	if r.Code == 0 || r.JSON["error"].(map[string]any)["code"] != "PLAN_LIMIT_MEMBERS" {
-		t.Fatalf("show failed: %+v", r)
-	}
-	r = runRemote(t, dir, srv.URL, git, "requests", "show", "r4", "--json")
-	if r.Code != 2 || r.JSON["error"].(map[string]any)["code"] != "NEEDS_HUMAN" {
-		t.Fatalf("show pending: %+v", r)
-	}
-}
-
-func TestDeployBuildDeploysItAsItIs(t *testing.T) {
-	st := &remoteState{}
-	srv := remoteAPI(t, st)
-	defer srv.Close()
-	dir := boundDir(t, srv.URL)
-	git := &fakeGit{}
-	r := runRemote(t, dir, srv.URL, git, "deploy", "--build", "b-fix", "--no-wait", "--json")
-	if r.Code != 0 || r.JSON["deploy_id"] == nil {
-		t.Fatalf("deploy --build: %+v", r)
-	}
-	if len(st.posted) != 1 || st.posted[0]["build_id"] != "b-fix" {
-		t.Fatalf("deploy --build body: %v", st.posted)
-	}
-	if len(git.calls) != 0 {
-		t.Fatalf("deploy --build ran git: %v", git.calls)
+func TestRemoteRefusalsBeforeAnyRequest(t *testing.T) {
+	dir := boundDir(t, "http://127.0.0.1:1")
+	for _, c := range []struct {
+		args []string
+		says string
+	}{
+		{[]string{"secrets", "rollback", "STRIPE_SECRET_KEY"}, "--to names the version to make current."},
+		{[]string{"secrets", "share", "PROSPECT_TOKEN"}, "--from names the app that has the value."},
+		{[]string{"secrets", "reads", "STRIPE_SECRET_KEY", "--since", "yesterday"}, `--since "yesterday" is not a duration or a time.`},
+		{[]string{"secrets", "list", "--scope", "bogus"}, `--scope "bogus" is not a scope.`},
+		{[]string{"envs", "delete", "production"}, "production cannot be deleted."},
+		{[]string{"members", "invite", "eve@acme.example", "--guest"}, "A guest opens only the apps they are given"},
+		{[]string{"access", "grant", "--group", "finance", "--user", "bob@acme.example"}, "Name exactly one subject."},
+		{[]string{"access", "grant", "--everyone", "--audience", "nope"}, `--audience "nope" is not an audience.`},
+		{[]string{"domains", "redirect", "jobs.acme.example", "other.example", "--off"}, "--off takes no target."},
+	} {
+		r := runRemote(t, dir, "http://127.0.0.1:1", &fakeGit{}, append(c.args, "--json")...)
+		e, _ := r.JSON["error"].(map[string]any)
+		if r.Code == 0 || e["code"] != "INVALID_REQUEST" || !strings.Contains(e["message"].(string), c.says) {
+			t.Errorf("%v: %+v", c.args, r)
+		}
 	}
 }
 

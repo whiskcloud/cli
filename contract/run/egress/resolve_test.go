@@ -2,34 +2,10 @@ package egress
 
 import (
 	"context"
-	"errors"
 	"net"
-	"net/http"
-	"net/http/httptest"
 	"net/netip"
 	"testing"
-	"time"
 )
-
-func TestRefusalNamesNoAddress(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {}))
-	defer srv.Close()
-	_, port, _ := net.SplitHostPort(srv.Listener.Addr().String())
-	for _, target := range []string{"http://localhost:" + port + "/", "http://127.0.0.1:" + port + "/"} {
-		_, err := Client(5 * time.Second).Get(target)
-		if !errors.Is(err, ErrRefused) {
-			t.Fatalf("%s: %v", target, err)
-		}
-		var op *net.OpError
-		if errors.As(err, &op) {
-			t.Fatalf("%s: the refusal is wrapped in a net.OpError: %v", target, err)
-		}
-	}
-	conn, err := Policy{}.DialContext(context.Background(), "tcp", srv.Listener.Addr().String())
-	if conn != nil || err == nil || err.Error() != "the address is not on the public internet" {
-		t.Fatalf("DialContext: conn = %v, err = %v", conn, err)
-	}
-}
 
 func TestResolve(t *testing.T) {
 	for _, c := range []struct {

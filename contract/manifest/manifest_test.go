@@ -2,60 +2,64 @@ package manifest
 
 import (
 	"errors"
+	"io/fs"
 	"os"
+	"path"
 	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
+
+	"github.com/whisk-run/contract/fixtures"
 )
 
 func TestFixturesValid(t *testing.T) {
-	files, _ := filepath.Glob("../fixtures/manifests/valid/*.yaml")
+	files, _ := fs.Glob(fixtures.FS, "manifests/valid/*.yaml")
 	if len(files) == 0 {
 		t.Fatal("no valid manifest fixtures")
 	}
 	for _, f := range files {
-		src, err := os.ReadFile(f)
+		src, err := fixtures.FS.ReadFile(f)
 		if err != nil {
 			t.Fatal(err)
 		}
 		if _, err := Parse(src); err != nil {
-			t.Errorf("%s: %v", filepath.Base(f), err)
+			t.Errorf("%s: %v", path.Base(f), err)
 		}
 	}
 }
 
 func TestFixturesInvalid(t *testing.T) {
-	files, _ := filepath.Glob("../fixtures/manifests/invalid/*.yaml")
+	files, _ := fs.Glob(fixtures.FS, "manifests/invalid/*.yaml")
 	if len(files) == 0 {
 		t.Fatal("no invalid manifest fixtures")
 	}
 	for _, f := range files {
-		src, err := os.ReadFile(f)
+		src, err := fixtures.FS.ReadFile(f)
 		if err != nil {
 			t.Fatal(err)
 		}
 		first, _, _ := strings.Cut(string(src), "\n")
 		code, want, _ := strings.Cut(strings.TrimSpace(strings.TrimPrefix(first, "# expect:")), " ")
 		if !strings.HasPrefix(first, "# expect:") || code == "" || want == "" {
-			t.Fatalf("%s: first line must be '# expect: CODE substring'", filepath.Base(f))
+			t.Fatalf("%s: first line must be '# expect: CODE substring'", path.Base(f))
 		}
 		_, err = Parse(src)
 		if err == nil {
-			t.Errorf("%s: expected %s containing %q, got no error", filepath.Base(f), code, want)
+			t.Errorf("%s: expected %s containing %q, got no error", path.Base(f), code, want)
 			continue
 		}
 		var ps Problems
 		ok := errors.As(err, &ps)
 		if !ok {
-			t.Errorf("%s: error is not Problems: %v", filepath.Base(f), err)
+			t.Errorf("%s: error is not Problems: %v", path.Base(f), err)
 			continue
 		}
 		if ps.Code() != code {
-			t.Errorf("%s: code %s, want %s (%v)", filepath.Base(f), ps.Code(), code, err)
+			t.Errorf("%s: code %s, want %s (%v)", path.Base(f), ps.Code(), code, err)
 		}
 		if !strings.Contains(err.Error(), want) {
-			t.Errorf("%s: error %q does not contain %q", filepath.Base(f), err.Error(), want)
+			t.Errorf("%s: error %q does not contain %q", path.Base(f), err.Error(), want)
 		}
 	}
 }

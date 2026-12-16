@@ -2,19 +2,19 @@ package graph
 
 import (
 	"encoding/json"
-	"os"
-	"path/filepath"
+	"io/fs"
 	"reflect"
 	"testing"
 
+	"github.com/whisk-run/contract/fixtures"
 	"github.com/whisk-run/contract/naughty"
 )
 
 func FuzzParse(f *testing.F) {
 	for _, dir := range []string{"valid", "invalid"} {
-		files, _ := filepath.Glob("../fixtures/graphs/" + dir + "/*.yaml")
+		files, _ := fs.Glob(fixtures.FS, "graphs/"+dir+"/*.yaml")
 		for _, file := range files {
-			b, err := os.ReadFile(file)
+			b, err := fixtures.FS.ReadFile(file)
 			if err != nil {
 				f.Fatal(err)
 			}

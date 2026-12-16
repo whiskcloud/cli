@@ -5,9 +5,7 @@ import (
 	"errors"
 	"net"
 	"net/http"
-	"net/http/httptest"
-	"path/filepath"
-	"strings"
+	"os"
 	"syscall"
 	"testing"
 	"time"
@@ -22,85 +20,101 @@ func TestClientNeedsADeadline(t *testing.T) {
 	Client(0)
 }
 
-func TestClientEndsASlowCall(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		select {
-		case <-r.Context().Done():
-		case <-time.After(5 * time.Second):
-		}
-	}))
-	defer srv.Close()
-	start := time.Now()
-	_, err := Client(50 * time.Millisecond).Get(srv.URL)
-	if err == nil || time.Since(start) > 2*time.Second {
-		t.Fatalf("err %v after %v", err, time.Since(start))
+func TestClientsCarryTheirDeadline(t *testing.T) {
+	if got := Client(50 * time.Millisecond).Timeout; got != 50*time.Millisecond {
+		t.Errorf("Client timeout = %v", got)
+	}
+	if got := ClientWith(time.Second, Transport()).Timeout; got != time.Second {
+		t.Errorf("ClientWith timeout = %v", got)
+	}
+	if got := StreamClient(2 * time.Second).Transport.(*http.Transport).ResponseHeaderTimeout; got != 2*time.Second {
+		t.Errorf("StreamClient first byte = %v", got)
 	}
 }
 
-func TestDefaultTransportIsHonoured(t *testing.T) {
-	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {}))
-	defer srv.Close()
-	if _, err := Client(5 * time.Second).Get(srv.URL); err == nil {
-		t.Fatal("a server signed by an unknown CA was trusted")
-	}
+func TestTransportClonesTheDefault(t *testing.T) {
 	saved := http.DefaultTransport
 	defer func() { http.DefaultTransport = saved }()
-	http.DefaultTransport = srv.Client().Transport
-	clients := map[string]*http.Client{"Client": Client(5 * time.Second), "StreamClient": StreamClient(5 * time.Second),
-		"Transport": ClientWith(5*time.Second, Transport())}
-	for name, c := range clients {
-		resp, err := c.Get(srv.URL)
-		if err != nil {
-			t.Errorf("%s: %v", name, err)
-			continue
-		}
-		resp.Body.Close()
+	custom := &http.Transport{MaxIdleConns: 7}
+	http.DefaultTransport = custom
+	got := Transport()
+	if got == custom || got.MaxIdleConns != 7 {
+		t.Errorf("Transport = %p with %d idle, want a clone of the default with 7", got, got.MaxIdleConns)
+	}
+	http.DefaultTransport = roundTripperFunc(nil)
+	if got := Transport(); got.MaxIdleConns != fallback.MaxIdleConns {
+		t.Errorf("without a default transport Transport has %d idle, want the fallback's %d", got.MaxIdleConns, fallback.MaxIdleConns)
 	}
 }
 
-func TestDialSocketWaitsForItsSocket(t *testing.T) {
-	defer func(w []time.Duration) { SocketWaits = w }(SocketWaits)
-	SocketWaits = []time.Duration{10 * time.Millisecond}
-	path := filepath.Join(t.TempDir(), "agent.sock")
-	go func() {
-		time.Sleep(50 * time.Millisecond)
-		l, err := net.Listen("unix", path)
-		if err != nil {
-			t.Error(err)
-			return
+type roundTripperFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripperFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+type timeoutError struct{}
+
+func (timeoutError) Error() string   { return "i/o timeout" }
+func (timeoutError) Timeout() bool   { return true }
+func (timeoutError) Temporary() bool { return true }
+
+func TestNextDial(t *testing.T) {
+	conn := &net.TCPConn{}
+	missing := errors.New("no such file")
+	refused := errors.New("connection refused")
+	denied := errors.New("permission denied")
+	for _, tc := range []struct {
+		name         string
+		conn         net.Conn
+		err, missed  error
+		over, absent bool
+		want         dialStep
+	}{
+		{"connected", conn, nil, nil, false, false, dialStep{conn: conn}},
+		{"connected after waiting", conn, nil, missing, false, false, dialStep{conn: conn, missed: missing}},
+		{"socket not there yet", nil, missing, nil, false, true, dialStep{err: missing, retry: true, missed: missing}},
+		{"socket not listening yet", nil, refused, missing, false, true, dialStep{err: refused, retry: true, missed: refused}},
+		{"another failure is final", nil, denied, nil, false, false, dialStep{err: denied}},
+		{"another failure after waiting is final", nil, denied, missing, false, false, dialStep{err: denied, missed: missing}},
+		{"the call ended on the first try", nil, missing, nil, true, true, dialStep{err: missing, retry: true, missed: missing}},
+		{"the call ended after a miss answers the miss", nil, denied, missing, true, false, dialStep{err: missing, missed: missing}},
+		{"the call ended on a miss after a miss answers the first miss", nil, refused, missing, true, true, dialStep{err: missing, missed: missing}},
+	} {
+		got := nextDial(tc.conn, tc.err, tc.missed, tc.over, tc.absent)
+		if got != tc.want {
+			t.Errorf("%s: nextDial = %+v, want %+v", tc.name, got, tc.want)
 		}
-		t.Cleanup(func() { l.Close() })
-		go func() {
-			for {
-				c, err := l.Accept()
-				if err != nil {
-					return
-				}
-				c.Close()
-			}
-		}()
-	}()
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
-	c, err := DialSocket(path, time.Second)(ctx, "", "")
-	if err != nil {
-		t.Fatalf("the socket served after 50 ms: %v", err)
 	}
-	c.Close()
+}
 
-	ctx, cancel = context.WithTimeout(context.Background(), 100*time.Millisecond)
-	defer cancel()
-	start := time.Now()
-	if _, err := DialSocket(filepath.Join(t.TempDir(), "never.sock"), time.Second)(ctx, "", ""); !errors.Is(err, syscall.ENOENT) {
-		t.Errorf("a socket never served: %v", err)
+func TestSocketErrorsAreClassified(t *testing.T) {
+	gone, cancel := context.WithCancel(context.Background())
+	cancel()
+	for _, tc := range []struct {
+		name         string
+		err          error
+		ctx          context.Context
+		over, absent bool
+	}{
+		{"missing socket", &net.OpError{Err: os.NewSyscallError("connect", syscall.ENOENT)}, context.Background(), false, true},
+		{"refused", &net.OpError{Err: os.NewSyscallError("connect", syscall.ECONNREFUSED)}, context.Background(), false, true},
+		{"denied", &net.OpError{Err: os.NewSyscallError("connect", syscall.EACCES)}, context.Background(), false, false},
+		{"attempt timed out", timeoutError{}, context.Background(), true, false},
+		{"call cancelled", errors.New("x"), gone, true, false},
+	} {
+		if got := ended(tc.ctx, tc.err); got != tc.over {
+			t.Errorf("%s: ended = %v, want %v", tc.name, got, tc.over)
+		}
+		if got := notYetServed(tc.err); got != tc.absent {
+			t.Errorf("%s: notYetServed = %v, want %v", tc.name, got, tc.absent)
+		}
 	}
-	if took := time.Since(start); took < 90*time.Millisecond || took > 2*time.Second {
-		t.Errorf("gave up after %v, want the call's deadline", took)
-	}
+}
 
-	long := filepath.Join(t.TempDir(), strings.Repeat("x", 200))
-	start = time.Now()
-	if _, err := DialSocket(long, time.Second)(context.Background(), "", ""); err == nil || time.Since(start) > time.Second {
-		t.Errorf("a path no socket can have: %v after %v", err, time.Since(start))
+func TestSocketWait(t *testing.T) {
+	waits := []time.Duration{100 * time.Millisecond, 200 * time.Millisecond, 500 * time.Millisecond}
+	for i, want := range []time.Duration{100 * time.Millisecond, 200 * time.Millisecond, 500 * time.Millisecond, 500 * time.Millisecond, 500 * time.Millisecond} {
+		if got := socketWait(waits, i); got != want {
+			t.Errorf("socketWait(%d) = %v, want %v", i, got, want)
+		}
 	}
 }

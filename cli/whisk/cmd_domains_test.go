@@ -82,3 +82,13 @@ func TestMainDomain(t *testing.T) {
 		}
 	}
 }
+
+func TestFindDomain(t *testing.T) {
+	all := []api.Domain{{ID: "dom1", Hostname: "jobs.acme.example"}, {ID: "dom2", Hostname: "www.acme.example"}}
+	for host, want := range map[string]string{"jobs.acme.example": "dom1", "WWW.Acme.Example": "dom2", "other.example": ""} {
+		got, ok := findDomain(all, host)
+		if got.ID != want || ok != (want != "") {
+			t.Errorf("findDomain(%q) = %q %v", host, got.ID, ok)
+		}
+	}
+}
