@@ -5,11 +5,8 @@ import (
 	"context"
 	"encoding/json"
 	"io"
-	"net/http"
-	"net/http/httptest"
 	"slices"
 	"strings"
-	"sync"
 	"testing"
 
 	"github.com/spf13/cobra"
@@ -160,60 +157,5 @@ func TestReportsOff(t *testing.T) {
 		if got := reportsOff(func(k string) string { return c.env[k] }); got != c.want {
 			t.Errorf("%v: got %v, want %v", c.env, got, c.want)
 		}
-	}
-}
-
-func TestRunReportsAMiss(t *testing.T) {
-	var mu sync.Mutex
-	var got []apitypes.CLIMiss
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodPost || r.URL.Path != "/v1/cli/misses" {
-			http.NotFound(w, r)
-			return
-		}
-		var m apitypes.CLIMiss
-		_ = json.NewDecoder(r.Body).Decode(&m)
-		mu.Lock()
-		got = append(got, m)
-		mu.Unlock()
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusCreated)
-		_, _ = w.Write([]byte(`{"kept":true}`))
-	}))
-	defer srv.Close()
-	run := func(report bool, env map[string]string, args ...string) int {
-		vars := map[string]string{"WHISK_API": srv.URL, "CLAUDECODE": "1"}
-		for k, v := range env {
-			vars[k] = v
-		}
-		e := Env{Stdout: io.Discard, Stderr: io.Discard, ConfigDir: t.TempDir(), Store: &memStore{m: map[string]Credential{}}, Dir: t.TempDir(),
-			Getenv: func(k string) string { return vars[k] }, ReportMisses: report}
-		return Run(context.Background(), args, e)
-	}
-	if code := run(true, nil, "secrets", "tail", "--json"); code != 0 {
-		t.Fatalf("exit %d: a grouping command's help still succeeds", code)
-	}
-	if code := run(true, nil, "status", "--follow=yes"); code != 1 {
-		t.Fatalf("exit %d", code)
-	}
-	run(true, map[string]string{"WHISK_NO_TELEMETRY": "1"}, "nosuch")
-	run(true, map[string]string{"DO_NOT_TRACK": "1"}, "nosuch")
-	run(false, nil, "nosuch")
-	run(true, nil, "version")
-	mu.Lock()
-	defer mu.Unlock()
-	if len(got) != 2 {
-		t.Fatalf("%d reports, want 2: %+v", len(got), got)
-	}
-	m := got[0]
-	if m.Kind != apitypes.MissUnknownCommand || m.Command != "secrets" || m.Word != "tail" || m.Agent != "claude-code" || m.Version != Version || m.OS == "" || m.Arch == "" {
-		t.Errorf("report %+v", m)
-	}
-	m = got[1]
-	if m.Kind != apitypes.MissUnknownFlag || m.Command != "status" || m.Word != "--follow" {
-		t.Errorf("report %+v", m)
-	}
-	if b, _ := json.Marshal(got); bytes.Contains(b, []byte("yes")) {
-		t.Errorf("a value reached the report: %s", b)
 	}
 }

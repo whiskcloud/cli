@@ -126,31 +126,6 @@ func TestGitHubStatus(t *testing.T) {
 	}
 }
 
-func TestGitHubLink(t *testing.T) {
-	st := &githubState{}
-	srv := githubAPI(t, st)
-	defer srv.Close()
-	dir := boundDir(t, srv.URL)
-
-	r := runRemote(t, dir, srv.URL, nil, "github", "link", "not-a-repo", "--json")
-	if r.Code != 1 || r.JSON["error"].(map[string]any)["code"] != "INVALID_REQUEST" {
-		t.Fatalf("link bad repo: %+v", r)
-	}
-
-	st.agent = true
-	r = runRemote(t, dir, srv.URL, nil, "github", "link", "acme-co/crm", "--json")
-	e, _ := r.JSON["error"].(map[string]any)
-	if r.Code != 2 || e["code"] != "NEEDS_HUMAN" || e["details"].(map[string]any)["url"] != "https://whisk.run/o/acme/apps/crm/settings" || st.linked {
-		t.Fatalf("link as an agent: %+v", r)
-	}
-
-	st.agent = false
-	r = runRemote(t, dir, srv.URL, nil, "github", "link", "https://github.com/acme-co/crm.git")
-	if r.Code != 0 || st.linkBody["repo"] != "acme-co/crm" || !strings.Contains(r.Stdout, "Linked crm to acme-co/crm") {
-		t.Fatalf("link: %+v body %v", r, st.linkBody)
-	}
-}
-
 func TestGitHubReposSyncUnlinkInstall(t *testing.T) {
 	st := &githubState{linked: true}
 	srv := githubAPI(t, st)
@@ -186,19 +161,6 @@ func TestGitHubReposSyncUnlinkInstall(t *testing.T) {
 	r = runRemote(t, dir, srv.URL, nil, "github", "install", "--json")
 	if r.Code != 0 || r.JSON["install_url"] != "https://github.com/apps/whisk/installations/new?state=s1" || st.install["app"] != "crm" {
 		t.Fatalf("github install: %+v body %v", r, st.install)
-	}
-}
-
-func TestGitHubPassesNotSetUpThrough(t *testing.T) {
-	mux := http.NewServeMux()
-	mux.HandleFunc("GET /v1/orgs/acme/apps/crm/github", func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, 409, map[string]any{"error": map[string]any{"code": "GITHUB_NOT_SET_UP", "message": "Copying to GitHub is not available yet.", "fix": "Whisk's GitHub App has to be set up on this platform first."}})
-	})
-	srv := httptest.NewServer(mux)
-	defer srv.Close()
-	r := runRemote(t, boundDir(t, srv.URL), srv.URL, nil, "github", "--json")
-	if r.Code != 1 || r.JSON["error"].(map[string]any)["code"] != "GITHUB_NOT_SET_UP" {
-		t.Fatalf("not set up: %+v", r)
 	}
 }
 

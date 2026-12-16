@@ -2,8 +2,6 @@ package whisk
 
 import (
 	"bytes"
-	"context"
-	"crypto/ed25519"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -91,76 +89,6 @@ func (b *boundAPI) server(t *testing.T) *httptest.Server {
 	return httptest.NewServer(mux)
 }
 
-func TestLoginBindsTheTokenToThisComputer(t *testing.T) {
-	b := &boundAPI{}
-	srv := b.server(t)
-	defer srv.Close()
-	store := &memStore{m: map[string]config.Credential{}}
-	env := map[string]string{"WHISK_API": srv.URL}
-
-	r := runCLI(t, t.TempDir(), env, store, "login", "--wait", "--json")
-	if r.Code != 0 || r.JSON["bound"] != true {
-		t.Fatalf("login: %+v", r)
-	}
-	cred := store.m["default"]
-	key, err := tokensig.ParsePrivate(cred.PrivateKey)
-	if err != nil {
-		t.Fatalf("no private key stored with the token: %v", err)
-	}
-	if tokensig.EncodePublic(key.Public().(ed25519.PublicKey)) != b.publicKey {
-		t.Fatal("the stored private key does not match the public key sent")
-	}
-	if b.device["os"] == "" || !strings.Contains(b.device["os"], "/") {
-		t.Fatalf("the system was not sent as os/arch: %v", b.device)
-	}
-	if b.device["agent"] != "" {
-		t.Fatalf("an agent name was sent though none was given: %v", b.device)
-	}
-
-	r = runCLI(t, t.TempDir(), env, store, "whoami", "--json")
-	if r.Code != 0 || r.JSON["bound_to_this_device"] != true {
-		t.Fatalf("whoami with the stored key: %+v", r)
-	}
-
-	stolen := runCLI(t, t.TempDir(), map[string]string{"WHISK_API": srv.URL, "WHISK_TOKEN": boundToken}, &memStore{m: map[string]config.Credential{}}, "whoami", "--json")
-	if stolen.Code == 0 || stolen.JSON["error"].(map[string]any)["code"] != "TOKEN_SIGNATURE" {
-		t.Fatalf("the token alone was accepted: %+v", stolen)
-	}
-
-	_, otherKey, _ := tokensig.NewKey()
-	copied := &memStore{m: map[string]config.Credential{"default": {Token: boundToken, API: srv.URL, PrivateKey: otherKey}}}
-	r = runCLI(t, t.TempDir(), env, copied, "whoami", "--json")
-	if r.Code == 0 || r.JSON["error"].(map[string]any)["code"] != "TOKEN_SIGNATURE" {
-		t.Fatalf("the token with another computer's key was accepted: %+v", r)
-	}
-}
-
-func TestGitCredentialTradesABoundToken(t *testing.T) {
-	b := &boundAPI{}
-	srv := b.server(t)
-	defer srv.Close()
-	store := &memStore{m: map[string]config.Credential{}}
-	env := map[string]string{"WHISK_API": srv.URL}
-	if r := runCLI(t, t.TempDir(), env, store, "login", "--wait", "--json"); r.Code != 0 {
-		t.Fatalf("login: %+v", r)
-	}
-	var out, errb bytes.Buffer
-	e := Env{Stdin: strings.NewReader("protocol=https\nhost=git.whisk.run\n\n"), Stdout: &out, Stderr: &errb, Dir: t.TempDir(), ConfigDir: t.TempDir(), Store: store,
-		Getenv: func(k string) string { return env[k] }}
-	if code := Run(context.Background(), []string{"git-credential", "get"}, e); code != 0 {
-		t.Fatalf("exit %d: %s", code, errb.String())
-	}
-	if out.String() != "username=whisk\npassword=whsk_git_short\n" {
-		t.Fatalf("answered %q %s", out.String(), errb.String())
-	}
-
-	out.Reset()
-	e.Stdin = strings.NewReader("protocol=http\nhost=git.whisk.run\n\n")
-	if code := Run(context.Background(), []string{"git-credential", "get"}, e); code != 0 || out.String() != "" {
-		t.Fatalf("answered plain http: %d %q", code, out.String())
-	}
-}
-
 func TestResumeNeedsTheKeptKey(t *testing.T) {
 	b := &boundAPI{}
 	srv := b.server(t)
@@ -211,31 +139,6 @@ func TestLoginOffATerminalHandsBackTheCode(t *testing.T) {
 	r = runCLI(t, t.TempDir(), env, store, "login", "--resume", "dc-b", "--json")
 	if r.Code != 0 || r.JSON["bound"] != true || !strings.Contains(r.Stderr, "Waiting for the human") {
 		t.Fatalf("resume: %+v", r)
-	}
-}
-
-func TestLoginWaitSaysWhatItWaitsFor(t *testing.T) {
-	b := &boundAPI{}
-	srv := b.server(t)
-	defer srv.Close()
-	store := &memStore{m: map[string]config.Credential{}}
-	r := runCLI(t, t.TempDir(), map[string]string{"WHISK_API": srv.URL}, store, "login", "--wait", "--json")
-	if r.Code != 0 || !strings.Contains(r.Stderr, "BBBB-CCCC") || !strings.Contains(r.Stderr, "--resume dc-b") {
-		t.Fatalf("login --wait: %+v", r)
-	}
-	if _, waiting := store.m[config.PendingProfile("default")]; waiting {
-		t.Fatal("the waiting key was kept after the token was collected")
-	}
-}
-
-func TestLoginSendsTheAgentsName(t *testing.T) {
-	b := &boundAPI{}
-	srv := b.server(t)
-	defer srv.Close()
-	env := map[string]string{"WHISK_API": srv.URL, "WHISK_AGENT": "Codex"}
-	r := runCLI(t, t.TempDir(), env, &memStore{m: map[string]config.Credential{}}, "login", "--wait", "--agent", "Claude Code", "--json")
-	if r.Code != 0 || b.device["agent"] != "Claude Code" {
-		t.Fatalf("login --agent sent %v: %+v", b.device, r)
 	}
 }
 

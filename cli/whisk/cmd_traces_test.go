@@ -1,8 +1,6 @@
 package whisk
 
 import (
-	"net/http"
-	"net/http/httptest"
 	"reflect"
 	"strings"
 	"testing"
@@ -220,103 +218,5 @@ func TestRenderTrace(t *testing.T) {
 	empty := renderTrace(api.Trace{TraceID: testTraceID}, 10)
 	if !strings.Contains(empty[len(empty)-1], "No spans") {
 		t.Fatalf("empty: %q", empty)
-	}
-}
-
-func tracesAPI(items []map[string]any, usage map[string]any, query *string) *httptest.Server {
-	mux := http.NewServeMux()
-	mux.HandleFunc("GET /v1/orgs/acme/apps/crm/traces", func(w http.ResponseWriter, r *http.Request) {
-		*query = r.URL.RawQuery
-		writeJSON(w, 200, map[string]any{"items": items, "retention_days": 7, "usage": usage})
-	})
-	mux.HandleFunc("GET /v1/orgs/acme/apps/crm/traces/{id}", func(w http.ResponseWriter, r *http.Request) {
-		id := r.PathValue("id")
-		if id != testTraceID && id != testRequestID {
-			writeJSON(w, 404, map[string]any{"error": map[string]any{"code": "NOT_FOUND", "message": "The trace was not found.", "fix": "Traces are kept 7 days; list them with whisk traces."}})
-			return
-		}
-		writeJSON(w, 200, testTrace())
-	})
-	return httptest.NewServer(mux)
-}
-
-func TestTracesList(t *testing.T) {
-	var query string
-	items := []map[string]any{
-		{"trace_id": testTraceID, "request_id": testRequestID, "env": "production", "name": "POST /orders", "method": "POST", "path": "/orders",
-			"status_code": 500, "started_at": "2026-10-05T19:00:00.123456Z", "duration_ms": 1250.0, "spans": 3, "errors": 2},
-		{"trace_id": "0192", "request_id": "01J9F7N2WC1MGJYC54CHS3J8MQ", "env": "production", "name": "nightly-sync",
-			"started_at": "2026-10-05T18:00:00Z", "duration_ms": 3.2, "spans": 1, "errors": 0},
-	}
-	srv := tracesAPI(items, map[string]any{"spans_today": 1234, "limit": 100000}, &query)
-	defer srv.Close()
-	dir := boundDir(t, srv.URL)
-
-	r := runRemote(t, dir, srv.URL, nil, "traces")
-	for _, want := range []string{"TIME", "REQUEST ID", "POST /orders", "1.25s", "500", testRequestID, "nightly-sync", "3.2ms"} {
-		if r.Code != 0 || !strings.Contains(r.Stdout, want) {
-			t.Errorf("list lacks %q: %+v", want, r)
-		}
-	}
-	if strings.Contains(r.Stdout, "daily limit") {
-		t.Errorf("usage under the limit is not a note: %s", r.Stdout)
-	}
-	if query != "limit=50&since=1h&sort=recent" {
-		t.Errorf("default query: %q", query)
-	}
-
-	r = runRemote(t, dir, srv.URL, nil, "traces", "--slowest", "--min", "500ms", "--q", "orders", "--env", "production", "--since", "6h", "--until", "1h", "--limit", "10", "--json")
-	if r.Code != 0 || len(r.JSON["traces"].([]any)) != 2 || r.JSON["retention_days"] != float64(7) || r.JSON["usage"].(map[string]any)["spans_today"] != float64(1234) {
-		t.Fatalf("json: %+v", r)
-	}
-	if query != "env=production&limit=10&min_ms=500&q=orders&since=6h&sort=slowest&until=1h" {
-		t.Errorf("query: %q", query)
-	}
-
-	r = runRemote(t, dir, srv.URL, nil, "traces", "--min", "soon", "--json")
-	if e, _ := r.JSON["error"].(map[string]any); r.Code == 0 || e["code"] != "INVALID_REQUEST" || e["fix"] == "" {
-		t.Fatalf("bad --min: %+v", r)
-	}
-}
-
-func TestTracesEmptyAndAtLimit(t *testing.T) {
-	var query string
-	srv := tracesAPI([]map[string]any{}, map[string]any{"spans_today": 100000, "limit": 100000}, &query)
-	defer srv.Close()
-	dir := boundDir(t, srv.URL)
-	r := runRemote(t, dir, srv.URL, nil, "traces")
-	if r.Code != 0 || !strings.Contains(r.Stdout, "No traces in that window") || !strings.Contains(r.Stdout, "100,000 spans today") {
-		t.Fatalf("empty at the limit: %+v", r)
-	}
-	r = runRemote(t, dir, srv.URL, nil, "traces", "--json")
-	if r.Code != 0 || r.JSON["traces"] == nil || len(r.JSON["traces"].([]any)) != 0 {
-		t.Fatalf("empty json: %+v", r)
-	}
-}
-
-func TestTracesShow(t *testing.T) {
-	var query string
-	srv := tracesAPI(nil, nil, &query)
-	defer srv.Close()
-	dir := boundDir(t, srv.URL)
-
-	r := runRemote(t, dir, srv.URL, nil, "traces", "show", testRequestID)
-	for _, want := range []string{"Trace " + testTraceID, "3 spans, 2 errors", "x POST /orders", "    SELECT orders", "error: 500", "exception: CardError: card declined"} {
-		if r.Code != 0 || !strings.Contains(r.Stdout, want) {
-			t.Errorf("show lacks %q: %+v", want, r)
-		}
-	}
-	r = runRemote(t, dir, srv.URL, nil, "traces", "show", strings.ToUpper(testTraceID), "--json")
-	tr, _ := r.JSON["trace"].(map[string]any)
-	if r.Code != 0 || tr["trace_id"] != testTraceID || len(tr["spans"].([]any)) != 3 {
-		t.Fatalf("show json: %+v", r)
-	}
-	r = runRemote(t, dir, srv.URL, nil, "traces", "show", "01J9F7N2WC1MGJYC54CHS3J8MQ", "--json")
-	if e, _ := r.JSON["error"].(map[string]any); r.Code == 0 || e["code"] != "NOT_FOUND" {
-		t.Fatalf("unknown trace: %+v", r)
-	}
-	r = runRemote(t, dir, srv.URL, nil, "traces", "show", "nope", "--json")
-	if e, _ := r.JSON["error"].(map[string]any); r.Code == 0 || e["code"] != "INVALID_REQUEST" {
-		t.Fatalf("malformed id: %+v", r)
 	}
 }

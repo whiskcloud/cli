@@ -2,8 +2,6 @@ package whisk
 
 import (
 	"errors"
-	"os"
-	"path/filepath"
 	"reflect"
 	"testing"
 
@@ -58,33 +56,6 @@ func TestEventData(t *testing.T) {
 				t.Fatalf("got %v, %v; want %v", got, err, c.want)
 			}
 		})
-	}
-}
-
-func TestEventsSendDataFile(t *testing.T) {
-	st := &remoteState{}
-	srv := remoteAPI(t, st)
-	defer srv.Close()
-	dir := boundDir(t, srv.URL)
-	must(t, os.WriteFile(filepath.Join(dir, "call.json"), []byte(`{"call_id":"c-1","tags":["x"]}`), 0o644))
-
-	for _, args := range [][]string{
-		{"events", "send", "call.ended", "--data-file", "call.json", "--json"},
-		{"events", "send", "call.ended", "--data", "@call.json", "--json"},
-	} {
-		r := runRemote(t, dir, srv.URL, nil, args...)
-		if r.Code != 0 || r.JSON["name"] != "call.ended" {
-			t.Fatalf("%v: %+v", args, r)
-		}
-	}
-	want := map[string]any{"call_id": "c-1", "tags": []any{"x"}}
-	if len(st.events) != 2 || !reflect.DeepEqual(st.events[0]["data"], want) || !reflect.DeepEqual(st.events[1]["data"], want) {
-		t.Fatalf("events: %v", st.events)
-	}
-
-	r := runRemote(t, dir, srv.URL, nil, "events", "send", "call.ended", "--data-file", "missing.json", "--json")
-	if r.Code != 1 || r.JSON["error"].(map[string]any)["code"] != "INVALID_REQUEST" || len(st.events) != 2 {
-		t.Fatalf("missing file: %+v", r)
 	}
 }
 

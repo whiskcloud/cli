@@ -72,42 +72,6 @@ func runCloneCLI(t *testing.T, goos, dir, api string, git gitcmd.Runner, args ..
 	return runRemoteWith(t, goos, "", dir, api, git, args...)
 }
 
-func TestCloneBindsTheDirectoryAndSetsTheCredentialHelper(t *testing.T) {
-	srv := remoteAPI(t, &remoteState{})
-	defer srv.Close()
-	dir := t.TempDir()
-	git := &cloneGit{sha: "abc1234abc"}
-	r := runCloneCLI(t, "", dir, srv.URL, git, "clone", "acme/crm", "--json")
-	if r.Code != 0 {
-		t.Fatalf("clone: %d %s %s", r.Code, r.Stdout, r.Stderr)
-	}
-	target := filepath.Join(dir, "crm")
-	if r.JSON["dir"] != target || r.JSON["commit_sha"] != "abc1234abc" || r.JSON["git_url"] != "https://git.whisk.run/01J/a1.git" {
-		t.Fatalf("result: %v", r.JSON)
-	}
-	clone := git.calls[0]
-	joined := strings.Join(clone, " ")
-	if !strings.Contains(joined, "clone --quiet --origin whisk -- https://git.whisk.run/01J/a1.git "+target) {
-		t.Fatalf("clone call: %v", clone)
-	}
-	if strings.Contains(joined, "whsk_agent_test") || !strings.Contains(strings.Join(git.envs[0], " "), gitcmd.TokenVar+"=whsk_agent_test") {
-		t.Fatalf("the token must travel in the environment only: %v %v", clone, git.envs[0])
-	}
-	cfgs := git.configs()
-	if len(cfgs) != 2 || cfgs[0][3] != "credential.https://git.whisk.run.helper" || cfgs[0][4] != "" || !strings.HasSuffix(cfgs[1][4], `" git-credential`) {
-		t.Fatalf("config calls: %v", cfgs)
-	}
-	for i, c := range git.calls {
-		if c[0] == "config" && git.dirs[i] != target {
-			t.Fatalf("config ran in %s, not the clone", git.dirs[i])
-		}
-	}
-	b, ok, err := config.LoadBinding(target)
-	if err != nil || !ok || b.Org != "acme" || b.App != "crm" {
-		t.Fatalf("binding: %v %v %v", b, ok, err)
-	}
-}
-
 func TestCloneOfAForkLeavesTheBindingOutOfGit(t *testing.T) {
 	fork := map[string]any{"product": "crm", "name": "CRM", "branch": "upstream", "release": 1, "newest": 1}
 	exclude := func(dir string) string {

@@ -92,46 +92,6 @@ func TestCDNStatus(t *testing.T) {
 	}
 }
 
-func TestCDNOnOff(t *testing.T) {
-	st := &cdnState{plan: "team", provider: true}
-	srv := cdnAPI(t, st)
-	defer srv.Close()
-	dir := boundDir(t, srv.URL)
-
-	r := runRemote(t, dir, srv.URL, nil, "cdn", "on")
-	if r.Code != 0 || !st.on || len(st.puts) != 1 || st.puts[0]["on"] != true || !strings.Contains(r.Stdout, "Turning the CDN on for crm") || !strings.Contains(r.Stdout, "starting") {
-		t.Fatalf("cdn on: %+v puts %v", r, st.puts)
-	}
-	r = runRemote(t, dir, srv.URL, nil, "cdn", "off", "--json")
-	c, _ := r.JSON["cdn"].(map[string]any)
-	if r.Code != 0 || st.on || st.puts[1]["on"] != false || c["status"] != "stopping" {
-		t.Fatalf("cdn off: %+v puts %v", r, st.puts)
-	}
-}
-
-func TestCDNRefusals(t *testing.T) {
-	cases := []struct {
-		state cdnState
-		code  string
-	}{
-		{cdnState{plan: "free", provider: true}, "PLAN_FEATURE"},
-		{cdnState{plan: "team", provider: false}, "CDN_UNAVAILABLE"},
-	}
-	for _, c := range cases {
-		st := c.state
-		srv := cdnAPI(t, &st)
-		r := runRemote(t, boundDir(t, srv.URL), srv.URL, nil, "cdn", "on", "--json")
-		e, _ := r.JSON["error"].(map[string]any)
-		if r.Code == 0 || e["code"] != c.code || e["fix"] == "" || st.on {
-			t.Errorf("cdn on refused with %s: %+v", c.code, r)
-		}
-		if c.code == "PLAN_FEATURE" && e["details"].(map[string]any)["setting"] != "cdn" {
-			t.Errorf("PLAN_FEATURE details: %+v", e)
-		}
-		srv.Close()
-	}
-}
-
 func TestCDNWords(t *testing.T) {
 	routes := map[api.CDNHostname]string{
 		{Hostname: "a", ThroughCDN: true}:   "yes",

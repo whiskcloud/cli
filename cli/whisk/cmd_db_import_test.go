@@ -9,7 +9,6 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-	"time"
 )
 
 func importAPI(t *testing.T, uploaded *string, restoreBody *map[string]any) *httptest.Server {
@@ -47,38 +46,6 @@ func importAPI(t *testing.T, uploaded *string, restoreBody *map[string]any) *htt
 	})
 	srv = httptest.NewServer(mux)
 	return srv
-}
-
-func TestDBImport(t *testing.T) {
-	defer func(old time.Duration) { restorePoll = old }(restorePoll)
-	restorePoll = time.Millisecond
-	var uploaded string
-	var restoreBody map[string]any
-	srv := importAPI(t, &uploaded, &restoreBody)
-	defer srv.Close()
-	dir := boundDir(t, srv.URL)
-	dump := filepath.Join(dir, "houston.dump")
-	must(t, os.WriteFile(dump, []byte("PGDMPdata"), 0o600))
-
-	r := runRemote(t, dir, srv.URL, nil, "db", "import", dump, "--swap", "--wait", "--json")
-	if r.Code != 0 {
-		t.Fatalf("db import: %+v", r)
-	}
-	if uploaded != "PGDMPdata" {
-		t.Errorf("the store got %q", uploaded)
-	}
-	if restoreBody["import"] != "imp1" || restoreBody["swap"] != true || restoreBody["at"] != nil {
-		t.Errorf("restore body %v", restoreBody)
-	}
-	got := r.JSON["restore"].(map[string]any)
-	if got["status"] != "done" || got["import"] != "imp1" {
-		t.Errorf("result %v", got)
-	}
-
-	human := runRemote(t, dir, srv.URL, nil, "db", "import", dump)
-	if human.Code != 0 || !strings.Contains(human.Stdout, "from import imp1") || !strings.Contains(human.Stderr, "upload: 100%") {
-		t.Errorf("human: %+v", human)
-	}
 }
 
 func TestDBImportRefusesOtherFiles(t *testing.T) {

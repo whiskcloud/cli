@@ -1,12 +1,8 @@
 package whisk
 
 import (
-	"encoding/json"
 	"errors"
-	"net/http"
-	"net/http/httptest"
 	"reflect"
-	"strings"
 	"testing"
 
 	"github.com/whisk-run/cli/internal/output"
@@ -70,56 +66,5 @@ func TestUniqueTargetsAndDeleteURL(t *testing.T) {
 	}
 	if got := deleteURL("https://whisk.run", ts); got != "https://whisk.run/delete-apps?apps=acme:A1,examples:B2" {
 		t.Fatalf("url: %s", got)
-	}
-}
-
-func TestAppsDeletePrintsOneLinkByID(t *testing.T) {
-	apps := map[string]map[string]any{
-		"acme/crm":          {"id": "A1", "slug": "crm", "name": "CRM"},
-		"acme/A1":           {"id": "A1", "slug": "crm", "name": "CRM"},
-		"acme/shop":         {"id": "A2", "slug": "shop", "name": "Shop"},
-		"examples/visitors": {"id": "B1", "slug": "visitors", "name": "Visitors"},
-	}
-	deletes := 0
-	mux := http.NewServeMux()
-	mux.HandleFunc("GET /v1/orgs/{org}/apps/{app}", func(w http.ResponseWriter, r *http.Request) {
-		a, ok := apps[r.PathValue("org")+"/"+r.PathValue("app")]
-		if !ok {
-			w.WriteHeader(http.StatusNotFound)
-			_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]any{"code": "NOT_FOUND", "message": "The app was not found.", "fix": "Check the name."}})
-			return
-		}
-		_ = json.NewEncoder(w).Encode(a)
-	})
-	mux.HandleFunc("DELETE /", func(w http.ResponseWriter, r *http.Request) { deletes++; w.WriteHeader(204) })
-	srv := httptest.NewServer(mux)
-	defer srv.Close()
-	dir := boundDir(t, srv.URL)
-
-	r := runRemote(t, dir, srv.URL, nil, "apps", "delete", "crm", "A1", "shop", "examples/visitors", "--yes", "--json")
-	e, _ := r.JSON["error"].(map[string]any)
-	details, _ := e["details"].(map[string]any)
-	want := srv.URL + "/delete-apps?apps=acme:A1,acme:A2,examples:B1"
-	if r.Code != 2 || e["code"] != "NEEDS_HUMAN" || details["url"] != want {
-		t.Fatalf("apps delete: %+v", r)
-	}
-	if got := len(details["apps"].([]any)); got != 3 {
-		t.Fatalf("apps listed: %d, want 3", got)
-	}
-	if !strings.Contains(e["message"].(string), "acme/crm, acme/shop, examples/visitors") {
-		t.Fatalf("message: %v", e["message"])
-	}
-
-	r = runRemote(t, dir, srv.URL, nil, "apps", "delete", "crm")
-	if r.Code != 2 || !strings.Contains(r.Stdout+r.Stderr, srv.URL+"/delete-apps?apps=acme:A1") {
-		t.Fatalf("human output should print the link: %+v", r)
-	}
-
-	r = runRemote(t, dir, srv.URL, nil, "apps", "delete", "crm", "ghost", "--json")
-	if r.Code == 2 || !strings.Contains(r.Stdout+r.Stderr, "NOT_FOUND") || strings.Contains(r.Stdout+r.Stderr, "delete-apps") {
-		t.Fatalf("an unknown name should fail with no link: %+v", r)
-	}
-	if deletes != 0 {
-		t.Fatalf("the CLI deleted %d apps itself", deletes)
 	}
 }

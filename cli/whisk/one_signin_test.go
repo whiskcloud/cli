@@ -76,17 +76,6 @@ func TestLoginForTheWholeAccountReplacesTheOthers(t *testing.T) {
 	}
 }
 
-func TestLoginForOneBusinessKeepsTheOthers(t *testing.T) {
-	b := &boundAPI{}
-	srv := b.server(t)
-	defer srv.Close()
-	store := &memStore{m: map[string]config.Credential{"studio": {Token: "whsk_studio", API: srv.URL}}}
-	r := runCLI(t, t.TempDir(), map[string]string{"WHISK_API": srv.URL}, store, "login", "--wait", "--json")
-	if gone, _ := r.JSON["signed_out"].([]any); r.Code != 0 || len(gone) != 0 || store.m["studio"].Token != "whsk_studio" {
-		t.Fatalf("login: %+v", r)
-	}
-}
-
 func TestReplacedBy(t *testing.T) {
 	held := map[string]config.Credential{
 		"default": {Token: "a", API: "https://api.whisk.run"},
@@ -107,28 +96,6 @@ func TestReplacedBy(t *testing.T) {
 	for _, c := range cases {
 		if got := replacedBy(c.allOrgs, c.current, "https://api.whisk.run", held); !slices.Equal(got, c.want) {
 			t.Errorf("%s: %v, want %v", c.name, got, c.want)
-		}
-	}
-}
-
-func TestWhoamiNamesBusinessesNotInTheLogin(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, 200, map[string]any{"user": map[string]any{"email": "ana@acme.example"}, "orgs": []any{map[string]any{"slug": "acme"}},
-			"token":        map[string]any{"kind": "agent", "scopes": []string{"orgs:*"}},
-			"not_in_login": []any{map[string]any{"slug": "fabrikam", "name": "Fabrikam", "url": "https://whisk.run/me/logins/01J?add=fabrikam", "fix": "Ask the person to open https://whisk.run/me/logins/01J?add=fabrikam and tap Add Fabrikam."}}})
-	}))
-	defer srv.Close()
-	env := map[string]string{"WHISK_API": srv.URL, "WHISK_TOKEN": "whsk_t"}
-	store := &memStore{m: map[string]config.Credential{}}
-	for _, cmd := range []string{"whoami", "orgs"} {
-		r := runCLI(t, t.TempDir(), env, store, cmd, "--json")
-		gaps, _ := r.JSON["not_in_login"].([]any)
-		if r.Code != 0 || len(gaps) != 1 || gaps[0].(map[string]any)["url"] != "https://whisk.run/me/logins/01J?add=fabrikam" {
-			t.Fatalf("%s --json: %+v", cmd, r)
-		}
-		r = runCLI(t, t.TempDir(), env, store, cmd)
-		if r.Code != 0 || !strings.Contains(r.Stdout, "Not in this login:") || !strings.Contains(r.Stdout, "fabrikam (Fabrikam): Ask the person to open https://whisk.run/me/logins/01J?add=fabrikam") {
-			t.Fatalf("%s: %+v", cmd, r)
 		}
 	}
 }

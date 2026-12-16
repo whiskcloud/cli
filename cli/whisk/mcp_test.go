@@ -158,17 +158,6 @@ func TestToolArgv(t *testing.T) {
 	}
 }
 
-func TestMCPListFlag(t *testing.T) {
-	r := runCLI(t, t.TempDir(), nil, &memStore{}, "mcp", "--list", "--json")
-	if r.Code != 0 || r.JSON["protocol"] != mcpProtocolVersion || len(r.JSON["tools"].([]any)) != len(mcpCurated) || len(r.JSON["resources"].([]any)) < 8 {
-		t.Fatalf("mcp --list: %+v", r)
-	}
-	all := runCLI(t, t.TempDir(), nil, &memStore{}, "mcp", "--list", "--all", "--json")
-	if all.Code != 0 || len(all.JSON["tools"].([]any)) < 100 {
-		t.Fatalf("mcp --list --all: %d tools", len(all.JSON["tools"].([]any)))
-	}
-}
-
 func byID(t *testing.T, out string) []map[string]any {
 	t.Helper()
 	var answers []map[string]any

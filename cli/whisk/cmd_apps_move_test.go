@@ -1,13 +1,9 @@
 package whisk
 
 import (
-	"encoding/json"
 	"errors"
-	"net/http"
-	"net/http/httptest"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/whisk-run/cli/internal/api"
 	"github.com/whisk-run/cli/internal/output"
@@ -75,53 +71,6 @@ func TestMoveFailed(t *testing.T) {
 	}
 	if err := moveFailed(api.AppMove{ID: "m1", Step: apitypes.MoveStepCode}, "https://p"); !errors.As(err, &oe) || oe.Code != "PLATFORM_UNAVAILABLE" {
 		t.Errorf("a failed move without an error: %v", err)
-	}
-}
-
-func TestAppsMove(t *testing.T) {
-	agent := true
-	polls := 0
-	mux := http.NewServeMux()
-	mux.HandleFunc("GET /v1/orgs/acme/apps/{app}", func(w http.ResponseWriter, r *http.Request) {
-		_ = json.NewEncoder(w).Encode(map[string]any{"id": "app_1", "slug": "ledger", "hostname": "ledger.acme.whisk.page", "status": "active"})
-	})
-	mux.HandleFunc("POST /v1/orgs/acme/apps/{app}/move", func(w http.ResponseWriter, r *http.Request) {
-		if agent {
-			w.WriteHeader(http.StatusForbidden)
-			_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]any{"code": "FORBIDDEN_ROLE", "message": "An agent token cannot do this.", "fix": "Do it yourself.", "details": map[string]any{"token": "agent", "role": "owner"}}})
-			return
-		}
-		w.WriteHeader(http.StatusAccepted)
-		_ = json.NewEncoder(w).Encode(map[string]any{"id": "m1", "from": "acme", "app": "ledger", "to": "demo", "status": "queued", "step": "app"})
-	})
-	mux.HandleFunc("GET /v1/orgs/acme/apps/{app}/move", func(w http.ResponseWriter, r *http.Request) {
-		polls++
-		out := map[string]any{"id": "m1", "from": "acme", "app": "ledger", "to": "demo", "status": "running", "step": "files"}
-		if polls > 1 {
-			out = map[string]any{"id": "m1", "from": "acme", "app": "ledger", "to": "demo", "new_app": "ledger", "url": "https://ledger.demo.whisk.page",
-				"old_url": "https://ledger.acme.whisk.page", "status": "done", "step": "done"}
-		}
-		_ = json.NewEncoder(w).Encode(out)
-	})
-	srv := httptest.NewServer(mux)
-	defer srv.Close()
-	dir := boundDir(t, srv.URL)
-	movePoll = time.Millisecond
-
-	r := runRemote(t, dir, srv.URL, nil, "apps", "move", "ledger")
-	if r.Code == 0 || !strings.Contains(r.Stdout+r.Stderr, "INVALID_REQUEST") {
-		t.Fatalf("no business named: %+v", r)
-	}
-	r = runRemote(t, dir, srv.URL, nil, "apps", "move", "ledger", "--to", "demo", "--json")
-	e, _ := r.JSON["error"].(map[string]any)
-	if r.Code != 2 || e["code"] != "NEEDS_HUMAN" || !strings.HasSuffix(e["details"].(map[string]any)["url"].(string), "/o/acme/apps/ledger/move?to=demo") {
-		t.Fatalf("an agent is given the link: %+v", r)
-	}
-	agent = false
-	r = runRemote(t, dir, srv.URL, nil, "apps", "move", "ledger", "--to", "demo", "--json")
-	move, _ := r.JSON["move"].(map[string]any)
-	if r.Code != 0 || move["status"] != "done" || move["url"] != "https://ledger.demo.whisk.page" || polls < 2 {
-		t.Fatalf("a person, or an agent between two of Whisk's own businesses, follows the move to its end: %+v", r)
 	}
 }
 

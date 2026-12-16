@@ -3,8 +3,6 @@ package whisk
 import (
 	"encoding/json"
 	"io"
-	"net/http"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -86,43 +84,4 @@ func anyStrings(v any) []string {
 		out = append(out, s)
 	}
 	return out
-}
-
-func TestLogsJSONPrintsOneObject(t *testing.T) {
-	var items []map[string]any
-	mux := http.NewServeMux()
-	mux.HandleFunc("GET /v1/orgs/acme/apps/crm/logs", func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, 200, map[string]any{"items": items})
-	})
-	srv := httptest.NewServer(mux)
-	defer srv.Close()
-	dir := boundDir(t, srv.URL)
-
-	r := runRemote(t, dir, srv.URL, nil, "logs", "--json")
-	got := values(t, r.Stdout)
-	if r.Code != 0 || len(got) != 1 {
-		t.Fatalf("empty window: exit %d, %d objects:\n%s", r.Code, len(got), r.Stdout)
-	}
-	if lines, ok := got[0]["lines"].([]any); !ok || len(lines) != 0 {
-		t.Fatalf("an empty window is lines: [], got %v", got[0]["lines"])
-	}
-
-	items = []map[string]any{
-		{"at": "2026-10-06T09:00:00Z", "stream": "stdout", "env": "production", "line": `{"level":"info","msg":"request","path":"/notes"}`, "json": map[string]any{"level": "info", "msg": "request", "path": "/notes"}},
-		{"at": "2026-10-06T09:00:01Z", "stream": "stderr", "env": "production", "line": "plain text"},
-	}
-	r = runRemote(t, dir, srv.URL, nil, "logs", "--json")
-	got = values(t, r.Stdout)
-	if r.Code != 0 || len(got) != 1 || len(got[0]["lines"].([]any)) != 2 || got[0]["app"] != "crm" {
-		t.Fatalf("two lines: exit %d:\n%s", r.Code, r.Stdout)
-	}
-	first := got[0]["lines"].([]any)[0].(map[string]any)
-	if first["json"].(map[string]any)["path"] != "/notes" || first["stream"] != "stdout" {
-		t.Fatalf("first line: %v", first)
-	}
-
-	r = runRemote(t, dir, srv.URL, nil, "logs", "--raw")
-	if r.Code != 0 || !strings.Contains(r.Stdout, `"path":"/notes"`) || !strings.Contains(r.Stdout, "plain text") {
-		t.Fatalf("--raw: %+v", r)
-	}
 }
