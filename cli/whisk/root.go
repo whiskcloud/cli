@@ -79,7 +79,7 @@ func (s *session) program() string {
 }
 
 func Run(ctx context.Context, args []string, env Env) int {
-	return runProgram(ctx, args, env, "whisk", newRoot)
+	return runProgram(ctx, args, env, "whisk", withElsewhere(newRoot))
 }
 
 func runProgram(ctx context.Context, args []string, env Env, name string, build func(*session) *cobra.Command) int {

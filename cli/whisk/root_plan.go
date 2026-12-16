@@ -1,6 +1,7 @@
 package whisk
 
 import (
+	"cmp"
 	"fmt"
 	"strings"
 
@@ -82,7 +83,7 @@ func inputFault(err error, version string, u usageFacts) error {
 	msg := err.Error()
 	first := firstLine(msg)
 	unknown := strings.HasPrefix(msg, "unknown command") || strings.HasPrefix(msg, "unknown flag") || strings.HasPrefix(msg, "unknown shorthand flag")
-	hint := lo.Ternary(u.Has, flagHint(u.Path, unknownFlag(first)), "")
+	hint := cmp.Or(lo.Ternary(u.Has, flagHint(u.Path, unknownFlag(first)), ""), elsewhereOf(err))
 	switch {
 	case u.Has && u.Kind == apitypes.MissArgs:
 		return output.New("CLI_ERROR", u.Path+" "+strings.TrimSpace(first)+".",
