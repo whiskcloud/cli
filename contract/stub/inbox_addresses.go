@@ -5,6 +5,8 @@ import (
 	"errors"
 	"io"
 	"net/http"
+
+	"github.com/whisk-run/contract/inbound"
 	"time"
 
 	werrors "github.com/whisk-run/contract/errors"
@@ -30,8 +32,10 @@ func (a *api) inboxAddresses(w http.ResponseWriter, r *http.Request, rest string
 
 func (a *api) proxyAddresses(w http.ResponseWriter, r *http.Request, _ string) { a.proxyInngest(w, r) }
 
-func (a *api) listAddresses(w http.ResponseWriter, _ *http.Request, _ string) {
-	writeJSON(w, 200, map[string]any{"addresses": a.stub.store.addressList()})
+func (a *api) listAddresses(w http.ResponseWriter, r *http.Request, _ string) {
+	q := r.URL.Query()
+	list, next := addressPage(a.stub.store.addressList(), q.Get("name"), q.Get("cursor"), inbound.AddressPage)
+	writeJSON(w, 200, map[string]any{"addresses": list, "next_cursor": next})
 }
 
 func (a *api) addAddress(w http.ResponseWriter, r *http.Request, _ string) {

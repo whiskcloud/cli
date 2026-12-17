@@ -7155,6 +7155,9 @@
             "$ref": "#/$defs/apitypes.InboxAddress"
           },
           "type": "array"
+        },
+        "next_cursor": {
+          "type": "string"
         }
       },
       "required": [
@@ -14639,6 +14642,17 @@
     "GET /v1/orgs/{org}/apps/{app}/inbox/addresses": {
       "answer": {
         "$ref": "#/$defs/apitypes.InboxAddresses"
+      },
+      "query": {
+        "cursor": {
+          "type": "string"
+        },
+        "limit": {
+          "type": "integer"
+        },
+        "name": {
+          "type": "string"
+        }
       }
     },
     "GET /v1/orgs/{org}/apps/{app}/logs": {

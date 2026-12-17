@@ -8,7 +8,8 @@ import (
 const (
 	MaxNameLength  = 40
 	MaxLabelLength = 100
-	MaxNames       = 500
+	MaxNames       = 100_000
+	AddressPage    = 500
 )
 
 type Named struct {

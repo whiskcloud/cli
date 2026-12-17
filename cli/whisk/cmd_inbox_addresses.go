@@ -12,7 +12,7 @@ func inboxAddressesCommand(run func(*cobra.Command, []string) error) *cobra.Comm
 	return &cobra.Command{
 		Use:   "addresses",
 		Short: "Named addresses the app receives at, such as one per customer",
-		Long: `Lists the app's named addresses. Each name reaches the app as <name>.<app>.<business> at
+		Long: `Lists the app's named addresses, a page at a time (--cursor for the next, --name for one). Each name reaches the app as <name>.<app>.<business> at
 Whisk's receiving domain and as <name>@ each of the business's verified receiving domains, and
 each delivery carries the name and label it came to. Once an app has a name, its own domains take
 mail only for its names. The app's code creates them itself with its service token, through the
@@ -49,4 +49,11 @@ func inboxAddressesText(list []apitypes.InboxAddress) string {
 		lines = append(lines, a.Name+"  "+a.Label+"  ("+a.ID+")\n  "+strings.Join(a.Addresses, "\n  "))
 	}
 	return strings.Join(lines, "\n") + "\n"
+}
+
+func nextAddressesText(next string) string {
+	if next == "" {
+		return ""
+	}
+	return "More: whisk inbox addresses --cursor " + next + "\n"
 }

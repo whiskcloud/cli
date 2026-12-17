@@ -16,5 +16,6 @@ type InboxAddressRequest struct {
 }
 
 type InboxAddresses struct {
-	Addresses []InboxAddress `json:"addresses"`
+	Addresses  []InboxAddress `json:"addresses"`
+	NextCursor string         `json:"next_cursor,omitempty"`
 }

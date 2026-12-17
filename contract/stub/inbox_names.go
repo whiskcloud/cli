@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"slices"
 	"strconv"
+	"strings"
 	"time"
 
 	werrors "github.com/whisk-run/contract/errors"
@@ -109,4 +110,17 @@ func requestedAddress(body []byte) (addressRequest, error) {
 		return req, stubError{400, werrors.New("INVALID_REQUEST", "The body is not JSON.", `Send {"name": "northside", "label": "Northside agency"}.`, nil)}
 	}
 	return req, nil
+}
+
+func addressPage(list []stubAddress, name, cursor string, limit int) ([]stubAddress, string) {
+	var kept []stubAddress
+	for _, a := range slices.SortedFunc(slices.Values(list), func(a, b stubAddress) int { return strings.Compare(a.Name, b.Name) }) {
+		if a.Name == name || (name == "" && a.Name > cursor) {
+			kept = append(kept, a)
+		}
+	}
+	if len(kept) <= limit {
+		return kept, ""
+	}
+	return kept[:limit], kept[limit-1].Name
 }

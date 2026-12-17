@@ -48,9 +48,10 @@ and `{"name": "northside", "label": "Northside agency"}`. It answers the address
 and `northside@` each verified domain of the business's own. Keep the `id` with the record and show
 the person the address to give out. Each delivery to it carries `"name": "northside"` and
 `"label": "Northside agency"`, so the handler files the message under the right record. `GET` lists
-them; `DELETE .../inbox/addresses/<id>` stops one. A name is lower-case letters, digits and
+them 500 at a time (pass its `next_cursor` back as `?cursor=` for the next page), and `GET ?name=northside`
+answers just that one; `DELETE .../inbox/addresses/<id>` stops one. A name is lower-case letters, digits and
 hyphens, at most 40 characters and unique in the app (`INBOX_ADDRESS_TAKEN`), and an app has at
-most 500. Once an app has a name, its own domains take mail only for its names, so a domain stops
+most 100,000. Once an app has a name, its own domains take mail only for its names, so a domain stops
 collecting mail to addresses nobody gave out. `whisk inbox addresses` (and `add`, `remove`) does the
 same from the CLI, and `whisk dev` answers these routes too.
 

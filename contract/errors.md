@@ -2380,13 +2380,13 @@ Fix: List the app's addresses and use the one it has, or pick another name.
 
 Status: 409 · Surface: api, cli, stub
 
-When: an address was created for an app that already has 500.
+When: an address was created for an app that already has 100000.
 
 Fix: Remove addresses the app no longer uses, or tell one address's mail apart by its tag
 (`name+tag@…`).
 
 ```json
-{"error":{"code":"INBOX_ADDRESS_LIMIT","message":"An app has at most 500 addresses.","fix":"Remove addresses the app no longer uses, or tell one address's mail apart by its tag (name+tag@…).","docs":"https://skill.whisk.run/errors/INBOX_ADDRESS_LIMIT","details":{"limit":500}}}
+{"error":{"code":"INBOX_ADDRESS_LIMIT","message":"An app has at most 100000 addresses.","fix":"Remove addresses the app no longer uses, or tell one address's mail apart by its tag (name+tag@…).","docs":"https://skill.whisk.run/errors/INBOX_ADDRESS_LIMIT","details":{"limit":100000}}}
 ```
 
 ## INBOX_UNAVAILABLE

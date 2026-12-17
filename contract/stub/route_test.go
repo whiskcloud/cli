@@ -57,6 +57,21 @@ func TestAddressRules(t *testing.T) {
 			t.Errorf("%s = %s", method, got)
 		}
 	}
+	three := []stubAddress{{Name: "c"}, {Name: "a"}, {Name: "b"}}
+	names := func(l []stubAddress) string {
+		out := ""
+		for _, a := range l {
+			out += a.Name
+		}
+		return out
+	}
+	for _, c := range []struct{ name, cursor, want, next string }{
+		{"", "", "ab", "b"}, {"", "b", "c", ""}, {"b", "", "b", ""}, {"z", "", "", ""},
+	} {
+		if got, next := addressPage(three, c.name, c.cursor, 2); names(got) != c.want || next != c.next {
+			t.Errorf("addressPage(%q, %q) = %s %q, want %s %q", c.name, c.cursor, names(got), next, c.want, c.next)
+		}
+	}
 	if addressAction("DELETE", "/1") != "remove" || addressAction("DELETE", "") != "unknown" {
 		t.Error("a removal needs an id")
 	}

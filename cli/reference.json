@@ -1389,7 +1389,17 @@
    },
    {
     "usage": "whisk inbox addresses",
-    "short": "Named addresses the app receives at, such as one per customer"
+    "short": "Named addresses the app receives at, such as one per customer",
+    "flags": [
+     {
+      "name": "--cursor string",
+      "usage": "show the page after this one, from the last list's next cursor"
+     },
+     {
+      "name": "--name string",
+      "usage": "show only the address with this name"
+     }
+    ]
    },
    {
     "usage": "whisk inbox addresses add \u003cname\u003e",
