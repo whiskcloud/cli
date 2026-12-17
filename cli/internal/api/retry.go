@@ -8,6 +8,9 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/samber/lo"
+	"github.com/whisk-run/contract/retry"
 )
 
 const (
@@ -27,15 +30,18 @@ func transientStatus(status int) bool {
 	return false
 }
 
-func retryWait(attempt int, safe bool, status int, retryAfter string, jitter float64, now time.Time) (time.Duration, bool) {
+func retryWaitFor(attempt int, safe bool, status int, asked time.Duration, given bool, jitter float64) (time.Duration, bool) {
 	if !safe || attempt > maxRetries || (status != 0 && !transientStatus(status)) {
 		return 0, false
 	}
-	if d, ok := parseRetryAfter(retryAfter, now); ok {
-		return min(d, maxRetryAfter), true
+	if given {
+		return min(asked, maxRetryAfter), true
 	}
-	base := retryBase << (attempt - 1)
-	return time.Duration(float64(base) * (0.75 + 0.5*jitter)), true
+	return spread(retry.Delay(retry.Curve{First: retryBase, Most: maxRetryAfter}, attempt), jitter), true
+}
+
+func spread(base time.Duration, jitter float64) time.Duration {
+	return time.Duration(float64(base) * (0.75 + 0.5*jitter))
 }
 
 func parseRetryAfter(v string, now time.Time) (time.Duration, bool) {
@@ -55,7 +61,7 @@ func parseRetryAfter(v string, now time.Time) (time.Duration, bool) {
 	return 0, false
 }
 
-func streamStep(failures int, gotData bool, err error, jitter float64) (next int, wait time.Duration, again bool) {
+func streamStep(failures int, gotData bool, err error, jitter float64) (int, time.Duration, bool) {
 	var e *Error
 	if errors.As(err, &e) && !transientStatus(e.Status) {
 		return failures, 0, false
@@ -64,15 +70,11 @@ func streamStep(failures int, gotData bool, err error, jitter float64) (next int
 	if err != nil && e == nil && !errors.As(err, &u) {
 		return failures, 0, false
 	}
-	if gotData {
-		failures = 0
-	}
-	next = failures + 1
+	next := lo.Ternary(gotData, 0, failures) + 1
 	if next >= streamFailures {
 		return next, 0, false
 	}
-	base := min(retryBase<<(next-1), streamMaxWait)
-	return next, time.Duration(float64(base) * (0.75 + 0.5*jitter)), true
+	return next, spread(retry.Delay(retry.Curve{First: retryBase, Most: streamMaxWait}, next), jitter), true
 }
 
 var errStreamIdle = errors.New("the stream sent nothing for too long")

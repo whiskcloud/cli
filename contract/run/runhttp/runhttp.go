@@ -7,6 +7,8 @@ import (
 	"net/http"
 	"syscall"
 	"time"
+
+	"github.com/whisk-run/contract/retry"
 )
 
 var fallback = &http.Transport{
@@ -56,8 +58,7 @@ func StreamClientWith(firstByte time.Duration, t *http.Transport) *http.Client {
 func Transport() *http.Transport { return base() }
 
 func RetryStatus(code int) bool {
-	return code == http.StatusTooManyRequests || code == http.StatusBadGateway ||
-		code == http.StatusServiceUnavailable || code == http.StatusGatewayTimeout
+	return retry.Unreached(code)
 }
 
 var SocketWaits = []time.Duration{100 * time.Millisecond, 200 * time.Millisecond, 400 * time.Millisecond, 500 * time.Millisecond}

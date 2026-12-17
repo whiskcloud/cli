@@ -7,6 +7,8 @@ import (
 	"math"
 	"slices"
 	"time"
+
+	"github.com/whisk-run/contract/retry"
 )
 
 func reported(err, cause error) error {
@@ -46,6 +48,5 @@ func Backoff(failures int) time.Duration {
 	if failures < 1 {
 		return 0
 	}
-	d := time.Second << min(failures-1, 6)
-	return min(d, time.Minute)
+	return retry.Delay(retry.Curve{First: time.Second, Most: time.Minute}, failures)
 }

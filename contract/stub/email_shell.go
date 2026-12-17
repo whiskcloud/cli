@@ -13,6 +13,7 @@ import (
 	werrors "github.com/whisk-run/contract/errors"
 	"github.com/whisk-run/contract/mailattach"
 	"github.com/whisk-run/contract/run/runhttp"
+	"github.com/whisk-run/contract/sigv4"
 )
 
 func (a *api) sendEmail(w http.ResponseWriter, r *http.Request) {
@@ -125,4 +126,14 @@ func (a *api) emailSend(w http.ResponseWriter, r *http.Request, id string) {
 		return
 	}
 	writeJSON(w, 200, answer)
+}
+
+func signV4(req *http.Request, accessKey, secretKey, region string, now time.Time) {
+	amz := sigv4.Stamp(now)
+	req.Header.Set("X-Amz-Date", amz)
+	req.Header.Set("X-Amz-Content-Sha256", sigv4.Unsigned)
+	req.Header.Set("Authorization", sigv4.Authorization(accessKey, secretKey, sigv4.ScopeAt(amz, region, "s3"), amz, sigv4.Request{
+		Method: req.Method, Path: req.URL.EscapedPath(), Payload: sigv4.Unsigned,
+		Headers: map[string]string{"host": req.URL.Host, "x-amz-content-sha256": sigv4.Unsigned, "x-amz-date": amz},
+	}))
 }

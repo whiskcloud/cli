@@ -196,7 +196,7 @@ func TestFileContentAndSigning(t *testing.T) {
 	if filesUnless(files, nil) == nil || filesUnless(files, &mailattach.Problem{}) != nil {
 		t.Error("a problem drops the files")
 	}
-	if s3Escape("october 2026.pdf") != "october%202026.pdf" || s3Escape("a-b_c.d~e") != "a-b_c.d~e" || escapeKey("notes/a b/c") != "notes/a%20b/c" {
+	if escapeKey("october 2026.pdf") != "october%202026.pdf" || escapeKey("a-b_c.d~e") != "a-b_c.d~e" || escapeKey("notes/a b/c") != "notes/a%20b/c" {
 		t.Error("keys are escaped the way S3 wants")
 	}
 	req, _ := http.NewRequest(http.MethodGet, "http://s3.test/whisk/k", nil)

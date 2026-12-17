@@ -2,7 +2,6 @@ package stub
 
 import (
 	"cmp"
-	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -16,6 +15,7 @@ import (
 	"github.com/whisk-run/contract/apitypes"
 	werrors "github.com/whisk-run/contract/errors"
 	"github.com/whisk-run/contract/mailattach"
+	"github.com/whisk-run/contract/sigv4"
 )
 
 type sentMail struct {
@@ -249,44 +249,5 @@ func orDefault(v, d string) string {
 }
 
 func escapeKey(key string) string {
-	parts := strings.Split(key, "/")
-	for i, p := range parts {
-		parts[i] = s3Escape(p)
-	}
-	return strings.Join(parts, "/")
-}
-
-func s3Escape(s string) string {
-	var b strings.Builder
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		if (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '~' {
-			b.WriteByte(c)
-		} else {
-			fmt.Fprintf(&b, "%%%02X", c)
-		}
-	}
-	return b.String()
-}
-
-func signV4(req *http.Request, accessKey, secretKey, region string, now time.Time) {
-	const payload = "UNSIGNED-PAYLOAD"
-	amzDate, day := now.Format("20060102T150405Z"), now.Format("20060102")
-	req.Header.Set("X-Amz-Date", amzDate)
-	req.Header.Set("X-Amz-Content-Sha256", payload)
-	host := req.URL.Host
-	canonical := strings.Join([]string{req.Method, req.URL.EscapedPath(), "",
-		"host:" + host, "x-amz-content-sha256:" + payload, "x-amz-date:" + amzDate, "",
-		"host;x-amz-content-sha256;x-amz-date", payload}, "\n")
-	scope := day + "/" + region + "/s3/aws4_request"
-	sum := sha256.Sum256([]byte(canonical))
-	toSign := "AWS4-HMAC-SHA256\n" + amzDate + "\n" + scope + "\n" + hex.EncodeToString(sum[:])
-	hm := func(key []byte, msg string) []byte {
-		m := hmac.New(sha256.New, key)
-		m.Write([]byte(msg))
-		return m.Sum(nil)
-	}
-	k := hm(hm(hm(hm([]byte("AWS4"+secretKey), day), region), "s3"), "aws4_request")
-	req.Header.Set("Authorization", "AWS4-HMAC-SHA256 Credential="+accessKey+"/"+scope+
-		", SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature="+hex.EncodeToString(hm(k, toSign)))
+	return sigv4.Escape(key, true)
 }
