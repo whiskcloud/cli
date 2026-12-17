@@ -68,7 +68,7 @@ Check: name in whisk.yaml differs from the app slug in .whisk/app.json.
 Fix: Set name to the slug in .whisk/app.json, or run whisk use <org>/<app> to rebind the directory.
 Safe fix: no
 
-Details: skipped when `.whisk/app.json` does not exist yet, because `whisk init` writes both.
+Details: skipped when `.whisk/app.json` does not exist yet, because the first `whisk deploy` writes it from whisk.yaml.
 A name the platform takes for the app also passes when the platform can be asked: a slug the app
 had before it was renamed, and, for an app made from one of Whisk's products as the business's own
 code, the name the product's releases carry.
@@ -207,7 +207,7 @@ Safe fix: no
 Details: the pooled connection hands each transaction whatever server connection is free, so
 state set on one is gone, or on someone else's, by the next statement. Matched in server code
 other than what runs on a connection that keeps it: migrations (a path containing `migrat`, or
-`alembic/`), and, when a Promoted app's worker says `database: direct` (CONTRACT.md §3.2), a path
+`alembic/`), and, when a Promoted app's worker says `database: direct`, a path
 containing `worker`, `job` or `queue` or a file that worker's command names (`src/listen.ts`
 for `node dist/listen.js`). Matched: a string starting with `LISTEN `; `pg_advisory_lock(`,
 `pg_try_advisory_lock(` and their `_shared` forms; and a string starting with `SET` (or `SET
@@ -404,7 +404,7 @@ Fix: Move the package to the fixed version or newer in the lockfile (an image pa
 Safe fix: no
 
 Details: known only when the directory is bound to an app on a plan with package scanning
-(`GET /apps/:app/packages`, CONTROL-PLANE.md §6.28). Doctor sends the local lockfiles to `POST
+(`GET /apps/:app/packages`). Doctor sends the local lockfiles to `POST
 /apps/:app/packages/check`, so lockfile findings are about the files as they are now, before any
 deploy, and the list shrinks as the agent updates them. When that check cannot be made, the
 lockfile findings come from the app's newest scan instead, each left out once the local lockfile
@@ -748,7 +748,7 @@ that together match every path (`"/**/**"`; `"/"`, `"/*"` and `"/*/**"`). A patt
 literal in a segment (`"/blog/**"`, `"/a*"`) never counts, since it matches only some names.
 The app asks for a password when W090 would find a password field: the same files and patterns.
 The edge then lets every request through and the app's own login decides who gets in, which
-only a Promoted app may do (CONTROL-PLANE.md §6.15, "Promoted apps"). A website whose every page is
+only a Promoted app may do. A website whose every page is
 public asks for no password and is not reported. The app is not blocked: it deploys and serves,
 and every deploy of it carries the same warning as `OWN_SIGNIN_NOT_PROMOTED`, until it is a
 Promoted app or stops. Reported at the `routes.public` entry that makes every route public, or
@@ -764,8 +764,7 @@ Fix: Fix the line named, or remove the rule that duplicates another or sends a r
 Safe fix: no
 
 Details: `whisk.yaml`'s own `redirects` are checked with the manifest (W002); this rule reads the
-file `redirects_file` names and checks its rules together with them, as the push does
-(CONTRACT.md §3.1). One finding per problem, at the file's line where there is one.
+file `redirects_file` names and checks its rules together with them, as the push does. One finding per problem, at the file's line where there is one.
 
 ## W111
 
@@ -788,7 +787,7 @@ Safe fix: no
 
 Details: known only when the directory is bound to an app, because the callers come from
 `/apps/:app/validate` (`calls.unlisted`). Those calls work for this platform release through the
-call bridge (CONTROL-PLANE.md §4.4) and stop when it ends. The message names the callers and the
+call bridge and stop when it ends. The message names the callers and the
 line, `accepted_callers: [shop, website]`. A production deploy carries the same as
 `ACCEPTED_CALLERS_MISSING`. Not reported once whisk.yaml declares `accepted_callers`, even an
 empty list.
@@ -894,8 +893,8 @@ Fix: Set the field in whisk.yaml to what the owner chose, which doctor names, so
 Safe fix: no
 
 Details: known only when the directory is bound to an app (`listing.shown` and `listing.owned`
-from `/apps/:app/validate`). What an owner set stays on the home whatever whisk.yaml says
-(CONTRACT.md §3.4); one finding per field, at its line.
+from `/apps/:app/validate`). What an owner set stays on the home whatever whisk.yaml says;
+one finding per field, at its line.
 
 ## W170
 
@@ -905,7 +904,7 @@ Fix: Run whisk changes draft <name> --asked "<what the business asked for, in it
 Safe fix: no
 
 Details: a fork is a checkout whose remote `whisk` carries the branch `upstream`, its product's
-release line, as `whisk clone` leaves one (FORKS.md §9). The release its code holds is the newest
+release line, as `whisk clone` leaves one. The release its code holds is the newest
 its branch has merged, and everything that differs from it counts: a file added, changed or
 deleted, committed or not, never what git ignores, the records themselves or `.whisk/`. A record
 names a file, or a folder ending `/` for everything in it. `whisk changes` lists the records and the

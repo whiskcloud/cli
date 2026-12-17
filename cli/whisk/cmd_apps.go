@@ -28,21 +28,22 @@ import (
 func initCommand(run func(*cobra.Command, []string) error) *cobra.Command {
 	return &cobra.Command{
 		Use:   "init",
-		Short: "Write whisk.yaml for this directory (or copy a template into an empty one) and create the app",
+		Short: "Write whisk.yaml for this directory, or copy a template into an empty one",
 		Long: `Detects the stack (package.json, pyproject.toml, go.mod, Dockerfile), writes a commented
 whisk.yaml, adds .whisk/dev/ and .env* to .gitignore and, when --template is given into an empty
 directory, copies the template. An app moving from another host keeps what its Procfile, app.json,
 render.yaml, railway.json, railway.toml or fly.toml says: migrate step, workers, health path,
-Dockerfile, secret names and settings, with what is left to do listed in whisk.yaml. It then creates the app on the platform and binds the directory,
-unless --no-create. Safe to run again: existing files are kept.`,
+Dockerfile, secret names and settings, with what is left to do listed in whisk.yaml. It only
+writes files: the first whisk deploy creates the app on the platform and binds the directory, and
+--create does that now. Safe to run again: existing files are kept.`,
 		Args: cobra.NoArgs,
 		RunE: run,
 	}
 }
 
 type initFlags struct {
-	template, name       string
-	noTemplate, noCreate bool
+	template, name     string
+	noTemplate, create bool
 }
 
 type initAction int
@@ -139,8 +140,8 @@ func wroteWithBinding(wrote []string) []string {
 	return slices.Concat(wrote, []string{config.BindingPath})
 }
 
-func shouldCreate(noCreate, bound bool) bool {
-	return !noCreate && !bound
+func shouldCreate(create, bound bool) bool {
+	return create && !bound
 }
 
 func wroteLine(wrote []string, slug string) string {
@@ -177,7 +178,7 @@ func initReport(wrote, kept []string, host hostfiles.Found, app *createdApp, bou
 	case bound:
 		lines = append(lines, fmt.Sprintf("Bound to %s/%s.", binding.Org, binding.App))
 	default:
-		lines = append(lines, "App not created (--no-create); run whisk apps create "+slug+" when ready.")
+		lines = append(lines, "No app on the platform yet: the first whisk deploy creates "+slug+".")
 	}
 	lines = append(lines, "Next: whisk doctor, then whisk deploy.")
 	return strings.Join(lo.Compact(lines), "\n") + "\n"

@@ -58,7 +58,7 @@ func planTarget(orgFlag, appFlag string, b config.Binding, bound bool, loadErr e
 	case loadErr != nil:
 		return targetPlan{Err: loadErr}
 	case !bound && appFlag == "":
-		return targetPlan{Err: output.New("INVALID_REQUEST", "This directory is not bound to an app.", "Run whisk use <org>/<app>, whisk init, or pass --org and --app.", nil)}
+		return targetPlan{Err: output.New("INVALID_REQUEST", "This directory is not bound to an app.", "Run whisk deploy in the folder with whisk.yaml to create the app (whisk init writes one), whisk use <org>/<app> for an app that exists, or pass --org and --app.", nil)}
 	case !bound:
 		return targetPlan{App: appFlag, AskOrg: true}
 	}

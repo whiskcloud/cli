@@ -353,7 +353,7 @@
    },
    {
     "usage": "whisk apps delete \u003capp\u003e [\u003capp\u003e...]",
-    "short": "Ask a person to delete one or more apps, with one link to confirm them all"
+    "short": "Delete apps you created that never had code pushed; ask a person for the rest"
    },
    {
     "usage": "whisk apps deleted",
@@ -1451,19 +1451,19 @@
  },
  {
   "name": "init",
-  "short": "Write whisk.yaml for this directory (or copy a template into an empty one) and create the app",
+  "short": "Write whisk.yaml for this directory, or copy a template into an empty one",
   "commands": [
    {
     "usage": "whisk init",
-    "short": "Write whisk.yaml for this directory (or copy a template into an empty one) and create the app",
+    "short": "Write whisk.yaml for this directory, or copy a template into an empty one",
     "flags": [
+     {
+      "name": "--create",
+      "usage": "also create the app on the platform now and bind this directory; whisk deploy does it otherwise"
+     },
      {
       "name": "--name string",
       "usage": "app slug (default: the directory name)"
-     },
-     {
-      "name": "--no-create",
-      "usage": "write files only; do not create the app on the platform"
      },
      {
       "name": "--no-template",

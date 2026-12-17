@@ -23,9 +23,10 @@ Do these in order, before writing any of their app:
 2. `whisk login --agent "<your name>"`. Show the person the link and code at once, while they
    are still watching, then run the `whisk login --resume` command it prints.
 3. In an empty folder named for the app (the name becomes its address):
-   `whisk init --template ts` (or `py`, `go`, `next`, `astro`). If it prints `FREE_APP_TAKEN`,
+   `whisk init --template ts` (or `py`, `go`, `next`, `astro`). It only writes files.
+4. `whisk deploy -m "Starter"`, about a minute; the first deploy creates the app. Give the
+   person the address it prints. If it prints `FREE_APP_TAKEN`,
    `PRIVATE_START_ENDED` or `PLAN_LIMIT_APPS`, tell the person before going further.
-4. `whisk deploy -m "Starter"`, about a minute, and give the person the address it prints.
 5. Build what they asked for on top of the starter, deploying each piece as it works. Read §2
    before writing code, and the sections below as the app needs them: sign-in §4, data §5,
    secrets §6, jobs §7, webhooks §8, files and email §9, failures §11.
@@ -180,8 +181,7 @@ whisk login --agent "<your name>"
                          (whisk login --resume <device_code>), which waits for approval.
                          The token works only from this computer: use it through whisk,
                          never copy it elsewhere
-whisk init --template ts|py|go|next|astro|shop writes whisk.yaml, .whisk/app.json, and
-                         the template; shop is a whole online shop (on Whisk's commerce engine) for a business selling
+whisk init --template ts|py|go|next|astro|shop writes whisk.yaml and the template; shop is a whole online shop (on Whisk's commerce engine) for a business selling
                          to the public, and runs only as a Promoted app
 whisk doctor             checks the repository; exit 3 means fix the listed problems
 whisk deploy -m "…"      commits, pushes, builds, migrates, health-checks, switches traffic
@@ -523,9 +523,9 @@ branch updates it. Each app may have one preview on the free app and three on a 
 preview:<branch>`. Previews sleep when idle and go a few days after their last push or visit.
 A preview runs no scheduled functions, workflows or events (`PREVIEW_NO_WORKFLOWS`); skip
 sending events when `WHISK_ENV` starts with `preview:`, and test functions with `whisk dev`.
-`whisk apps delete <app> [<app>...]` (or `<org>/<app>`) prints one link where a person deletes
-them all in one step; show it to them. A deleted app keeps its data for 7 days, and `whisk apps
-deleted` then `whisk apps restore <id>` bring it back stopped.
+`whisk apps delete <app>...` deletes an app your person made that never had a push, and
+prints a link for a person to delete the rest. `whisk apps restore <id>` brings one back within
+7 days, stopped.
 
 **Several people on one app.** Other people and their agents may be changing the same app while
 you work. Start from the latest code: in a copy made by `whisk clone`, run `git pull --rebase whisk

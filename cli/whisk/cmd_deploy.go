@@ -50,6 +50,7 @@ A note that does not fit is refused with CHANGE_NOTE_INVALID before anything is 
 points the remote "whisk" at the app's repository, pushes
 with the token as the credential (never written to .git/config), and streams the deploy's phases
 until it is live or failed. With --json every event is one JSON line, then one summary object.
+In a folder not bound to an app yet, it first creates the app whisk.yaml names and binds the folder.
 
 --build <id> deploys that build as it is, with no push and no doctor: any earlier build.`,
 		Args: cobra.NoArgs,
@@ -61,7 +62,7 @@ func deployRunner(opts deployOptions) func(*session, deployOptions) error {
 	if opts.Build != "" {
 		return runDeployBuild
 	}
-	return runDeploy
+	return runFirstDeploy
 }
 
 func runDeployBuild(s *session, opts deployOptions) error {

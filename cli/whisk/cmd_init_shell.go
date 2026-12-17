@@ -25,13 +25,15 @@ func initCmd(s *session) *cobra.Command {
 		template, _ := flags.GetString("template")
 		name, _ := flags.GetString("name")
 		noTemplate, _ := flags.GetBool("no-template")
-		noCreate, _ := flags.GetBool("no-create")
-		return s.runInit(initFlags{template: template, name: name, noTemplate: noTemplate, noCreate: noCreate})
+		create, _ := flags.GetBool("create")
+		return s.runInit(initFlags{template: template, name: name, noTemplate: noTemplate, create: create})
 	})
 	c.Flags().String("template", "", "copy a template into an empty directory: ts, py, go, next, astro, shop or site (the shop and site are downloaded)")
 	c.Flags().String("name", "", "app slug (default: the directory name)")
 	c.Flags().Bool("no-template", false, "never copy a template")
-	c.Flags().Bool("no-create", false, "write files only; do not create the app on the platform")
+	c.Flags().Bool("create", false, "also create the app on the platform now and bind this directory; whisk deploy does it otherwise")
+	c.Flags().Bool("no-create", false, "kept for older scripts; init creates nothing unless --create")
+	_ = c.Flags().MarkHidden("no-create")
 	return c
 }
 
@@ -137,7 +139,7 @@ func (s *session) createdInit(f initFlags, slug string, wrote, kept []string, ho
 	dir := s.env.Dir
 	result := initResult(slug, wrote, kept, host)
 	binding, bound, _ := config.LoadBinding(dir)
-	create := shouldCreate(f.noCreate, bound)
+	create := shouldCreate(f.create, bound)
 	if create {
 		return s.createAndBind(dir, slug, wrote, kept, host, result)
 	}

@@ -21,7 +21,7 @@ func appsWithFind(s *session) *cobra.Command {
 	}
 	apps.RemoveCommand(one)
 	apps.AddCommand(listEverywhereCmd(s, one), findCmd(s))
-	return apps
+	return appsWithDiscard(s, apps)
 }
 
 func listEverywhereCmd(s *session, one *cobra.Command) *cobra.Command {

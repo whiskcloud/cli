@@ -123,7 +123,7 @@ func TestInitFiles(t *testing.T) {
 	if got := wroteWithBinding([]string{"a"}); strings.Join(got, "|") != "a|"+config.BindingPath {
 		t.Errorf("%v", got)
 	}
-	if !shouldCreate(false, false) || shouldCreate(true, false) || shouldCreate(false, true) {
+	if shouldCreate(false, false) || !shouldCreate(true, false) || shouldCreate(true, true) {
 		t.Error("shouldCreate")
 	}
 	if wroteLine([]string{"a", "b"}, "crm") != "Wrote a, b for crm.\n" {
@@ -160,7 +160,7 @@ func TestInitResultAndReport(t *testing.T) {
 		{"written, not created", []string{"whisk.yaml", ".gitignore (.env*)"}, nil, hostfiles.Found{}, nil, false, ""},
 	} {
 		got := initReport(c.wrote, c.kept, c.host, c.app, c.bound, binding, "crm")
-		if !strings.HasPrefix(got, "Wrote whisk.yaml, .gitignore (.env*).\n") || !strings.HasSuffix(got, "App not created (--no-create); run whisk apps create crm when ready.\nNext: whisk doctor, then whisk deploy.\n") {
+		if !strings.HasPrefix(got, "Wrote whisk.yaml, .gitignore (.env*).\n") || !strings.HasSuffix(got, "No app on the platform yet: the first whisk deploy creates crm.\nNext: whisk doctor, then whisk deploy.\n") {
 			t.Errorf("%s: %q", c.name, got)
 		}
 	}

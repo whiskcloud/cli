@@ -15563,6 +15563,11 @@
         "$ref": "#/$defs/apitypes.Deploy"
       }
     },
+    "POST /v1/orgs/{org}/apps/{app}/discard": {
+      "answer": {
+        "type": "null"
+      }
+    },
     "POST /v1/orgs/{org}/apps/{app}/domains": {
       "answer": {
         "$ref": "#/$defs/apitypes.Domain"
