@@ -1,3 +1,5 @@
+//purity:shell
+
 package api
 
 import (
@@ -8,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"reflect"
 	"strings"
 	"time"
 
@@ -54,8 +57,11 @@ func (c *Client) SecretReads(ctx context.Context, org, name, app string, since t
 }
 
 func (c *Client) DeleteSecret(ctx context.Context, org, name, app string) error {
-	_, err := Send(ctx, c, endpoints.DeleteSecret, endpoints.DeleteSecretQuery{App: app}, org, name)
-	return err
+	_, asked, err := ask(ctx, c, endpoints.DeleteSecret, endpoints.DeleteSecretQuery{App: app}, org, name)
+	if err != nil {
+		return err
+	}
+	return askedError(asked)
 }
 
 type Domain = apitypes.Domain
@@ -100,10 +106,9 @@ func ask[In, Out any](ctx context.Context, c *Client, r endpoints.Route[In, Out]
 	if err != nil {
 		return out, nil, err
 	}
-	var body, dst any = in, &out
-	if _, none := body.(endpoints.None); none {
-		body = nil
-	}
+	t := reflect.TypeFor[In]()
+	path, body := sent(path, in, t == reflect.TypeFor[endpoints.None](), endpoints.Query(in), len(endpoints.QueryNames(t)) > 0)
+	var dst any = &out
 	if _, none := any(out).(endpoints.None); none {
 		dst = nil
 	}
