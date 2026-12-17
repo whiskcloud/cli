@@ -217,8 +217,8 @@ connection a person allowed in previews but cannot add or withdraw one. An app h
 `whisk connections call NAME [METHOD] PATH --query ... -H "Name: value"`, or `call_connection` from
 the Whisk connector. It makes only the calls the connection allows, as the app's live version would,
 under the same limits, and is in the business's audit log. `whisk connections show NAME` lists the
-calls it allows. A call that changes data needs the person's yes first. Developers, admins and
-owners can make them; members cannot.
+calls it allows, and any of them goes ahead at once. Developers, admins and owners can make them;
+members cannot.
 
 **AI models: a connection with a spend cap.** Every call to an AI model's API (OpenAI,
 Anthropic, Gemini, OpenRouter, Mistral, Groq, xAI, DeepSeek and the rest) goes through a
