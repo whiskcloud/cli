@@ -95,7 +95,7 @@ func cdnTrafficText(c api.CDN) string {
 func cdnNotice(c api.CDN) string {
 	switch {
 	case !c.Included:
-		return "The CDN is included on the Team and Business plans; an owner upgrades under billing in the dashboard."
+		return "The business's plan does not include the CDN; an owner chooses a plan under billing in the dashboard."
 	case !c.Available:
 		return "The CDN isn't set up on this platform yet. Visitors are served from Whisk's servers."
 	case !c.On && c.Status == "off":
@@ -137,7 +137,7 @@ func cdnCommand(run func(*cobra.Command, []string) error) *cobra.Command {
 	return &cobra.Command{
 		Use:     "cdn",
 		Aliases: []string{"cache"},
-		Short:   "Serve the app from near its visitors (Team and Business)",
+		Short:   "Serve the app from near its visitors",
 		Long: `The CDN answers the app's address and its custom domains from the location nearest each
 visitor. It helps public pages, websites and downloads; a signed-in tool gains little, since its
 pages are private and pass through uncached. A public page is cached only for as long as the

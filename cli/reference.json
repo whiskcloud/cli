@@ -503,11 +503,11 @@
  },
  {
   "name": "cdn",
-  "short": "Serve the app from near its visitors (Team and Business)",
+  "short": "Serve the app from near its visitors",
   "commands": [
    {
     "usage": "whisk cdn",
-    "short": "Serve the app from near its visitors (Team and Business)"
+    "short": "Serve the app from near its visitors"
    },
    {
     "usage": "whisk cdn off",
@@ -1953,11 +1953,11 @@
  },
  {
   "name": "scan",
-  "short": "Known vulnerabilities in the live app's packages and the versions that fix them (Business plan)",
+  "short": "Known vulnerabilities in the live app's packages and the versions that fix them",
   "commands": [
    {
     "usage": "whisk scan",
-    "short": "Known vulnerabilities in the live app's packages and the versions that fix them (Business plan)",
+    "short": "Known vulnerabilities in the live app's packages and the versions that fix them",
     "flags": [
      {
       "name": "--all",

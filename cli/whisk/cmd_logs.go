@@ -86,7 +86,7 @@ arrives. --raw is for a person: each JSON line as the object the app wrote.`,
 }
 
 func renderLogDestinations(loc *time.Location, list api.LogDestinations, page string) tabledText {
-	plan := lo.Ternary(!list.Included, fmt.Sprintf("Forwarding logs is on the Business plan. An owner changes the plan at %s.\n", strings.Replace(page, "/settings#logs", "/billing", 1)), "")
+	plan := lo.Ternary(!list.Included, fmt.Sprintf("The business's plan does not include forwarding logs. An owner changes the plan at %s.\n", strings.Replace(page, "/settings#logs", "/billing", 1)), "")
 	if len(list.Items) == 0 {
 		return tabledText{Before: plan + lo.Ternary(list.Included, fmt.Sprintf("Logs are not forwarded anywhere. An owner adds a destination at %s.\n", page), "")}
 	}

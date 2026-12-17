@@ -22,7 +22,7 @@ func doctorCommand(run func(*cobra.Command, []string) error) *cobra.Command {
 		Use:   "doctor",
 		Short: "Check the repository against the conventions before pushing",
 		Long: `Runs every rule from doctor-rules.md locally. When the directory is bound to an app and a token is
-available, the platform is asked what only it knows: plan limits and, on the Business plan, a
+available, the platform is asked what only it knows: plan limits and, on plans that include package scanning, a
 check of the local lockfiles before they are deployed and the live image's package findings.
 Exit 3 when any error remains.
 --fix applies the safe fixes and reports what changed.`,

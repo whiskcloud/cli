@@ -11,7 +11,7 @@ import (
 
 func TestRenderLogDestinations(t *testing.T) {
 	const page = "https://whisk.run/o/acme/settings#logs"
-	const plan = "Forwarding logs is on the Business plan. An owner changes the plan at https://whisk.run/o/acme/billing.\n"
+	const plan = "The business's plan does not include forwarding logs. An owner changes the plan at https://whisk.run/o/acme/billing.\n"
 	header := []string{"ID", "KIND", "WHERE", "STATUS", "LINES SENT", "LAST SENT", "LAST ERROR"}
 	failing := apitypes.LogDestination{ID: "ld1", Kind: "datadog", Where: "Datadog (datadoghq.eu)", Status: "failing", LinesSent: 1200,
 		LastSentAt: time.Date(2026, 10, 3, 9, 0, 0, 0, time.UTC), LastError: "answered 403 forbidden"}

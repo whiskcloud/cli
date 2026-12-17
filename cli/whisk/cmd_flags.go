@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/samber/lo"
 	"github.com/spf13/cobra"
 
 	"github.com/whisk-run/cli/internal/api"
@@ -15,37 +16,39 @@ import (
 	"github.com/whisk-run/contract/endpoints"
 )
 
-func flagsCmd(s *session) *cobra.Command {
-	list := func(cmd *cobra.Command, args []string) error {
-		client, org, app, err := s.appClient()
-		if err != nil {
-			return err
-		}
-		out, err := api.Call(s.ctx, client, endpoints.AppFlags, org, app)
-		if err != nil {
-			return wrap(err)
-		}
-		s.printer.Result(map[string]any{"org": org, "app": app, "flags": out.Items, "included": out.Included}, func(w io.Writer) {
-			printFlags(s, w, out)
-		})
-		return nil
-	}
-	flags := &cobra.Command{
+type flagSetOptions struct {
+	People   []string
+	Groups   []string
+	Team     bool
+	Percent  int
+	Previews bool
+}
+
+type flagPatch func(apitypes.AppFlagRequest) apitypes.AppFlagRequest
+
+func flagSetNames() []string {
+	return []string{"people", "groups", "team", "percent", "previews"}
+}
+
+func flagsCommand(list func(*cobra.Command, []string) error) *cobra.Command {
+	return &cobra.Command{
 		Use:   "flags",
 		Short: "The app's feature flags and who each is on for",
 		Long: `Lists the flags the app's whisk.yaml in force declares and who each is on for. Declare a flag
 under flags in whisk.yaml and read X-Whisk-Flags in the app; who it is on for changes here, on the
 app's Flags page, or through the API, with no deploy. Requests carry a change within 30 seconds.
-Flags are part of the Starter plan and up.`,
+Flags need a plan that includes them.`,
 		Args: cobra.NoArgs,
 		RunE: list,
 	}
-	flags.AddCommand(&cobra.Command{Use: "list", Short: "List the app's flags and who each is on for", Args: cobra.NoArgs, RunE: list})
+}
 
-	var people, groups []string
-	var team, previews bool
-	var percent int
-	set := &cobra.Command{
+func flagsListCommand(list func(*cobra.Command, []string) error) *cobra.Command {
+	return &cobra.Command{Use: "list", Short: "List the app's flags and who each is on for", Args: cobra.NoArgs, RunE: list}
+}
+
+func flagsSetCommand(run func(*cobra.Command, []string) error) *cobra.Command {
+	return &cobra.Command{
 		Use:   "set <name>",
 		Short: "Choose who a flag is on for; options left out keep what was set",
 		Long: `Sets who the flag is on for. Each option replaces what was set for it and leaves the rest:
@@ -60,56 +63,39 @@ Flags are part of the Starter plan and up.`,
 keeps their side as the percentage grows. whisk flags on turns a flag on for everyone and whisk
 flags off turns it off for everyone.`,
 		Args: cobra.ExactArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			changed := cmd.Flags().Changed
-			if !slices.ContainsFunc([]string{"people", "groups", "team", "percent", "previews"}, changed) {
-				return output.New("INVALID_REQUEST", "Say who the flag is on for.", "Pass --team, --people, --groups, --percent or --previews; whisk flags on "+args[0]+" turns it on for everyone.", nil)
-			}
-			return s.setFlag(args[0], func(in *apitypes.AppFlagRequest) {
-				if changed("people") {
-					in.People = splitFlagList(people)
-				}
-				if changed("groups") {
-					in.Groups = splitFlagList(groups)
-				}
-				if changed("team") {
-					in.Team = team
-				}
-				if changed("percent") {
-					in.Percent = percent
-				}
-				if changed("previews") {
-					in.Previews = previews
-				}
-			})
-		},
+		RunE: run,
 	}
-	set.Flags().StringSliceVar(&people, "people", nil, "emails, comma separated")
-	set.Flags().StringSliceVar(&groups, "groups", nil, "the business's group names, comma separated")
-	set.Flags().BoolVar(&team, "team", false, "everyone on the business's team (--team=false to stop)")
-	set.Flags().IntVar(&percent, "percent", 0, "a share of everyone else signed in, 0 to 100")
-	set.Flags().BoolVar(&previews, "previews", false, "on in every preview (--previews=false to stop)")
+}
 
-	on := &cobra.Command{
-		Use:   "on <name>",
-		Short: "Turn a flag on for everyone",
-		Args:  cobra.ExactArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			return s.setFlag(args[0], func(in *apitypes.AppFlagRequest) { in.Percent = 100 })
-		},
+func flagsOnCommand(run func(*cobra.Command, []string) error) *cobra.Command {
+	return &cobra.Command{Use: "on <name>", Short: "Turn a flag on for everyone", Args: cobra.ExactArgs(1), RunE: run}
+}
+
+func flagsOffCommand(run func(*cobra.Command, []string) error) *cobra.Command {
+	return &cobra.Command{Use: "off <name>", Short: "Turn a flag off for everyone, previews included", Args: cobra.ExactArgs(1), RunE: run}
+}
+
+func flagsOn(in apitypes.AppFlagRequest) apitypes.AppFlagRequest {
+	return apitypes.AppFlagRequest{People: in.People, Groups: in.Groups, Team: in.Team, Percent: 100, Previews: in.Previews}
+}
+
+func flagsOff(apitypes.AppFlagRequest) apitypes.AppFlagRequest {
+	return apitypes.AppFlagRequest{People: []string{}, Groups: []string{}}
+}
+
+func flagSetPatch(changed map[string]bool, o flagSetOptions, name string) (flagPatch, error) {
+	if !lo.SomeBy(flagSetNames(), func(n string) bool { return changed[n] }) {
+		return nil, output.New("INVALID_REQUEST", "Say who the flag is on for.", "Pass --team, --people, --groups, --percent or --previews; whisk flags on "+name+" turns it on for everyone.", nil)
 	}
-	off := &cobra.Command{
-		Use:   "off <name>",
-		Short: "Turn a flag off for everyone, previews included",
-		Args:  cobra.ExactArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			return s.setFlag(args[0], func(in *apitypes.AppFlagRequest) {
-				*in = apitypes.AppFlagRequest{People: []string{}, Groups: []string{}}
-			})
-		},
-	}
-	flags.AddCommand(set, on, off)
-	return flags
+	return func(in apitypes.AppFlagRequest) apitypes.AppFlagRequest {
+		return apitypes.AppFlagRequest{
+			People:   lo.Ternary(changed["people"], splitFlagList(o.People), in.People),
+			Groups:   lo.Ternary(changed["groups"], splitFlagList(o.Groups), in.Groups),
+			Team:     lo.Ternary(changed["team"], o.Team, in.Team),
+			Percent:  lo.Ternary(changed["percent"], o.Percent, in.Percent),
+			Previews: lo.Ternary(changed["previews"], o.Previews, in.Previews),
+		}
+	}, nil
 }
 
 func (s *session) setFlag(name string, change func(*apitypes.AppFlagRequest)) error {
@@ -204,6 +190,6 @@ func printFlags(s *session, w io.Writer, out apitypes.AppFlagList) {
 	}
 	s.printer.Table(w, []string{"NAME", "KIND", "ON FOR", "REMOVE BY"}, rows)
 	if !out.Included {
-		fmt.Fprintln(w, "The business's plan does not include flags, so every flag is off. Move to Starter or above with whisk billing.")
+		fmt.Fprintln(w, "The business's plan does not include flags, so every flag is off. An owner can choose a plan that includes them with whisk billing.")
 	}
 }

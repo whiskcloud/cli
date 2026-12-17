@@ -18,7 +18,7 @@ func logForwardingCmd(s *session) *cobra.Command {
 		Short: "Where the org's logs are also sent, and how sending is going",
 		Long: `Lists the org's own log services that every line of every app is also sent to (any HTTPS
 endpoint, Datadog or an OpenTelemetry collector), with how sending is going. An owner adds and
-removes them in the dashboard; it is on the Business plan.`,
+removes them in the dashboard, on plans that include log forwarding.`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			client, org, err := s.orgClient()

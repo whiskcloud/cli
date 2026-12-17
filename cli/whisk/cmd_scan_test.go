@@ -92,7 +92,7 @@ func TestRenderPackages(t *testing.T) {
 		pk   api.Packages
 		want []tabledText
 	}{
-		{"not on the plan", api.Packages{}, []tabledText{{Before: "Package scanning is included in the Business plan.\n"}}},
+		{"not on the plan", api.Packages{}, []tabledText{{Before: "The business's plan does not include package scanning.\n"}}},
 		{"no check yet", api.Packages{Included: true}, []tabledText{{Before: "No check of crm has finished yet. It runs after each production deploy and daily.\n"}}},
 		{"no check yet, one pending", api.Packages{Included: true, Pending: &api.PackageScan{ID: "s9", Status: "running"}},
 			[]tabledText{{Before: "A check is running (s9).\nNo check of crm has finished yet. It runs after each production deploy and daily.\n"}}},

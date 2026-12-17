@@ -47,8 +47,8 @@ func TestScanAllView(t *testing.T) {
 
 func TestPrintScanAll(t *testing.T) {
 	var out strings.Builder
-	printScanAll(output.Printer{}, &out, scanAllView(elsewhere()))
-	for _, want := range []string{"acme/crm", "acme/shop", "lodash", "4.17.21", "next", "14.2.25", "Upgrade each package to its FIXED IN version", "1 other app checked has nothing to fix now", "Business plan: delta"} {
+	printScanAll(output.Printer{}, &out, scanAllView(elsewhere()), time.UTC)
+	for _, want := range []string{"acme/crm", "acme/shop", "lodash", "4.17.21", "next", "14.2.25", "Upgrade each package to its FIXED IN version", "1 other app checked has nothing to fix now", "does not include package scanning: delta"} {
 		if !strings.Contains(out.String(), want) {
 			t.Errorf("lacks %q:\n%s", want, out.String())
 		}
@@ -65,7 +65,7 @@ func TestPrintScanAll(t *testing.T) {
 		{"several clean beside findings", scanAllResult{Apps: scanAllView(elsewhere()).Apps, Clean: 2}, "2 other apps checked have nothing to fix now.", ""},
 	} {
 		var b strings.Builder
-		printScanAll(output.Printer{}, &b, c.view)
+		printScanAll(output.Printer{}, &b, c.view, time.UTC)
 		if !strings.Contains(b.String(), c.want) || (c.not != "" && strings.Contains(b.String(), c.not)) {
 			t.Errorf("%s:\n%s", c.name, b.String())
 		}

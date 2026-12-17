@@ -18,7 +18,7 @@ type scanFlags struct{ now, all, fix bool }
 
 var scanEvery = 3 * time.Second
 
-const scanNotIncluded = "Package scanning is included in the Business plan."
+const scanNotIncluded = "The business's plan does not include package scanning."
 
 func scanFlagsRefusal(f scanFlags) *output.Error {
 	switch {

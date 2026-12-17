@@ -33,7 +33,7 @@ func TestCDNBlocks(t *testing.T) {
 	}{
 		{"not included", api.CDN{Status: "off"}, "", []string{
 			"CDN for crm: off: visitors are served from Whisk's servers",
-			"The CDN is included on the Team and Business plans; an owner upgrades under billing in the dashboard.",
+			"The business's plan does not include the CDN; an owner chooses a plan under billing in the dashboard.",
 			"Traffic this month: 0 bytes for this app, 0 bytes for the business."}, nil},
 		{"not available", api.CDN{Included: true, Status: "off"}, "", []string{
 			"CDN for crm: off: visitors are served from Whisk's servers",

@@ -29,7 +29,7 @@ func withScanFlags(c *cobra.Command) *cobra.Command {
 func scanCmd(s *session) *cobra.Command {
 	return withScanFlags(&cobra.Command{
 		Use:   "scan",
-		Short: "Known vulnerabilities in the live app's packages and the versions that fix them (Business plan)",
+		Short: "Known vulnerabilities in the live app's packages and the versions that fix them",
 		Args:  cobra.NoArgs,
 		RunE:  func(cmd *cobra.Command, args []string) error { return s.scan(scanFlagsOf(cmd.Flags())) },
 	})
@@ -110,4 +110,23 @@ func pollScan(ctx context.Context, client *api.Client, org, app, id string, ever
 	case <-time.After(every):
 		return pollScan(ctx, client, org, app, id, every)
 	}
+}
+
+func scanAll(s *session) error {
+	client, _, err := s.client()
+	if err != nil {
+		return wrap(err)
+	}
+	orgs, err := packagesEverywhere(s.ctx, client)
+	none := nothingAsked(orgs, err)
+	if none {
+		return wrap(err)
+	}
+	if err != nil {
+		s.printer.Progress("scan: some businesses could not be asked: %v", err)
+	}
+	view := scanAllView(orgs)
+	result := map[string]any{"apps": view.Apps, "clean": view.Clean, "not_included": view.NotIncluded}
+	s.printer.Result(result, func(w io.Writer) { printScanAll(s.printer, w, view, time.Local) })
+	return nil
 }

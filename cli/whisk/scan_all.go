@@ -81,22 +81,8 @@ func otherApps(orgs []orgPackages) []doctor.OtherApp {
 	return out
 }
 
-func scanAll(s *session) error {
-	client, _, err := s.client()
-	if err != nil {
-		return wrap(err)
-	}
-	orgs, err := packagesEverywhere(s.ctx, client)
-	if err != nil && len(orgs) == 0 {
-		return wrap(err)
-	}
-	if err != nil {
-		s.printer.Progress("scan: some businesses could not be asked: %v", err)
-	}
-	view := scanAllView(orgs)
-	result := map[string]any{"apps": view.Apps, "clean": view.Clean, "not_included": view.NotIncluded}
-	s.printer.Result(result, func(w io.Writer) { printScanAll(s.printer, w, view) })
-	return nil
+func nothingAsked(orgs []orgPackages, err error) bool {
+	return err != nil && len(orgs) == 0
 }
 
 type scanAllApp struct {
@@ -132,9 +118,9 @@ func scanAllView(orgs []orgPackages) scanAllResult {
 	return out
 }
 
-func printScanAll(p output.Printer, w io.Writer, v scanAllResult) {
+func printScanAll(p output.Printer, w io.Writer, v scanAllResult, loc *time.Location) {
 	for _, a := range v.Apps {
-		fmt.Fprintf(w, "%s/%s: %s. Checked %s.\n", a.Org, a.App, scanSummary(a.Counts), at(a.Checked))
+		fmt.Fprintf(w, "%s/%s: %s. Checked %s.\n", a.Org, a.App, scanSummary(a.Counts), whenIn(a.Checked, loc))
 		p.Table(w, findingHeader, findingRows(a.Findings))
 		fmt.Fprintln(w)
 	}
@@ -150,6 +136,6 @@ func printScanAll(p output.Printer, w io.Writer, v scanAllResult) {
 		fmt.Fprintf(w, "%d other app%s checked %s nothing to fix now.\n", v.Clean, map[bool]string{true: "", false: "s"}[v.Clean == 1], map[bool]string{true: "has", false: "have"}[v.Clean == 1])
 	}
 	if len(v.NotIncluded) > 0 {
-		fmt.Fprintf(w, "Not checked, because package scanning is in the Business plan: %s.\n", strings.Join(v.NotIncluded, ", "))
+		fmt.Fprintf(w, "Not checked, because the business's plan does not include package scanning: %s.\n", strings.Join(v.NotIncluded, ", "))
 	}
 }
