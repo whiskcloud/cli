@@ -12,6 +12,7 @@ import (
 	"unicode"
 
 	werrors "github.com/whisk-run/contract/errors"
+	"github.com/whisk-run/contract/platformpage"
 )
 
 type identity struct {
@@ -243,7 +244,7 @@ func sameOrigin(r *http.Request) bool {
 }
 
 func isNavigation(r *http.Request) bool {
-	return r.Header.Get("Sec-Fetch-Mode") == "navigate" || (r.Method == http.MethodGet && strings.Contains(r.Header.Get("Accept"), "text/html"))
+	return platformpage.Navigated(r)
 }
 
 type statusRecorder struct {
@@ -282,7 +283,7 @@ func loginRedirect(requestURI string) string {
 }
 
 func pageWanted(r *http.Request) bool {
-	return r != nil && isNavigation(r) && !strings.Contains(r.Header.Get("Accept"), "application/json")
+	return platformpage.PageWanted(r)
 }
 
 func errorContentType(page bool) string {

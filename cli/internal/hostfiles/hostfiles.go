@@ -12,6 +12,7 @@ import (
 
 	"github.com/pelletier/go-toml/v2"
 	"github.com/whisk-run/contract/manifest"
+	cnames "github.com/whisk-run/contract/names"
 	"gopkg.in/yaml.v3"
 )
 
@@ -48,7 +49,7 @@ type Found struct {
 func (f Found) Empty() bool { return len(f.Files) == 0 }
 
 var (
-	reSecret     = regexp.MustCompile(`^[A-Z][A-Z0-9_]{1,63}$`)
+	reSecret     = cnames.SecretName
 	reWorkerName = regexp.MustCompile(`[^a-z0-9]+`)
 	platformVars = map[string]bool{"PORT": true, "DATABASE_URL": true, "REDIS_URL": true, "REDIS_TLS_URL": true, "HOST": true}
 )

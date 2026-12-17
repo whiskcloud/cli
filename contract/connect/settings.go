@@ -5,10 +5,12 @@ import (
 	"fmt"
 	"regexp"
 	"slices"
+
+	"github.com/whisk-run/contract/names"
 )
 
 var (
-	settingRef   = regexp.MustCompile(`\{setting\.([A-Z][A-Z0-9_]{1,63})\}`)
+	settingRef   = regexp.MustCompile(`\{setting\.(` + names.SecretPattern + `)\}`)
 	SettingValue = regexp.MustCompile(`^[A-Za-z0-9._~@:/-]{1,253}$`)
 )
 

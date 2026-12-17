@@ -22,6 +22,7 @@ import (
 
 	"github.com/whisk-run/contract"
 	"github.com/whisk-run/contract/connect"
+	"github.com/whisk-run/contract/names"
 	"github.com/whisk-run/contract/nativeauth"
 	"github.com/whisk-run/contract/redirects"
 	"github.com/whisk-run/contract/routes"
@@ -1195,7 +1196,7 @@ func CheckSecretProposal(live Manifest, name, label string, connectionKeys []str
 
 const MostSecretLabel = 80
 
-var secretName = regexp.MustCompile(`^[A-Z][A-Z0-9_]{1,63}$`)
+var secretName = names.SecretName
 
 func problemIf(bad bool, p Problem) Problems {
 	if bad {

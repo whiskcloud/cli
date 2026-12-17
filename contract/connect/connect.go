@@ -16,12 +16,13 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/whisk-run/contract/names"
 	"github.com/whisk-run/contract/routes"
 )
 
 var (
 	Name          = regexp.MustCompile(`^[a-z][a-z0-9_]{0,29}$`)
-	SecretName    = regexp.MustCompile(`^[A-Z][A-Z0-9_]{1,63}$`)
+	SecretName    = names.SecretName
 	OperationName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9 ,'()/&-]{0,59}$`)
 	headerName    = regexp.MustCompile(`^[A-Za-z0-9!#$%&'*+.^_|~-]{1,64}$`)
 )

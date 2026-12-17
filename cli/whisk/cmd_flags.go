@@ -7,6 +7,8 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/whisk-run/contract/words"
+
 	"github.com/samber/lo"
 	"github.com/spf13/cobra"
 
@@ -169,10 +171,7 @@ func flagReach(f apitypes.AppFlag) string {
 }
 
 func countOf(n int, one, many string) string {
-	if n == 1 {
-		return "1 " + one
-	}
-	return strconv.Itoa(n) + " " + many
+	return words.Count(n, one, many)
 }
 
 func printFlags(s *session, w io.Writer, out apitypes.AppFlagList) {

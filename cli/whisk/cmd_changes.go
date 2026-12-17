@@ -8,6 +8,8 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	cwords "github.com/whisk-run/contract/words"
+
 	"github.com/samber/lo"
 	"github.com/spf13/cobra"
 	"gopkg.in/yaml.v3"
@@ -46,10 +48,7 @@ func sentence(items []string, n int) string {
 }
 
 func count(n int, one, many string) string {
-	if n == 1 {
-		return "1 " + one
-	}
-	return fmt.Sprintf("%d %s", n, many)
+	return cwords.Count(n, one, many)
 }
 
 func them(n int) string {

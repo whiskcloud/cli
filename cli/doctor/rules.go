@@ -12,6 +12,8 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/whisk-run/contract/words"
+
 	"github.com/samber/lo"
 	"gopkg.in/yaml.v3"
 
@@ -816,10 +818,7 @@ func versionLess(a, b string) bool {
 }
 
 func plural(n int, one, many string) string {
-	if n == 1 {
-		return one
-	}
-	return many
+	return words.Pick(n, one, many)
 }
 
 func w061(r Repo, _ Context) outcome {
