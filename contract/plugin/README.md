@@ -51,10 +51,10 @@ skills/build-on-whisk/SKILL.md   how to build, check and change apps with the co
 assets/                          logo (light and dark) and composer icon
 ```
 
-OpenAI's package is a ZIP of this folder, with the files at its root:
+OpenAI's package is a ZIP of this folder, with the files at its root, built once its checks pass:
 
 ```
-cd contract/plugin && zip -r ../../whisk-plugin.zip plugin.json mcp.json skills assets
+contract/plugin-zip.sh whisk-plugin.zip
 ```
 
 Claude's directory reads this folder from `whiskcloud/cli` at `contract/plugin`.

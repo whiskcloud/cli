@@ -64,9 +64,11 @@ yes.
 ## Answer questions from software the business uses
 
 When the person asks for something from a system one of their apps already reaches, such as a
-report from Xero, call `list_connections` to find the app and connection and the calls it
-allows, then `call_connection`. Answer with what the result says. When the call they need is not
-one the connection allows, say so: adding it means changing the app and a person approving it.
+report from Xero, and the connector offers `list_connections`, call it to find the app and
+connection and the calls it allows, then call `call_connection` and answer with what the result
+says. When the call they need is not one the connection allows, say so: adding it means changing
+the app and a person approving it. When the connector offers neither tool, build or change an app
+that makes the call.
 
 ## Changes the person confirms
 

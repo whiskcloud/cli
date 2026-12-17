@@ -138,7 +138,7 @@
         "commerce_description": "Whisk does not sell anything inside ChatGPT."
       },
       "publication": {
-        "release_notes": "Whisk can now answer questions from the software a business's apps already connect to, such as a report from Xero, through the calls each connection allows. Calls that change data show what will change and wait for the person's yes."
+        "release_notes": "Tools that replace a draft, put back an earlier version or restart an app now ask before they run, and tool descriptions are clearer about what each one changes."
       }
     }
   }

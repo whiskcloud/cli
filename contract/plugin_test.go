@@ -211,9 +211,7 @@ func checkPluginServer(t *testing.T) {
 			Headers    map[string]string `json:"headers"`
 			Extensions struct {
 				OpenAI struct {
-					Auth struct {
-						Type string `json:"type"`
-					} `json:"auth"`
+					Auth pluginAuth `json:"auth"`
 				} `json:"com.openai"`
 			} `json:"extensions"`
 		} `json:"mcpServers"`
@@ -233,6 +231,78 @@ func checkPluginServer(t *testing.T) {
 		}
 		if s.Extensions.OpenAI.Auth.Type != "oauth" {
 			t.Errorf("server %s signs in with OAuth; auth.type is %q", name, s.Extensions.OpenAI.Auth.Type)
+		}
+		for _, p := range authProblems(s.Extensions.OpenAI.Auth) {
+			t.Errorf("server %s: %s", name, p)
+		}
+	}
+}
+
+type pluginAuth struct {
+	Type             string `json:"type"`
+	AuthorizationURL string `json:"authorizationUrl"`
+	TokenURL         string `json:"tokenUrl"`
+	RegistrationURL  string `json:"registrationUrl"`
+	Client           struct {
+		Mode     string `json:"mode"`
+		ClientID string `json:"clientId"`
+	} `json:"client"`
+}
+
+func endpointProblem(field, raw string) []string {
+	u, err := url.Parse(raw)
+	switch {
+	case raw == "":
+		return []string{"auth." + field + " is missing; OpenAI refuses an OAuth server without it. Fix: copy it from the authorization server's metadata"}
+	case err != nil || u.Scheme != "https" || u.Host == "" || u.User != nil || u.Fragment != "":
+		return []string{"auth." + field + " must be an absolute https URL with no credentials or fragment"}
+	}
+	return nil
+}
+
+func authProblems(a pluginAuth) []string {
+	if a.Type != "oauth" && a.Type != "mixed" {
+		return nil
+	}
+	found := append(endpointProblem("authorizationUrl", a.AuthorizationURL), endpointProblem("tokenUrl", a.TokenURL)...)
+	switch a.Client.Mode {
+	case "cimd":
+		return found
+	case "dcr":
+		return append(found, endpointProblem("registrationUrl", a.RegistrationURL)...)
+	case "provided":
+		if a.Client.ClientID == "" {
+			return append(found, "auth.client.clientId is missing for client mode provided")
+		}
+		return found
+	}
+	return append(found, "auth.client.mode must be cimd, dcr or provided; it is \""+a.Client.Mode+"\"")
+}
+
+func TestAuthProblems(t *testing.T) {
+	ok := pluginAuth{Type: "oauth", AuthorizationURL: "https://a.example/authorize", TokenURL: "https://a.example/token"}
+	ok.Client.Mode = "cimd"
+	with := func(f func(*pluginAuth)) pluginAuth { a := ok; f(&a); return a }
+	for _, tc := range []struct {
+		name string
+		auth pluginAuth
+		want int
+	}{
+		{"complete cimd", ok, 0},
+		{"no sign-in", pluginAuth{Type: "none"}, 0},
+		{"no urls", with(func(a *pluginAuth) { a.AuthorizationURL, a.TokenURL = "", "" }), 2},
+		{"no token url", with(func(a *pluginAuth) { a.TokenURL = "" }), 1},
+		{"mixed without urls", with(func(a *pluginAuth) { a.Type, a.AuthorizationURL = "mixed", "" }), 1},
+		{"http", with(func(a *pluginAuth) { a.TokenURL = "http://a.example/token" }), 1},
+		{"fragment", with(func(a *pluginAuth) { a.TokenURL = "https://a.example/token#x" }), 1},
+		{"relative", with(func(a *pluginAuth) { a.AuthorizationURL = "/authorize" }), 1},
+		{"dcr without registration", with(func(a *pluginAuth) { a.Client.Mode = "dcr" }), 1},
+		{"dcr", with(func(a *pluginAuth) { a.Client.Mode, a.RegistrationURL = "dcr", "https://a.example/register" }), 0},
+		{"provided without id", with(func(a *pluginAuth) { a.Client.Mode = "provided" }), 1},
+		{"unknown mode", with(func(a *pluginAuth) { a.Client.Mode = "" }), 1},
+	} {
+		if got := authProblems(tc.auth); len(got) != tc.want {
+			t.Errorf("%s: %d problems %q, want %d", tc.name, len(got), got, tc.want)
 		}
 	}
 }
