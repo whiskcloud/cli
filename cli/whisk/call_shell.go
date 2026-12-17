@@ -67,7 +67,11 @@ func (s *session) runCallOne(o callOptions, rawMethod, path string) error {
 	if err != nil {
 		return err
 	}
-	body, err := s.callBody(o.Data, header)
+	raw, err := callBodyOf(o.Data).read(s)
+	if err != nil {
+		return err
+	}
+	body, header, err := callBodyPlan(o.Data, raw, header)
 	if err != nil {
 		return err
 	}

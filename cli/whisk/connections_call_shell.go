@@ -9,7 +9,6 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/whisk-run/cli/internal/api"
-	"github.com/whisk-run/cli/internal/output"
 	"github.com/whisk-run/contract/endpoints"
 )
 
@@ -60,7 +59,7 @@ func (b literalBody) read(*session) ([]byte, error) { return []byte(b.text), nil
 func (b inputBody) read(s *session) ([]byte, error) {
 	raw, err := s.readInput(b.from)
 	if err != nil {
-		return nil, output.New("INVALID_REQUEST", "The body could not be read: "+err.Error(), "Check the path after @, relative to the working directory.", map[string]any{"data": b.data})
+		return nil, bodyReadError(b.data, err)
 	}
 	return decodeText(raw), nil
 }

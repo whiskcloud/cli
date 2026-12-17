@@ -158,3 +158,24 @@ func (s *session) shellFailed(err error) {
 }
 
 var errNotRun = errors.New("not run")
+
+func dbSchemaCmd(s *session) *cobra.Command {
+	c := schemaCommand(func(cmd *cobra.Command, args []string) error {
+		environment, database := dbTarget(cmd)
+		client, org, app, err := s.appClient()
+		if err != nil {
+			return err
+		}
+		sc, err := client.DatabaseSchema(s.ctx, org, app, environment, database)
+		if err != nil {
+			return wrap(err)
+		}
+		s.printer.Result(map[string]any{"org": org, "app": app, "environment": sc.Environment, "database": sc.Database, "postgres": sc.Postgres, "tables": sc.Tables, "truncated": sc.Truncated}, func(w io.Writer) {
+			fmt.Fprint(w, schemaText(sc, s.printer.Bold, s.printer.Dim))
+		})
+		return nil
+	})
+	c.Flags().String("env", "", "the environment; production when omitted")
+	c.Flags().String("database", "", "one of the environment's restored copies instead of its database")
+	return c
+}

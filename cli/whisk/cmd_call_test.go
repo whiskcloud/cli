@@ -166,20 +166,35 @@ func TestCallCredentialPlan(t *testing.T) {
 	}
 }
 
-func TestCallBodyRefusesBadJSON(t *testing.T) {
-	s := &session{}
+func TestCallBodyPlan(t *testing.T) {
 	for _, c := range []struct {
-		data, ct string
-		ok       bool
-	}{{`{"a":1}`, "", true}, {`{not json`, "", false}, {`{not json`, "text/plain", true}} {
-		h := http.Header{}
-		if c.ct != "" {
-			h.Set("Content-Type", c.ct)
-		}
-		_, err := s.callBody(c.data, h)
-		var e *output.Error
-		if c.ok != (err == nil) || err != nil && (!errors.As(err, &e) || e.Code != "INVALID_REQUEST") {
-			t.Errorf("callBody(%q, %q): %v", c.data, c.ct, err)
-		}
+		name, data, ct string
+		raw            string
+		wantBody       string
+		wantType       string
+		wantCode       string
+	}{
+		{"no body", "", "", "", "", "", ""},
+		{"json default type", `{"a":1}`, "", `{"a":1}`, `{"a":1}`, "application/json", ""},
+		{"bad json", `{not json`, "", `{not json`, "", "", "INVALID_REQUEST"},
+		{"bad json under another type", `{not json`, "text/plain", `{not json`, `{not json`, "text/plain", ""},
+		{"file body", "@b.json", "", `{"a":2}`, `{"a":2}`, "application/json", ""},
+		{"bad json in a file", "@b.json", "", `nope`, "", "", "INVALID_REQUEST"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			h := http.Header{}
+			if c.ct != "" {
+				h.Set("Content-Type", c.ct)
+			}
+			body, got, err := callBodyPlan(c.data, []byte(c.raw), h)
+			var e *output.Error
+			code := ""
+			if errors.As(err, &e) {
+				code = e.Code
+			}
+			if string(body) != c.wantBody || code != c.wantCode || (c.data != "" && code == "" && got.Get("Content-Type") != c.wantType) {
+				t.Errorf("body %q type %q err %v", body, got.Get("Content-Type"), err)
+			}
+		})
 	}
 }

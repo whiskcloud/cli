@@ -143,28 +143,19 @@ func callOutcome(method string, u *url.URL, a callAnswer) error {
 		Fix: fix, Docs: werrors.DocsBase + "CALL_FAILED", Details: details, Status: a.Status}
 }
 
-func (s *session) callBody(data string, header http.Header) ([]byte, error) {
+func bodyReadError(data string, err error) *output.Error {
+	return output.New("INVALID_REQUEST", "The body could not be read: "+err.Error(), "Check the path after @, relative to the working directory.", map[string]any{"data": data})
+}
+
+func callBodyPlan(data string, raw []byte, header http.Header) ([]byte, http.Header, error) {
 	if data == "" {
-		return nil, nil
+		return nil, header, nil
 	}
-	body := []byte(data)
-	if from, ok := strings.CutPrefix(data, "@"); ok || data == "-" {
-		if data == "-" {
-			from = "-"
-		}
-		raw, err := s.readInput(from)
-		if err != nil {
-			return nil, output.New("INVALID_REQUEST", "The body could not be read: "+err.Error(), "Check the path after @, relative to the working directory.", map[string]any{"data": data})
-		}
-		body = decodeText(raw)
+	h := lo.Ternary(header.Get("Content-Type") == "", http.Header(lo.Assign(header, map[string][]string{"Content-Type": {"application/json"}})), header)
+	if isJSONType(h.Get("Content-Type")) && !json.Valid(raw) {
+		return nil, header, output.New("INVALID_REQUEST", "The body is not valid JSON.", "Fix the JSON, or set another type with --header \"Content-Type: ...\".", map[string]any{"data": data})
 	}
-	if header.Get("Content-Type") == "" {
-		header.Set("Content-Type", "application/json")
-	}
-	if isJSONType(header.Get("Content-Type")) && !json.Valid(body) {
-		return nil, output.New("INVALID_REQUEST", "The body is not valid JSON.", "Fix the JSON, or set another type with --header \"Content-Type: ...\".", map[string]any{"data": data})
-	}
-	return body, nil
+	return raw, h, nil
 }
 
 func (s *session) sendCall(hc *http.Client, method string, u *url.URL, header http.Header, body []byte, token string, key ed25519.PrivateKey, timeout time.Duration) (callAnswer, bool, error) {

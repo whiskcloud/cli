@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/samber/lo"
@@ -12,6 +13,7 @@ import (
 
 	"github.com/whisk-run/cli/internal/api"
 	"github.com/whisk-run/cli/internal/output"
+	"github.com/whisk-run/contract/apitypes"
 )
 
 func printQuery(s *session, org, app string, res api.QueryResult) {
@@ -51,62 +53,41 @@ func printRows(s *session, w io.Writer, res api.QueryResult) {
 	}
 }
 
-func dbSchemaCmd(s *session) *cobra.Command {
-	var environment, database string
-	c := &cobra.Command{
+func schemaText(sc api.DBSchema, bold, dim func(string) string) string {
+	if len(sc.Tables) == 0 {
+		return lo.Ternary(sc.Postgres != "", dim("PostgreSQL "+sc.Postgres)+"\n", "") + sc.Database + " has no tables yet.\n"
+	}
+	head := lo.Ternary(sc.Postgres != "", []string{dim("PostgreSQL " + sc.Postgres)}, nil)
+	tables := lo.FlatMap(sc.Tables, func(t apitypes.DatabaseTable, _ int) []string {
+		return slices.Concat([]string{bold(t.Schema+"."+t.Name) + " (" + tableRows(t) + ")"},
+			lo.Map(t.Columns, func(col apitypes.DatabaseColumn, _ int) string { return columnLine(col) }),
+			lo.Map(t.Constraints, func(k apitypes.DatabaseConstraint, _ int) string { return "  " + dim(k.Definition) }))
+	})
+	tail := lo.Ternary(sc.Truncated, []string{fmt.Sprintf("(first %d tables shown)", len(sc.Tables))}, nil)
+	return strings.Join(slices.Concat(head, tables, tail), "\n") + "\n"
+}
+
+func tableRows(t apitypes.DatabaseTable) string {
+	switch {
+	case t.Kind != "table":
+		return strings.ReplaceAll(t.Kind, "_", " ")
+	case t.RowEstimate != nil:
+		return fmt.Sprintf("about %d rows", *t.RowEstimate)
+	}
+	return "rows not counted yet"
+}
+
+func columnLine(col apitypes.DatabaseColumn) string {
+	return "  " + col.Name + " " + col.Type + lo.Ternary(col.Nullable, "", " not null") + lo.Ternary(col.Default != nil, " default "+lo.FromPtr(col.Default), "")
+}
+
+func schemaCommand(run func(*cobra.Command, []string) error) *cobra.Command {
+	return &cobra.Command{
 		Use:   "schema [--env name] [--database name]",
 		Short: "Print the database's tables, columns, keys and estimated row counts",
 		Args:  cobra.NoArgs,
-		RunE: func(cmd *cobra.Command, args []string) error {
-			client, org, app, err := s.appClient()
-			if err != nil {
-				return err
-			}
-			sc, err := client.DatabaseSchema(s.ctx, org, app, environment, database)
-			if err != nil {
-				return wrap(err)
-			}
-			s.printer.Result(map[string]any{"org": org, "app": app, "environment": sc.Environment, "database": sc.Database, "postgres": sc.Postgres, "tables": sc.Tables, "truncated": sc.Truncated}, func(w io.Writer) {
-				if sc.Postgres != "" {
-					fmt.Fprintln(w, s.printer.Dim("PostgreSQL "+sc.Postgres))
-				}
-				if len(sc.Tables) == 0 {
-					fmt.Fprintf(w, "%s has no tables yet.\n", sc.Database)
-					return
-				}
-				for _, t := range sc.Tables {
-					rows := "rows not counted yet"
-					if t.RowEstimate != nil {
-						rows = fmt.Sprintf("about %d rows", *t.RowEstimate)
-					}
-					if t.Kind != "table" {
-						rows = strings.ReplaceAll(t.Kind, "_", " ")
-					}
-					fmt.Fprintf(w, "%s (%s)\n", s.printer.Bold(t.Schema+"."+t.Name), rows)
-					for _, col := range t.Columns {
-						line := "  " + col.Name + " " + col.Type
-						if !col.Nullable {
-							line += " not null"
-						}
-						if col.Default != nil {
-							line += " default " + *col.Default
-						}
-						fmt.Fprintln(w, line)
-					}
-					for _, k := range t.Constraints {
-						fmt.Fprintln(w, "  "+s.printer.Dim(k.Definition))
-					}
-				}
-				if sc.Truncated {
-					fmt.Fprintf(w, "(first %d tables shown)\n", len(sc.Tables))
-				}
-			})
-			return nil
-		},
+		RunE:  run,
 	}
-	c.Flags().StringVar(&environment, "env", "", "the environment; production when omitted")
-	c.Flags().StringVar(&database, "database", "", "one of the environment's restored copies instead of its database")
-	return c
 }
 
 func queryCommand(run func(*cobra.Command, []string) error) *cobra.Command {
