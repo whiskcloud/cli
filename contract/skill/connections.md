@@ -123,7 +123,7 @@ default header. Never put the API's key in code or under `secrets`: the keys a r
 (`secret.NAME`) are declared for you, a person sets them, and they never reach the app. A key is
 the business's: when another app of it already holds one the recipe names (`whisk connections
 list` says which app), share it with `whisk secrets share NAME --from <app>` and never ask the
-person to paste it again; their one tap granting the connection then lets the app use it.
+person to paste it again; their one tap then lets the app use it.
 
 The recipe is text with `{expression}` placeholders built from fixed functions, so any API's
 sign-in can be described: `basic(secret.USER, secret.PASSWORD)`; a signature such as
@@ -156,10 +156,11 @@ and keep a client library from encoding it again. Unleashed, for example, signs 
         Accept: application/json
 ```
 
-A person grants each connection, freshly signed in, on the app's Keys tab. The
-first production deploy, and any deploy that changes the address or recipe or adds an
-operation, waits with `GRANT_NEEDED`: relay its names and link to the human, and say plainly
-what each operation lets the app do. Previews are refused until a person grants previews too.
+A connection works once a person has set its keys: nobody allows it as well, in production or
+in previews, and one with no key works at once. A deploy waits with `GRANT_NEEDED` only while a
+key is unset, when a key would go to a host it has never gone to, or when the key is one this
+app does not use yet: relay its names and link to the human, and say plainly where each key
+goes. A connection a person paused or revoked stays so until that person allows it again.
 Use a connection for every outside API whose key the app should not hold; one with no key can
 still be a connection, with an empty `auth`. The broker's own refusals carry the header
 `Whisk-Broker: refused` and an error code (`CONNECTION_NOT_GRANTED`, `CONNECTION_PAUSED`,
@@ -201,13 +202,13 @@ $WHISK_SERVICE_TOKEN` and a body that is a connection block as JSON:
 It answers the connection with `url` (call it as you would `WHISK_CONNECTION_<NAME>_URL`, with
 `Whisk-Service-Token`), `state` for production and `previews` (`waiting`, `sign_in_needed`,
 `granted`, `paused`, `revoked`), `unset` (the keys a person still sets) and `grant_url`. Show the
-person `grant_url`: there they set the keys, sign in if the system asks, and allow the
-connection. Until then calls are `CONNECTION_NOT_GRANTED`. Every rule above holds: the same
+person `grant_url`: there they set the keys and sign in if the system asks, and the connection
+works. Until then calls are `CONNECTION_NOT_GRANTED`. Every rule above holds: the same
 recipes, limits, pause and audit, and the app never sees a key. Name a connection after the
 system (`stripe`, `hubspot`) and its keys by the system's usual names (`STRIPE_API_KEY`), so a
 key another app of the business holds can be shared instead of pasted again. Sending the same
-name again replaces it; a new address or recipe stops its calls until a person allows it again,
-and an added operation waits while the rest keep working. `GET $WHISK_PROPOSED_CONNECTIONS_URL`
+name again replaces it; a key sent to a new host stops its calls until a person allows that,
+and anything else about it changes at once. `GET $WHISK_PROPOSED_CONNECTIONS_URL`
 lists them and `DELETE …/<name>` withdraws one, revoking it and deleting keys only it used. A
 name declared under `connections` always wins (`CONNECTION_DECLARED`); a preview may call a
 connection a person allowed in previews but cannot add or withdraw one. An app has at most 50.
@@ -245,9 +246,9 @@ the model for, roughly what one use costs at the model's prices, how many uses a
 and suggest a limit from that (`per_day`, `per_week`, `per_month`, `total`, in US dollars, any
 mix). Tell them that when it is reached the app's calls to the model stop until the window ends
 (or, for `total`, until it is raised), and that they get an email saying so. Write the numbers
-they chose as `spend_cap`: the person sees them filled in when they allow the connection and can
-change them there. Later, set a new limit they ask for with `whisk connections limit NAME
---per-month <dollars>`; it is in force from the next call, with no push. The person can also
+they chose as `spend_cap`: the person sees them on the app's Keys tab and can change them
+there; with none written the limit is US$20 a month. Later, set a new limit they ask for with
+`whisk connections limit NAME --per-month <dollars>`; it is in force from the next call, with no push. The person can also
 change it themselves on the app's page. Take each `cost` part's price from the provider's pricing page for the model
 the app uses, and list every place the count appears, streamed and not. OpenAI's chat
 completions and the APIs that copy it (Mistral, Groq, xAI, DeepSeek) count `/usage/prompt_tokens`
