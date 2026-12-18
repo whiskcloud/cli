@@ -1,8 +1,8 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "whisk",
-  "version": "1.0.10",
-  "description": "The fastest, easiest way to get an AI-built web app, online shop or website live: Postgres, S3-compatible storage, central sign-in, scheduled jobs, secrets, email and backups come built in.",
+  "version": "1.0.11",
+  "description": "The secure cloud for business software. Websites, shops, apps, portals and tools built with AI go live with team sign-in, isolated databases, backups and permissions handled.",
   "author": {
     "name": "Whisk",
     "email": "support@whisk.run",
@@ -24,12 +24,10 @@
     "deploy",
     "ecommerce",
     "file storage",
-    "go live",
     "hacked website",
     "hosting",
     "integration",
     "internal tools",
-    "login",
     "online store",
     "postgres",
     "s3",
@@ -43,8 +41,8 @@
     "com.openai": {
       "interface": {
         "displayName": "Whisk",
-        "shortDescription": "Get AI-built apps live, fast",
-        "longDescription": "Whisk gets a secure web app or website built with AI live, quickly and simply. Describe what you need, and it goes online at its own web address with HTTPS, sign-in and backups already in place. Sign in to Whisk once; there are no servers to run and no other services to sign up for.\n\nBuild the software your business runs on: a CRM, a customer portal, a job tracker, a quoting tool, or your own version of a tool your team outgrew. Make Whisk the glue between the systems you already use, so orders, invoices and customers flow between them automatically. Run an online shop, including trade ordering where business customers sign in, see their own prices and order on account.\n\nWebsite slow, hacked or out of date? Whisk has first-class support for rebuilding a WordPress, Wix, Squarespace or other website as a fast, secure, world-class Astro site that keeps every page and every page address, so visitors and search engines carry straight on.\n\nApps get the building blocks a real business app needs, some depending on the account:\n- A Postgres database for every app, with backups and point-in-time restore\n- S3-compatible file storage for uploads and documents\n- Sign-in handled centrally: people sign in once with email codes, passkeys or their company's single sign-on, and you choose who can open each app\n- Scheduled jobs, background tasks and durable workflows with retries\n- Encrypted secrets in a vault, never kept in code\n- Sending and receiving email\n- Verified, replayable incoming webhooks for connecting other software\n- A key-value store for caching, counters and locks\n- Error tracking, logs and request tracing\n- Video and audio playback\n- Automatic HTTPS, custom domains and a CDN\n- Bot protection for public forms\n\nWhisk is built on proven open-source software, including Postgres, Caddy, Valkey and Inngest, brought together as building blocks, so you don't sign up for another service or wire one up yourself.\n\nOnce an app is live, ask again to change it, check that it is working, or answer questions from its data.",
+        "shortDescription": "Secure cloud for business apps",
+        "longDescription": "Whisk is the secure cloud for business software. Describe the website, automation or internal tool you want, and Whisk puts it online in one secure workspace, with team sign-in, isolated databases, backups and permissions handled. There are no servers to run and no other services to sign up for.\n\nBuild the software your business runs on: a CRM, a customer portal, a job tracker, a quoting tool, or your own version of a tool your team outgrew. Make Whisk the glue between the systems you already use, so orders, invoices and customers can flow between them. Run an online shop, including trade ordering where business customers sign in, see their own prices and order on account.\n\nWebsite slow, hacked or out of date? Whisk can rebuild a WordPress, Wix, Squarespace or other website as a fast, secure Astro site that keeps its pages and their addresses, so visitors and search engines can carry on.\n\nEvery app gets what business software needs, some depending on the plan:\n- Its own sandbox and its own PostgreSQL database, backed up continuously with point-in-time restore\n- File storage for uploads and documents\n- Team sign-in with a passkey or an emailed code, or single sign-on through Microsoft or Google, and you choose who opens each app\n- Customer sign-in for portals\n- Scheduled jobs and durable workflows that retry failed steps\n- Secrets encrypted for each business, which no agent or log sees\n- Sending and receiving email\n- Incoming webhooks, checked, stored and replayable\n- A key-value store for caching, counters and locks\n- Logs, error tracking and request tracing\n- Video and audio hosting\n- HTTPS, custom domains and edge caching\n- Rate limits and bot challenges on every app\n- An audit log of every sign-in, permission change and secret read\n\nWhisk is built on proven open-source software, including Postgres, Caddy, Valkey and Inngest, brought together as building blocks, so you don't sign up for another service or wire one up yourself.\n\nOnce an app is live, ask again to change it, check that it is working, or answer questions from its data. Every change is saved and can be undone.",
         "developerName": "Whisk",
         "category": "Developer Tools",
         "capabilities": [
@@ -53,7 +51,7 @@
           "Build your own version of a tool your team outgrew",
           "Connect the software you already use, so data flows between them automatically",
           "Run an online shop, including trade ordering with customer prices and ordering on account",
-          "Rebuild a slow, hacked or out-of-date website as a fast, secure Astro site that keeps every page address",
+          "Rebuild a slow, hacked or out-of-date website as a fast, secure Astro site that keeps its page addresses",
           "A Postgres database for every app, with backups and point-in-time restore",
           "S3-compatible file storage for uploads and documents",
           "Central sign-in for your team, with control over who can open each app",

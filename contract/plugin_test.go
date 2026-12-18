@@ -21,10 +21,12 @@ type pluginCase struct {
 }
 
 type pluginManifest struct {
-	Schema     string `json:"$schema"`
-	Name       string `json:"name"`
-	Version    string `json:"version"`
-	Extensions struct {
+	Schema      string   `json:"$schema"`
+	Name        string   `json:"name"`
+	Version     string   `json:"version"`
+	Keywords    []string `json:"keywords"`
+	Description string   `json:"description"`
+	Extensions  struct {
 		OpenAI struct {
 			Interface struct {
 				DisplayName       string   `json:"displayName"`
@@ -84,6 +86,15 @@ func TestPluginListing(t *testing.T) {
 	}
 	if !regexp.MustCompile(`^\d+\.\d+\.\d+$`).MatchString(m.Version) {
 		t.Errorf("version %q must be a semantic version", m.Version)
+	}
+	if len(m.Keywords) > 25 {
+		t.Errorf("%d keywords; OpenAI's upload refuses more than 25", len(m.Keywords))
+	}
+	promise := regexp.MustCompile(`(?i)\b(fastest|easiest|best|world-class|first-class|guarantee[sd]?|always|never fails?|every page)\b`)
+	for _, field := range []string{m.Description, m.Extensions.OpenAI.Interface.ShortDescription, m.Extensions.OpenAI.Interface.LongDescription, strings.Join(m.Extensions.OpenAI.Interface.Capabilities, "\n")} {
+		for _, p := range promise.FindAllString(field, -1) {
+			t.Errorf("the listing promises %q; OpenAI's review refuses promises the plugin cannot hold. Fix: say what it does", p)
+		}
 	}
 	in := m.Extensions.OpenAI.Interface
 	limits := []struct {
