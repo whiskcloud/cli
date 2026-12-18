@@ -105,8 +105,11 @@ Who may open the app (groups, people, everyone in the business) and who is in th
 an owner's or admin's choice. Everyone in the business means its members. A guest, someone from
 outside such as a contractor, opens only the apps they are given and works on those alone, so
 invite one with `whisk members invite <email> --guest --app <app>`. `whisk access show` and
-`whisk members list` read them. When the
-person asks you to change them, `whisk access grant`/`revoke` and `whisk members invite`/`remove`
+`whisk members list` read them. To make an app open to only some people, such as only the
+person you work for, use one `whisk access set --only me` (repeat `--only` with an email, a
+group or `everyone`), which is one approval; do not grant and revoke in steps. A change that
+would leave nobody able to open the app is `ACCESS_WOULD_BE_EMPTY`. When the
+person asks you to change them, `whisk access set`/`grant`/`revoke` and `whisk members invite`/`remove`
 do not change anything yourself: they print a link and exit 2 (`NEEDS_HUMAN`, with
 `details.request_id`). Show the person the link; they approve exactly that change on it, signed
 in, within 24 hours. `whisk requests show <id> --wait` then waits for their answer and prints the

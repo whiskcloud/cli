@@ -4258,6 +4258,22 @@ that does not depend on it.
 {"error":{"code":"NEEDS_HUMAN","message":"2 secrets need a value before the app can use them: XERO_CLIENT_SECRET, SLACK_WEBHOOK_URL.","fix":"Ask an owner, admin or developer to set them at https://whisk.run/o/acme/secrets. The app restarts automatically when they are set.","docs":"https://skill.whisk.run/errors/NEEDS_HUMAN","details":{"url":"https://whisk.run/o/acme/secrets","names":["XERO_CLIENT_SECRET","SLACK_WEBHOOK_URL"]}}}
 ```
 
+## ACCESS_WOULD_BE_EMPTY
+
+Status: 409 · Surface: api, cli
+
+When: a change to who can open an app would leave nobody able to open it: `whisk access set`
+or `whisk access revoke` with nobody left, or a PUT of `/v1/orgs/{org}/apps/{app}/access` that
+grants nobody. Whisk refuses it when the change is asked for and again when a person approves
+it, worked out from who can open the app at that moment. `details.app` names the app.
+
+Fix: Say who should open the app instead, in one change: `whisk access set --only me` (or an
+email or a group) makes them the only ones. To take the app away from everyone, delete it.
+
+```json
+{"error":{"code":"ACCESS_WOULD_BE_EMPTY","message":"This change would leave nobody able to open crm.","fix":"Say who should open it instead, such as whisk access set --only me, or delete the app with whisk apps delete.","docs":"https://skill.whisk.run/errors/ACCESS_WOULD_BE_EMPTY","details":{"app":"crm"}}}
+```
+
 ## REQUEST_CLOSED
 
 Status: 409 · Surface: api, cli

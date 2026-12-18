@@ -48,6 +48,20 @@
     ]
    },
    {
+    "usage": "whisk access set --only \u003cme|email|group|everyone\u003e [--only ...] [--audience team|customer]",
+    "short": "Make these the only ones who can open the app, in one change (a person approves it)",
+    "flags": [
+     {
+      "name": "--audience string",
+      "usage": "team or customer"
+     },
+     {
+      "name": "--only stringArray",
+      "usage": "me, a member's email, a group's name or everyone; repeat for more"
+     }
+    ]
+   },
+   {
     "usage": "whisk access show",
     "short": "List the grants"
    }

@@ -565,7 +565,9 @@ type ValidateRequest struct {
 }
 
 type AccessRequest struct {
-	Grants []Grant `json:"grants"`
+	Grants []Grant `json:"grants,omitempty"`
+	Add    []Grant `json:"add,omitempty"`
+	Remove []Grant `json:"remove,omitempty"`
 }
 
 type CreateDeployRequest struct {

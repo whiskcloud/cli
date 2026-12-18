@@ -5,6 +5,7 @@ import (
 	"io"
 	"strings"
 
+	"github.com/samber/lo"
 	"github.com/spf13/cobra"
 
 	"github.com/whisk-run/cli/internal/api"
@@ -148,21 +149,6 @@ func personOnly(what string) string {
 		"terminal it waits for them. whisk requests show <id> --wait prints the result later."
 }
 
-func (s *session) setAccess(client *api.Client, org, app string, grants []api.Grant) (api.Access, error) {
-	updated, asked, err := client.SetAccess(s.ctx, org, app, grants)
-	if err != nil {
-		return updated, wrap(err)
-	}
-	if asked == nil {
-		return updated, nil
-	}
-	done, err := s.awaitPerson(client, org, asked)
-	if err != nil {
-		return updated, err
-	}
-	return updated, resultInto(done, &updated)
-}
-
 func kindSuffix(kind apitypes.MemberKind) string {
 	if kind == apitypes.KindGuest {
 		return " (guest)"
@@ -253,120 +239,6 @@ func printAccess(p output.Printer, w io.Writer, a api.Access) {
 	p.Table(w, []string{"KIND", "WHO", "AUDIENCE"}, rows)
 }
 
-func accessCmd(s *session) *cobra.Command {
-	access := &cobra.Command{Use: "access", Short: "Who can open the app"}
-
-	show := &cobra.Command{
-		Use:   "show",
-		Short: "List the grants",
-		Args:  cobra.NoArgs,
-		RunE: func(cmd *cobra.Command, args []string) error {
-			client, org, app, err := s.appClient()
-			if err != nil {
-				return err
-			}
-			a, err := client.GetAccess(s.ctx, org, app)
-			if err != nil {
-				return wrap(err)
-			}
-			s.printer.Result(map[string]any{"org": org, "app": app, "access": a}, func(w io.Writer) { printAccess(s.printer, w, a) })
-			return nil
-		},
-	}
-
-	addSubjectFlags := func(c *cobra.Command, f *subjectFlags, withAudienceDefault bool) {
-		c.Flags().StringVar(&f.Group, "group", "", "a group by name")
-		c.Flags().StringVar(&f.User, "user", "", "a member by email")
-		c.Flags().BoolVar(&f.Everyone, "everyone", false, "everyone in the org")
-		def := ""
-		if withAudienceDefault {
-			def = "team"
-		}
-		c.Flags().StringVar(&f.Audience, "audience", def, "team or customer")
-	}
-
-	var grantFlags subjectFlags
-	grant := &cobra.Command{
-		Use:   "grant --group <name> | --user <email> | --everyone [--audience team|customer]",
-		Short: "Let a group, a person or everyone open the app (a person approves it)",
-		Long:  personOnly("Let a group, a person or everyone open the app."),
-		Args:  cobra.NoArgs,
-		RunE: func(cmd *cobra.Command, args []string) error {
-			client, org, app, err := s.appClient()
-			if err != nil {
-				return err
-			}
-			g, err := s.resolveSubject(client, org, grantFlags)
-			if err != nil {
-				return err
-			}
-			cur, err := client.GetAccess(s.ctx, org, app)
-			if err != nil {
-				return wrap(err)
-			}
-			next := withGrant(cur.Grants, g)
-			if len(next) == len(cur.Grants) {
-				s.printer.Result(map[string]any{"org": org, "app": app, "access": cur, "changed": false}, func(w io.Writer) {
-					fmt.Fprintf(w, "%s can already open %s as %s.\n", orDash(g.Label), app, g.Audience)
-				})
-				return nil
-			}
-			updated, err := s.setAccess(client, org, app, next)
-			if err != nil {
-				return err
-			}
-			s.printer.Result(map[string]any{"org": org, "app": app, "access": updated, "changed": true, "granted": g}, func(w io.Writer) {
-				fmt.Fprintf(w, "%s can now open %s as %s.\n", orDash(g.Label), app, g.Audience)
-			})
-			return nil
-		},
-	}
-	addSubjectFlags(grant, &grantFlags, true)
-
-	var revokeFlags subjectFlags
-	revoke := &cobra.Command{
-		Use:   "revoke --group <name> | --user <email> | --everyone [--audience team|customer]",
-		Short: "Stop a group, a person or everyone opening the app (a person approves it)",
-		Long:  personOnly("Stop a group, a person or everyone opening the app."),
-		Args:  cobra.NoArgs,
-		RunE: func(cmd *cobra.Command, args []string) error {
-			client, org, app, err := s.appClient()
-			if err != nil {
-				return err
-			}
-			f := revokeFlags
-			audience := f.Audience
-			if audience == "" {
-				f.Audience = "team"
-			}
-			g, err := s.resolveSubject(client, org, f)
-			if err != nil {
-				return err
-			}
-			cur, err := client.GetAccess(s.ctx, org, app)
-			if err != nil {
-				return wrap(err)
-			}
-			next, removed := withoutSubject(cur.Grants, g, audience)
-			if removed == 0 {
-				return output.New("NOT_FOUND", fmt.Sprintf("%s has no grant on %s.", orDash(g.Label), app), "whisk access show lists the grants.", map[string]any{"subject": g})
-			}
-			updated, err := s.setAccess(client, org, app, next)
-			if err != nil {
-				return err
-			}
-			s.printer.Result(map[string]any{"org": org, "app": app, "access": updated, "changed": true, "revoked": g, "removed": removed}, func(w io.Writer) {
-				fmt.Fprintf(w, "%s can no longer open %s.\n", orDash(g.Label), app)
-			})
-			return nil
-		},
-	}
-	addSubjectFlags(revoke, &revokeFlags, false)
-
-	access.AddCommand(show, grant, revoke)
-	return access
-}
-
 func deployKeysCmd(s *session) *cobra.Command {
 	keys := &cobra.Command{Use: "deploy-keys", Short: "Deploy tokens for git push from CI"}
 	var label string
@@ -392,4 +264,34 @@ func deployKeysCmd(s *session) *cobra.Command {
 	create.Flags().StringVar(&label, "label", "", "what the key is for, e.g. \"github actions\"")
 	keys.AddCommand(create)
 	return keys
+}
+
+func grantRequest(cur []api.Grant, g api.Grant) (apitypes.AccessRequest, bool) {
+	return apitypes.AccessRequest{Add: []api.Grant{g}}, len(withGrant(cur, g)) == len(cur)
+}
+
+func revokeSubject(f subjectFlags) subjectFlags {
+	return subjectFlags{Group: f.Group, User: f.User, Everyone: f.Everyone, Audience: lo.Ternary(f.Audience == "", "team", f.Audience)}
+}
+
+func revokeRequest(cur []api.Grant, g api.Grant, audience, app string) (apitypes.AccessRequest, error) {
+	_, removed := withoutSubject(cur, g, audience)
+	return apitypes.AccessRequest{Remove: []api.Grant{{SubjectKind: g.SubjectKind, SubjectID: g.SubjectID, Audience: apitypes.Audience(audience)}}},
+		lo.Ternary[error](removed == 0, output.New("NOT_FOUND", fmt.Sprintf("%s has no grant on %s.", orDash(g.Label), app), "whisk access show lists the grants.", map[string]any{"subject": g}), nil)
+}
+
+func onlyNamed(only []string) error {
+	return lo.Ternary[error](len(only) == 0, output.New("INVALID_REQUEST", "Name who may open the app.", "Pass --only me, --only <email>, --only <group> or --only everyone.", nil), nil)
+}
+
+func onlyFlags(who, me, audience string) subjectFlags {
+	switch {
+	case who == "me":
+		return subjectFlags{User: me, Audience: audience}
+	case who == "everyone":
+		return subjectFlags{Everyone: true, Audience: audience}
+	case strings.Contains(who, "@"):
+		return subjectFlags{User: who, Audience: audience}
+	}
+	return subjectFlags{Group: who, Audience: audience}
 }

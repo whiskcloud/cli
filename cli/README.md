@@ -89,7 +89,7 @@ and the exit codes of `CLI.md §3`:
 - `whisk domains add/verify/list/remove`, `whisk envs list/delete`.
 - `whisk github` (and `status`), `whisk github repos/link/sync/unlink/install`: the app's
   optional two-way copy on GitHub; linking and installing are a person's.
-- `whisk members list/invite/remove`, `whisk access show/grant/revoke`, `whisk deploy-keys create`,
+- `whisk members list/invite/remove`, `whisk access show/set/grant/revoke`, `whisk deploy-keys create`,
   `whisk customers list/invite/block/unblock/remove`, `whisk agent-token create`,
   `whisk tokens list/revoke`.
 - `whisk feedback` (and `send`), `whisk feedback list/show`: send feedback to Whisk and check

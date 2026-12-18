@@ -113,16 +113,25 @@
     },
     "apitypes.AccessRequest": {
       "properties": {
+        "add": {
+          "items": {
+            "$ref": "#/$defs/apitypes.Grant"
+          },
+          "type": "array"
+        },
         "grants": {
+          "items": {
+            "$ref": "#/$defs/apitypes.Grant"
+          },
+          "type": "array"
+        },
+        "remove": {
           "items": {
             "$ref": "#/$defs/apitypes.Grant"
           },
           "type": "array"
         }
       },
-      "required": [
-        "grants"
-      ],
       "type": "object"
     },
     "apitypes.AccountExport": {

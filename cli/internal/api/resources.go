@@ -137,8 +137,8 @@ func (c *Client) GetAccess(ctx context.Context, org, app string) (Access, error)
 	return out, err
 }
 
-func (c *Client) SetAccess(ctx context.Context, org, app string, grants []Grant) (Access, *PersonRequest, error) {
-	out, asked, err := ask(ctx, c, endpoints.SetAccess, apitypes.AccessRequest{Grants: grants}, org, app)
+func (c *Client) SetAccess(ctx context.Context, org, app string, change apitypes.AccessRequest) (Access, *PersonRequest, error) {
+	out, asked, err := ask(ctx, c, endpoints.SetAccess, change, org, app)
 	if out.Grants == nil {
 		out.Grants = []Grant{}
 	}
