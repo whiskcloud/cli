@@ -31,6 +31,9 @@ type AnalyticsVisitorSteps = apitypes.AnalyticsVisitorSteps
 type AnalyticsQuery struct {
 	Period, From, To, TZ string
 	Source, Page, Event  string
+	Country, Region      string
+	City, Browser        string
+	OS, Device           string
 	By                   string
 	Limit                int
 }
@@ -52,24 +55,15 @@ func (q TrafficQuery) declared(list bool) endpoints.TrafficQuery {
 		UserAgent: f["user_agent"], UserId: f["user_id"]}
 }
 
-func (c *Client) Analytics(ctx context.Context, org, app string, q AnalyticsQuery) (AppAnalytics, error) {
-	r := q.reading()
-	return Send(ctx, c, endpoints.GetAnalytics, endpoints.GetAnalyticsQuery{Period: r.Period, From: r.From, To: r.To, Tz: r.TZ,
-		Source: r.Source, Page: r.Page, Event: r.Event, By: r.By, Limit: max(r.Limit, 0)}, org, app)
-}
-
-func (c *Client) Visitors(ctx context.Context, org, app string, q AnalyticsQuery, cursor string) (AppVisitors, error) {
-	r := q.reading()
-	at := 0
-	if cursor != "" {
-		n, err := strconv.Atoi(cursor)
-		if err != nil {
-			return AppVisitors{}, &Error{Code: "INVALID_REQUEST", Message: "The visitors cursor " + strconv.Quote(cursor) + " is not one the API gave.", Fix: "Send the next_cursor of the page before, or none for the first."}
-		}
-		at = n
+func visitorsCursor(cursor string) (int, error) {
+	if cursor == "" {
+		return 0, nil
 	}
-	return Send(ctx, c, endpoints.GetAnalyticsVisitors, endpoints.GetAnalyticsVisitorsQuery{Period: r.Period, From: r.From, To: r.To, Tz: r.TZ,
-		Source: r.Source, Page: r.Page, Event: r.Event, Limit: max(r.Limit, 0), Cursor: at}, org, app)
+	n, err := strconv.Atoi(cursor)
+	if err != nil {
+		return 0, &Error{Code: "INVALID_REQUEST", Message: "The visitors cursor " + strconv.Quote(cursor) + " is not one the API gave.", Fix: "Send the next_cursor of the page before, or none for the first."}
+	}
+	return n, nil
 }
 
 func (c *Client) VisitorSteps(ctx context.Context, org, app, id string, q AnalyticsQuery) (AnalyticsVisitorSteps, error) {

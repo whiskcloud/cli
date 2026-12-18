@@ -24,12 +24,19 @@ func addFilterFlags(c *cobra.Command) {
 	c.Flags().String("source", "", "only visits from this site, such as google.com (a comma means any of)")
 	c.Flags().String("page", "", "only visits that viewed this page, such as /pricing")
 	c.Flags().String("event", "", "only visits that sent this event, such as signup")
+	c.Flags().String("country", "", "only visits from this country, as its two-letter code such as US")
+	c.Flags().String("region", "", "only visits from this region")
+	c.Flags().String("city", "", "only visits from this city")
+	c.Flags().String("browser", "", "only visits in this browser, such as Chrome")
+	c.Flags().String("os", "", "only visits on this system, such as iOS")
+	c.Flags().String("device", "", "only visits on this kind of device: desktop, mobile or tablet")
 }
 
 func analyticsQueryOf(flags *pflag.FlagSet) api.AnalyticsQuery {
 	text := func(name string) string { v, _ := flags.GetString(name); return v }
 	limit, _ := flags.GetInt("limit")
-	return api.AnalyticsQuery{Period: text("period"), From: text("from"), To: text("to"), TZ: text("tz"), Source: text("source"), Page: text("page"), Event: text("event"), By: text("by"), Limit: limit}
+	return api.AnalyticsQuery{Period: text("period"), From: text("from"), To: text("to"), TZ: text("tz"), Source: text("source"), Page: text("page"), Event: text("event"), By: text("by"), Limit: limit,
+		Country: text("country"), Region: text("region"), City: text("city"), Browser: text("browser"), OS: text("os"), Device: text("device")}
 }
 
 func analyticsCmd(s *session) *cobra.Command {

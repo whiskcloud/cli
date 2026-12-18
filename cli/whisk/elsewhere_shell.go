@@ -21,6 +21,7 @@ func groupCommands(c *cobra.Command) []*cobra.Command {
 func withElsewhere(build func(*session) *cobra.Command) func(*session) *cobra.Command {
 	return func(s *session) *cobra.Command {
 		root := build(s)
+		lo.ForEach(aliasesFor(commandPaths(root)), func(a commandAlias, _ int) { addAlias(root, a) })
 		paths := commandPaths(root)
 		lo.ForEach(groupCommands(root), func(g *cobra.Command, _ int) {
 			g.Args = func(cmd *cobra.Command, args []string) error { return unknownWord(cmd.CommandPath(), args, paths) }
@@ -28,4 +29,12 @@ func withElsewhere(build func(*session) *cobra.Command) func(*session) *cobra.Co
 		})
 		return root
 	}
+}
+
+func addAlias(root *cobra.Command, a commandAlias) {
+	c, _, err := root.Find(a.Path)
+	if err != nil {
+		return
+	}
+	c.Aliases = slices.Concat(c.Aliases, []string{a.Alias})
 }

@@ -47,3 +47,18 @@ func elsewhereOf(err error) string {
 	}
 	return e.hint
 }
+
+type commandAlias struct {
+	Path  []string
+	Alias string
+}
+
+var wordsAgentsReachFor = map[string]string{"db query": "sql", "envs": "environments"}
+
+func aliasesFor(paths []string) []commandAlias {
+	return lo.FilterMap(paths, func(p string, _ int) (commandAlias, bool) {
+		f := strings.Fields(p)
+		alias, ok := wordsAgentsReachFor[strings.Join(f[1:], " ")]
+		return commandAlias{Path: f[1:], Alias: alias}, ok && len(f) > 1
+	})
+}

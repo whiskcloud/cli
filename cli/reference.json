@@ -108,8 +108,24 @@
     "short": "The app's visits: views, visitors, top pages, sources, events and crawlers",
     "flags": [
      {
+      "name": "--browser string",
+      "usage": "only visits in this browser, such as Chrome"
+     },
+     {
       "name": "--by string",
       "usage": "break the reading down by hour, day, month, page, entry, exit, source, event, event-property, country, browser, os or device"
+     },
+     {
+      "name": "--city string",
+      "usage": "only visits from this city"
+     },
+     {
+      "name": "--country string",
+      "usage": "only visits from this country, as its two-letter code such as US"
+     },
+     {
+      "name": "--device string",
+      "usage": "only visits on this kind of device: desktop, mobile or tablet"
      },
      {
       "name": "--event string",
@@ -124,12 +140,20 @@
       "usage": "how many rows a breakdown by name lists (default 10, at most 500)"
      },
      {
+      "name": "--os string",
+      "usage": "only visits on this system, such as iOS"
+     },
+     {
       "name": "--page string",
       "usage": "only visits that viewed this page, such as /pricing"
      },
      {
       "name": "--period string",
       "usage": "the period: 24h, 7d, 30d or 90d (default 7d)"
+     },
+     {
+      "name": "--region string",
+      "usage": "only visits from this region"
      },
      {
       "name": "--source string",
@@ -292,8 +316,24 @@
     "short": "The app's visitors one by one, latest first",
     "flags": [
      {
+      "name": "--browser string",
+      "usage": "only visits in this browser, such as Chrome"
+     },
+     {
+      "name": "--city string",
+      "usage": "only visits from this city"
+     },
+     {
+      "name": "--country string",
+      "usage": "only visits from this country, as its two-letter code such as US"
+     },
+     {
       "name": "--cursor string",
       "usage": "the next page, as the last one named it"
+     },
+     {
+      "name": "--device string",
+      "usage": "only visits on this kind of device: desktop, mobile or tablet"
      },
      {
       "name": "--event string",
@@ -304,12 +344,20 @@
       "usage": "start at a date, 2026-11-01, or a time, 2026-11-01T09:00:00Z, in place of --period"
      },
      {
+      "name": "--os string",
+      "usage": "only visits on this system, such as iOS"
+     },
+     {
       "name": "--page string",
       "usage": "only visits that viewed this page, such as /pricing"
      },
      {
       "name": "--period string",
       "usage": "the period: 24h, 7d, 30d or 90d (default 7d)"
+     },
+     {
+      "name": "--region string",
+      "usage": "only visits from this region"
      },
      {
       "name": "--source string",
