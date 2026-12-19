@@ -1550,6 +1550,30 @@
   ]
  },
  {
+  "name": "link",
+  "short": "Let one of the business's apps call another, with no deploy; why is shown to the person who approves it",
+  "commands": [
+   {
+    "usage": "whisk link \u003ccaller\u003e \u003ctarget\u003e [why]",
+    "short": "Let one of the business's apps call another, with no deploy; why is shown to the person who approves it"
+   }
+  ]
+ },
+ {
+  "name": "links",
+  "short": "List the links between the business's apps",
+  "commands": [
+   {
+    "usage": "whisk links",
+    "short": "List the links between the business's apps"
+   },
+   {
+    "usage": "whisk links approve \u003cid\u003e",
+    "short": "Approve a proposed link, so its calls pass"
+   }
+  ]
+ },
+ {
   "name": "login",
   "short": "Sign in with a device code; the human approves in the browser",
   "commands": [
@@ -2216,6 +2240,16 @@
    {
     "usage": "whisk traces show \u003ctrace-id-or-request-id\u003e",
     "short": "One trace as a waterfall of its spans"
+   }
+  ]
+ },
+ {
+  "name": "unlink",
+  "short": "Remove a link; its calls are refused at once",
+  "commands": [
+   {
+    "usage": "whisk unlink \u003cid\u003e",
+    "short": "Remove a link; its calls are refused at once"
    }
   ]
  },

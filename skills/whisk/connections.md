@@ -57,33 +57,31 @@ same from the CLI, and `whisk dev` answers these routes too.
 
 **Calling another of the business's apps.** When one app needs an answer from another now (the
 website asking the stock app for today's price, a customer portal asking the orders app where
-an order is), call it directly instead of copying its data. Both apps say so. The caller names
-the apps it calls in its `whisk.yaml`:
+an order is), call it directly instead of copying its data. Link the two apps:
 
-```yaml
-calls: [orders]
-env: { ORDERS_APP_ID: "01J..." }   # whisk apps info orders --json prints it as app.id
+```
+whisk link website orders "the website shows today's stock"
 ```
 
-and the app being called names who may call it in its own `whisk.yaml`, then deploys:
+A person of the business approves the link once, on the Approvals page or with `whisk links
+approve <id>`; a link a person makes themselves is approved at once. The calls pass as soon as it
+is approved, with no change to either app's `whisk.yaml` and no deploy, and stop as soon as
+someone runs `whisk unlink <id>`. `whisk links` lists the business's links.
 
-```yaml
-accepted_callers: [website]       # the orders app accepts calls from website and nobody else
-```
+Send ordinary HTTP to `http://<app id>.internal.whisk:8443/<path>` with `Authorization: Bearer
+$WHISK_SERVICE_TOKEN` (`whisk apps info orders --json` prints the id as `app.id`; put it in `env`).
+The call never leaves the platform. The other app receives it with `X-Whisk-Audience: service`
+and `X-Whisk-Service-App` naming the caller's app id, so it can also decide per route. A call
+from an app that is not linked is `CALLER_NOT_ACCEPTED`, and a call without the token is
+`AUTH_REQUIRED`. A preview calls the other app's production.
 
-then send ordinary HTTP to `http://<app id>.internal.whisk:8443/<path>` with
-`Authorization: Bearer $WHISK_SERVICE_TOKEN`. The
-call never leaves the platform. The other app receives it with `X-Whisk-Audience: service` and
-`X-Whisk-Service-App` naming the caller's app id, so it can also decide per route. Once the
-called app adds the caller and deploys, the caller's calls pass. A call the other app does not accept is `CALLER_NOT_ACCEPTED`, and the
-caller's deploy and `whisk doctor` (`W121`) say which line the other app needs. An app with no
-`accepted_callers` line accepts only the apps that called it before this rule, for one platform
-release; its deploys carry `ACCEPTED_CALLERS_MISSING` and `whisk doctor` (`W120`) names them, so
-add the line listing only the callers you expect. Calling an app not listed in `calls` is
-`FORBIDDEN_ROLE`, and a call without the token is `AUTH_REQUIRED`. A preview calls the other app's production. Events stay inside the app that
-sent them (§7), so between apps: read another app's tables through a shared database (§5); call
-it to ask something or to have it act by its own rules; to hand over work that can wait, call a
-route that sends an event to the other app's own queue and answers `202` at once.
+Apps can also say it in `whisk.yaml`: the caller lists `calls: [orders]` and the app being called
+lists `accepted_callers: [website]`. That works as before, and needs both apps deployed.
+
+Events stay inside the app that sent them (§7), so between apps: read another app's tables
+through a shared database (§5); call it to ask something or to have it act by its own rules; to
+hand over work that can wait, call a route that sends an event to the other app's own queue and
+answers `202` at once.
 
 **Routes only apps may call.** List them under `routes:` as `apps: ["/internal/**"]`. The edge
 refuses everyone but another app's service call there, signed-in people included.

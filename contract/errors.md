@@ -2628,22 +2628,22 @@ Then run `whisk deploy` again, which registers the functions afresh.
 
 Status: 403 · Surface: edge, deploy (a warning), cli
 
-When: an app calls another app of the business that does not accept it. A call needs both
-sides: the caller lists the target under `calls`, and the target's `whisk.yaml` in force (its
-production's live deploy) lists the caller under `accepted_callers`. A deploy whose `calls` names
-an app that does not accept it goes live with this warning, `details.targets` naming each such
-app and `details.line` the line they need; its service token does not carry those calls, and
-`whisk doctor` reports the same as `W121`. A call to such an app is refused at the edge with this
-code, and so is a call from an app the target stopped accepting, as soon as the target's deploy
-that stopped accepting it goes live. Once the target accepts the caller, the caller's calls pass
-as soon as that deploy is live, with no restart.
+When: an app calls another app of the business that does not accept it. A call passes when a
+person of the business has linked the two apps (`whisk link <caller> <target>`, or the app links
+on the business's Approvals page), or when both sides say so in `whisk.yaml`: the caller lists the
+target under `calls`, and the target's `whisk.yaml` in force lists the caller under
+`accepted_callers`. A deploy whose `calls` names an app that does not accept it goes live with
+this warning, `details.targets` naming each such app; `whisk doctor` reports the same as `W121`.
+A call to such an app is refused at the edge with this code. A link takes effect at once, with no
+deploy of either app, and so does removing it.
 
-Fix: Add the caller under `accepted_callers` in the target app's `whisk.yaml` and deploy the
-target; the caller's calls pass once that deploy is live. If the call is not meant to happen,
-remove the target from the caller's `calls`.
+Fix: Link the apps with `whisk link <caller> <target>`. A person of the business approves the link
+once, and the calls pass at once. Or add the caller under `accepted_callers` in the target's
+`whisk.yaml` and deploy it. If the call is not meant to happen, remove the target from the
+caller's `calls`.
 
 ```json
-{"error":{"code":"CALLER_NOT_ACCEPTED","message":"orders does not accept calls from website, so website's calls to it are refused.","fix":"Add website under accepted_callers in the whisk.yaml of orders (accepted_callers: [website]) and deploy it; website's calls pass once that deploy is live. If the call is not meant to happen, remove it from website's calls.","docs":"https://skill.whisk.run/errors/CALLER_NOT_ACCEPTED","details":{"caller":"website","targets":["orders"],"line":"accepted_callers: [website]"}}}
+{"error":{"code":"CALLER_NOT_ACCEPTED","message":"orders does not accept calls from website, so website's calls to it are refused.","fix":"Link the apps with whisk link website orders: a person of the business approves the link once and the calls pass at once, with no deploy. Or add website under accepted_callers in the whisk.yaml of orders (accepted_callers: [website]) and deploy it. If the call is not meant to happen, remove it from website's calls.","docs":"https://skill.whisk.run/errors/CALLER_NOT_ACCEPTED","details":{"caller":"website","targets":["orders"],"line":"accepted_callers: [website]"}}}
 ```
 
 ## ACCEPTED_CALLERS_MISSING

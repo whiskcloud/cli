@@ -1477,6 +1477,56 @@
       ],
       "type": "object"
     },
+    "apitypes.AppLink": {
+      "properties": {
+        "approved_at": {
+          "format": "date-time",
+          "type": "string"
+        },
+        "approved_by": {
+          "type": "string"
+        },
+        "caller": {
+          "type": "string"
+        },
+        "caller_id": {
+          "type": "string"
+        },
+        "created_at": {
+          "format": "date-time",
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "proposed_by": {
+          "type": "string"
+        },
+        "reason": {
+          "type": "string"
+        },
+        "state": {
+          "type": "string",
+          "x-type": "apitypes.AppLinkState"
+        },
+        "target": {
+          "type": "string"
+        },
+        "target_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "caller",
+        "caller_id",
+        "created_at",
+        "id",
+        "state",
+        "target",
+        "target_id"
+      ],
+      "type": "object"
+    },
     "apitypes.AppListing": {
       "properties": {
         "category": {
@@ -7407,6 +7457,20 @@
       ],
       "type": "object"
     },
+    "apitypes.List[apitypes.AppLink]": {
+      "properties": {
+        "items": {
+          "items": {
+            "$ref": "#/$defs/apitypes.AppLink"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "items"
+      ],
+      "type": "object"
+    },
     "apitypes.List[apitypes.Approval]": {
       "properties": {
         "items": {
@@ -10205,6 +10269,24 @@
       "required": [
         "endpoint",
         "keys"
+      ],
+      "type": "object"
+    },
+    "apitypes.PutAppLinkRequest": {
+      "properties": {
+        "caller": {
+          "type": "string"
+        },
+        "reason": {
+          "type": "string"
+        },
+        "target": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "caller",
+        "target"
       ],
       "type": "object"
     },
@@ -13595,6 +13677,11 @@
         "$ref": "#/$defs/apitypes.Org"
       }
     },
+    "DELETE /v1/orgs/{org}/app-links/{id}": {
+      "answer": {
+        "type": "null"
+      }
+    },
     "DELETE /v1/orgs/{org}/apps/{app}": {
       "answer": {
         "type": "null"
@@ -13888,6 +13975,11 @@
     "GET /v1/orgs/{org}": {
       "answer": {
         "$ref": "#/$defs/apitypes.Org"
+      }
+    },
+    "GET /v1/orgs/{org}/app-links": {
+      "answer": {
+        "$ref": "#/$defs/apitypes.List[apitypes.AppLink]"
       }
     },
     "GET /v1/orgs/{org}/approvals": {
@@ -15399,6 +15491,19 @@
       },
       "body": {
         "$ref": "#/$defs/apitypes.CreateOrgRequest"
+      }
+    },
+    "POST /v1/orgs/{org}/app-links": {
+      "answer": {
+        "$ref": "#/$defs/apitypes.AppLink"
+      },
+      "body": {
+        "$ref": "#/$defs/apitypes.PutAppLinkRequest"
+      }
+    },
+    "POST /v1/orgs/{org}/app-links/{id}/approve": {
+      "answer": {
+        "$ref": "#/$defs/apitypes.AppLink"
       }
     },
     "POST /v1/orgs/{org}/apps": {

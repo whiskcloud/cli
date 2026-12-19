@@ -209,6 +209,7 @@ func newRoot(s *session) *cobra.Command {
 		dbCmd(s), restoreCmd(s), exportCmd(s), billingCmd(s), auditCmd(s),
 		restartCmd(s),
 	)
+	root.AddCommand(linkCmds(s)...)
 	aliasLookups(root)
 	root.SetVersionTemplate(versionTemplate())
 	return root
