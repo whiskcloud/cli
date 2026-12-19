@@ -1477,6 +1477,64 @@
       ],
       "type": "object"
     },
+    "apitypes.AppHistory": {
+      "properties": {
+        "capturing": {
+          "type": "boolean"
+        },
+        "changes": {
+          "items": {
+            "$ref": "#/$defs/apitypes.AppHistoryChange"
+          },
+          "type": "array"
+        },
+        "next": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "capturing",
+        "changes",
+        "next"
+      ],
+      "type": "object"
+    },
+    "apitypes.AppHistoryChange": {
+      "properties": {
+        "after": {},
+        "agent": {
+          "type": "string"
+        },
+        "at": {
+          "type": "string"
+        },
+        "before": {},
+        "cursor": {
+          "type": "string"
+        },
+        "key": {},
+        "op": {
+          "type": "string"
+        },
+        "request": {
+          "type": "string"
+        },
+        "table": {
+          "type": "string"
+        },
+        "was": {},
+        "who": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "at",
+        "cursor",
+        "op",
+        "table"
+      ],
+      "type": "object"
+    },
     "apitypes.AppLink": {
       "properties": {
         "approved_at": {
@@ -14783,6 +14841,19 @@
         "$ref": "#/$defs/apitypes.GitHubLink"
       }
     },
+    "GET /v1/orgs/{org}/apps/{app}/history": {
+      "answer": {
+        "$ref": "#/$defs/apitypes.AppHistory"
+      },
+      "query": {
+        "after": {
+          "type": "string"
+        },
+        "limit": {
+          "type": "integer"
+        }
+      }
+    },
     "GET /v1/orgs/{org}/apps/{app}/inbox": {
       "answer": {
         "$ref": "#/$defs/apitypes.Inbox"
@@ -14801,6 +14872,19 @@
         },
         "name": {
           "type": "string"
+        }
+      }
+    },
+    "GET /v1/orgs/{org}/apps/{app}/links/{target}/history": {
+      "answer": {
+        "$ref": "#/$defs/apitypes.AppHistory"
+      },
+      "query": {
+        "after": {
+          "type": "string"
+        },
+        "limit": {
+          "type": "integer"
         }
       }
     },
