@@ -434,13 +434,12 @@ time) goes in esbuild's `external` list, and the Dockerfile copies it into the i
 A preview starts with an empty database of its own; seed what testing needs from a migration or
 a script, never from production.
 
-**Settings apply in seconds.** When a push changes only `whisk.yaml` since the live deploy and
-leaves `build`, `env`, the `static` folders and `b2b` as they were, Whisk skips the build and runs
-the live image with the new settings: routes and who can visit, `always_on`, `health`, secrets and
-the rest. It goes live in the time a deploy takes. Commit a settings change alone to get
-this; it applies straight away. A route made public still waits for a person
-to allow it. `whisk settings set|add|remove <key> ... --app <app>` does this for any app without
-its code, committing to its `whisk.yaml`: pull before you push there.
+**Settings apply in seconds.** A push that changes only `whisk.yaml`, leaving `build`, `env`,
+the `static` folders and `b2b` alone, skips the build and runs the live image with the new
+settings. A change only to `routes`, `redirects`, `calls`, `accepted_callers` or the listing applies
+at once, with nothing restarted. A route made public or a new call still waits for a person.
+`whisk settings set|add|remove <key> ... --app <app>` does this for any app without its code,
+committing to its `whisk.yaml`: pull before you push there.
 
 **Describe the app.** The business's home lists every app by its `title`, `description` and
 `category`, so set all three in whisk.yaml before the first deploy. People open apps from the home,

@@ -50,7 +50,7 @@ func settingsVerbCmd(s *session, verb, use, short string, args cobra.PositionalA
 			if err != nil {
 				return wrap(err)
 			}
-			s.printer.Result(map[string]any{"commit": out.Commit, "changed": out.Changed, "deploy_id": out.DeployID}, func(w io.Writer) {
+			s.printer.Result(map[string]any{"commit": out.Commit, "changed": out.Changed, "deploy_id": out.DeployID, "in_place": out.InPlace}, func(w io.Writer) {
 				fmt.Fprintln(w, settingsLine(org, app, out))
 			})
 			return nil

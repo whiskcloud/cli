@@ -29,6 +29,9 @@ func settingsLine(org, app string, out apitypes.WhiskYAMLChanged) string {
 		return org + "/" + app + "'s whisk.yaml already says that. Nothing changed."
 	}
 	line := "Changed " + strings.Join(out.Changed, ", ") + " in " + org + "/" + app + "'s whisk.yaml (commit " + shortSHA(out.Commit) + ")."
+	if out.InPlace {
+		return line + " Applied at once, with nothing restarted."
+	}
 	if out.DeployID == "" {
 		return line + " It applies on the app's next deploy."
 	}

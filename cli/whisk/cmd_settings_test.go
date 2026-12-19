@@ -38,6 +38,8 @@ func TestSettingsLine(t *testing.T) {
 		{apitypes.WhiskYAMLChanged{Changed: []string{}}, "acme/crm's whisk.yaml already says that. Nothing changed."},
 		{apitypes.WhiskYAMLChanged{Commit: "0123456789abcdef", Changed: []string{"accepted_callers"}, DeployID: "d1"},
 			"Changed accepted_callers in acme/crm's whisk.yaml (commit 0123456). Applying it without a build as deploy d1: whisk deploys info d1"},
+		{apitypes.WhiskYAMLChanged{Commit: "0123456789abcdef", Changed: []string{"routes"}, DeployID: "d1", InPlace: true},
+			"Changed routes in acme/crm's whisk.yaml (commit 0123456). Applied at once, with nothing restarted."},
 	} {
 		if got := settingsLine("acme", "crm", tc.out); got != tc.want {
 			t.Errorf("got %q want %q", got, tc.want)

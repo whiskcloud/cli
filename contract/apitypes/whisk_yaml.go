@@ -10,6 +10,7 @@ type WhiskYAMLChanged struct {
 	Commit   string   `json:"commit"`
 	Changed  []string `json:"changed"`
 	DeployID string   `json:"deploy_id,omitempty"`
+	InPlace  bool     `json:"in_place,omitempty"`
 }
 
 var _ = more.addWire(WhiskYAMLChange{}, WhiskYAMLChanged{})
