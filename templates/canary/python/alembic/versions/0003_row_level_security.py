@@ -1,6 +1,6 @@
 """notes: row-level security
 
-Row-level security (CONTRACT.md §8, SKILL.md §5): each query says who is asking (db_for and
+Row-level security (SKILL.md §5): each query says who is asking (db_for and
 as_system in app/db.py), and Postgres keeps every other person's notes out of its answer. Team
 members and the app's own work see every note, a customer only their own, anything else none.
 

@@ -51,9 +51,18 @@ func openDB(ctx context.Context) (*DB, error) {
 func (d *DB) Close()                         { d.pool.Close() }
 func (d *DB) Ping(ctx context.Context) error { return d.pool.Ping(ctx) }
 
-type Caller struct{ Audience, UserID string }
+type Caller struct{ Audience, UserID, Email, Agent, Request string }
 
-func callerOf(id Identity) Caller { return Caller{Audience: id.Audience, UserID: id.UserID} }
+func agentName(a *Agent) string {
+	if a == nil {
+		return ""
+	}
+	return a.Name
+}
+
+func callerOf(id Identity) Caller {
+	return Caller{Audience: id.Audience, UserID: id.UserID, Email: id.Email, Agent: agentName(id.Agent), Request: id.RequestID}
+}
 
 var systemCaller = Caller{Audience: "system"}
 
@@ -64,15 +73,8 @@ func callerSettings(c Caller) (audience, userID string) {
 	return c.Audience, c.UserID
 }
 
-func (d *DB) For(ctx context.Context, c Caller, fn func(pgx.Tx) error) error {
-	return pgx.BeginFunc(ctx, d.pool, func(tx pgx.Tx) error {
-		audience, userID := callerSettings(c)
-		if _, err := tx.Exec(ctx, `select set_config('whisk.audience', $1, true), set_config('whisk.user_id', $2, true)`, audience, userID); err != nil {
-			return err
-		}
-		return fn(tx)
-	})
-}
+const changedBySQL = `select pg_logical_emit_message(true, 'whisk', json_build_object('who', nullif($1, ''), 'agent', nullif($2, ''), 'request', nullif($3, ''))::text)
+  where pg_current_xact_id_if_assigned() is not null`
 
 func (d *DB) AsSystem(ctx context.Context, fn func(pgx.Tx) error) error {
 	return d.For(ctx, systemCaller, fn)

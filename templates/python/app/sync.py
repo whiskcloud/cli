@@ -1,4 +1,4 @@
-"""Working files for batch jobs (CONTRACT.md section 8).
+"""Working files for batch jobs.
 
 The container's disk is /tmp, which is emptied on every restart, so a job that keeps a tree of
 files between runs keeps it in the app's bucket and works on a copy: pull_tree before the run,

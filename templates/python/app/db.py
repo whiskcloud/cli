@@ -45,6 +45,20 @@ def caller_settings(caller: Caller) -> dict[str, str]:
 
 _SET_CALLER = text("select set_config('whisk.audience', :audience, true), set_config('whisk.user_id', :user_id, true)")
 
+_CHANGED_BY = text(
+    "select pg_logical_emit_message(true, 'whisk', json_build_object('who', cast(:who as text), 'agent', cast(:agent as text),"
+    " 'request', cast(:request as text))::text) where pg_current_xact_id_if_assigned() is not null"
+)
+
+def changed_by(caller: Caller) -> dict[str, str | None]:
+    """Who to name on the changes this transaction made, read by Whisk's history. Pure."""
+    agent = getattr(caller, "agent", None)
+    return {
+        "who": getattr(caller, "email", None) or None,
+        "agent": agent.name if agent else None,
+        "request": getattr(caller, "request_id", "") or None,
+    }
+
 @contextmanager
 def db_for(caller: Caller) -> Iterator[Session]:
     """A session in one short transaction that first tells Postgres who is asking, so a table
@@ -55,6 +69,7 @@ def db_for(caller: Caller) -> Iterator[Session]:
     with Session(engine) as session, session.begin():
         session.execute(_SET_CALLER, caller_settings(caller))
         yield session
+        session.execute(_CHANGED_BY, changed_by(caller))
 
 def as_system() -> AbstractContextManager[Session]:
     """db_for for the app's own work, outside any person's request: functions, webhook

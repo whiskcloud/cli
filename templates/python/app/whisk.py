@@ -188,7 +188,7 @@ def _platform_url() -> str:
 
 class PlatformError(Exception):
     """The platform's error for a call the app made with its service token: a stable code, a
-    sentence, a fix and the details (CONTRACT.md §10)."""
+    sentence, a fix and the details."""
 
     def __init__(self, status: int, code: str, message: str, fix: str, details: dict[str, Any] | None = None):
         super().__init__(message)
@@ -216,7 +216,7 @@ def _platform_call(method: str, path: str, wait: float, body: Any = None) -> Any
 
 class _Domains:
     """The app's own custom domains, managed with its service token, so the app can let the
-    businesses it serves point a domain of theirs at it (CONTRACT.md §8, "Custom domains"). Each
+    businesses it serves point a domain of theirs at it. Each
     domain is a dict: id, hostname, status (pending_dns, pending_certificate or active), records
     to show whoever runs the name's DNS until it is verified, and added_by ("app" for the ones
     the app added, "team" for the business's). Keep each domain's id beside the customer it
@@ -258,7 +258,7 @@ def _delivery_signature(key: bytes, id: str, received_at: str, body: bytes) -> s
     return "v1=" + hmac.new(key, f"{id}\n{received_at}\n".encode() + body, hashlib.sha256).hexdigest()
 
 class _Deliveries:
-    """Wraps a webhook handler (CONTRACT.md section 7): reads the raw body, checks
+    """Wraps a webhook handler: reads the raw body, checks
     X-Whisk-Delivery-Signature under WHISK_DELIVERY_KEY in constant time, refuses an app-to-app
     call (X-Whisk-Service-App) or an unsigned request with 401 DELIVERY_UNVERIFIED, records the
     delivery with verified=True and dedupes on X-Whisk-Webhook-Id, and only then runs the app's

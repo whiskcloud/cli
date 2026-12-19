@@ -1,4 +1,4 @@
-"""The cache (CONTRACT.md section 8).
+"""The cache.
 
 WHISK_KV_URL is an ordinary Redis URL to a Valkey this app has to itself, so keys need no
 prefix and nothing else can read them. It empties when the app sleeps: counters, short caches
