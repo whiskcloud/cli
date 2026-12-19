@@ -120,6 +120,7 @@ type StorageProviderSet struct {
 
 type AppStorage struct {
 	DatabaseBytes   int64      `json:"database_bytes"`
+	HistoryBytes    int64      `json:"history_bytes"`
 	FilesBytes      int64      `json:"files_bytes"`
 	RepoBytes       int64      `json:"repo_bytes"`
 	UsedBytes       int64      `json:"used_bytes"`

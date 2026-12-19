@@ -2014,6 +2014,9 @@
           "format": "date-time",
           "type": "string"
         },
+        "history_bytes": {
+          "type": "integer"
+        },
         "limit_bytes": {
           "type": "integer"
         },
@@ -2030,6 +2033,7 @@
       "required": [
         "database_bytes",
         "files_bytes",
+        "history_bytes",
         "limit_bytes",
         "org_used_bytes",
         "repo_bytes",
