@@ -12,13 +12,26 @@ import (
 )
 
 const (
-	imagePostgres  = "postgres:18-alpine"
-	imagePgvector  = "pgvector/pgvector:0.8.1-pg18"
+	postgresMajor  = 19
 	imagePgBouncer = "edoburu/pgbouncer:v1.26.0-p0"
 	imageInngest   = "inngest/inngest:v1.46.0"
 	imageValkey    = "valkey/valkey:9.1.2-alpine"
 	imageStorage   = "rustfs/rustfs:1.0.1"
 )
+
+var pgvectorReleases = map[int]string{18: "0.8.1", 19: "1.0.0"}
+
+var (
+	imagePostgres = postgresImageOf(postgresMajor, false)
+	imagePgvector = postgresImageOf(postgresMajor, true)
+)
+
+func postgresImageOf(major int, vector bool) string {
+	if vector {
+		return fmt.Sprintf("pgvector/pgvector:%s-pg%d", pgvectorReleases[major], major)
+	}
+	return fmt.Sprintf("postgres:%d-alpine", major)
+}
 
 type Ports struct {
 	Postgres  int
@@ -81,11 +94,17 @@ func composeYAML(m manifest.Manifest, ports Ports, internalPort int, hostNetwork
 	w("# inputs: %s", Hash(m, ports, internalPort))
 	w("name: whisk-%s", m.Name)
 	w("services:")
+	w("  postgres-carry:")
+	w("    image: %s", postgresImageOf(postgresMajor-1, slices.Contains(m.Extensions, "vector")))
+	w(`    volumes: ["postgres:/var/lib/postgresql"]`)
+	w(`    entrypoint: ["sh", "-c", %s]`, yamlString(carryScript(db)))
 	w("  postgres:")
 	w("    image: %s", postgresImage(m))
 	w("    environment: {POSTGRES_USER: whisk, POSTGRES_PASSWORD: whisk, POSTGRES_DB: %s}", db)
 	w(`    ports: ["127.0.0.1:%d:5432"]`, ports.Postgres)
 	w(`    volumes: ["postgres:/var/lib/postgresql"]`)
+	w(`    entrypoint: ["sh", "-c", %s]`, yamlString(carriedIn()))
+	w("    depends_on: {postgres-carry: {condition: service_completed_successfully}}")
 	w(`    healthcheck: {test: ["CMD-SHELL", "pg_isready -U whisk -d %s"], interval: 2s, timeout: 3s, retries: 30}`, db)
 	w("  pgbouncer:")
 	w("    image: %s", imagePgBouncer)
@@ -156,6 +175,29 @@ func postgresImage(m manifest.Manifest) string {
 	}
 	return imagePostgres
 }
+
+func carryFile(major int) string { return fmt.Sprintf("/var/lib/postgresql/carry/%d.sql", major) }
+
+func carryScript(db string) string {
+	old, now := postgresMajor-1, postgresMajor
+	return strings.Join([]string{
+		"set -e",
+		fmt.Sprintf("old=/var/lib/postgresql/%d/docker new=/var/lib/postgresql/%d/docker out=%s kept=/var/lib/postgresql/carry/%d-docker", old, now, carryFile(old), old),
+		`[ -s "$old/PG_VERSION" ] && [ ! -s "$new/PG_VERSION" ] || exit 0`,
+		`as() { if command -v gosu >/dev/null; then gosu postgres "$@"; else su-exec postgres "$@"; fi; }`,
+		`mkdir -p "${out%/*}" && chown postgres "${out%/*}"`,
+		`if [ ! -s "$out" ]; then as pg_ctl -D "$old" -o "-c listen_addresses=''" -w start; ` +
+			fmt.Sprintf(`as pg_dump -U whisk --no-owner --no-privileges -d %s -f "$out.part"; mv "$out.part" "$out"; `, shellWord(db)) +
+			`as pg_ctl -D "$old" -m fast -w stop; fi`,
+		`rm -rf "$kept"; mv "$old" "$kept"; rmdir "${old%/*}" 2>/dev/null || true`,
+	}, "; ")
+}
+
+func carriedIn() string {
+	return fmt.Sprintf(`[ ! -s %[1]s ] || ln -sf %[1]s /docker-entrypoint-initdb.d/carried.sql; exec docker-entrypoint.sh postgres`, carryFile(postgresMajor-1))
+}
+
+func shellWord(s string) string { return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'" }
 
 func extensionsSQL(names []string) string {
 	stmts := make([]string, len(names))
