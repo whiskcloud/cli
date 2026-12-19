@@ -12885,6 +12885,54 @@
       ],
       "type": "object"
     },
+    "apitypes.WhiskYAMLChange": {
+      "properties": {
+        "add": {
+          "additionalProperties": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "type": "object"
+        },
+        "remove": {
+          "additionalProperties": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "type": "object"
+        },
+        "set": {
+          "additionalProperties": {},
+          "type": "object"
+        }
+      },
+      "type": "object"
+    },
+    "apitypes.WhiskYAMLChanged": {
+      "properties": {
+        "changed": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "commit": {
+          "type": "string"
+        },
+        "deploy_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "changed",
+        "commit"
+      ],
+      "type": "object"
+    },
     "apitypes.Whoami": {
       "properties": {
         "flags": {
@@ -15287,6 +15335,14 @@
       },
       "body": {
         "$ref": "#/$defs/apitypes.PatchUploadRequest"
+      }
+    },
+    "PATCH /v1/orgs/{org}/apps/{app}/whisk-yaml": {
+      "answer": {
+        "$ref": "#/$defs/apitypes.WhiskYAMLChanged"
+      },
+      "body": {
+        "$ref": "#/$defs/apitypes.WhiskYAMLChange"
       }
     },
     "PATCH /v1/orgs/{org}/groups/{id}": {

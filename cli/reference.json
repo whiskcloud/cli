@@ -2166,6 +2166,24 @@
   ]
  },
  {
+  "name": "settings",
+  "short": "Change an app's whisk.yaml settings without a build",
+  "commands": [
+   {
+    "usage": "whisk settings add \u003ckey\u003e \u003citem\u003e...",
+    "short": "Add items to a list, such as accepted_callers website"
+   },
+   {
+    "usage": "whisk settings remove \u003ckey\u003e \u003citem\u003e...",
+    "short": "Remove items from a list"
+   },
+   {
+    "usage": "whisk settings set \u003ckey\u003e \u003cvalue\u003e",
+    "short": "Set a top-level key to a YAML value, such as always_on true or calls '[orders]'; null removes it"
+   }
+  ]
+ },
+ {
   "name": "skill",
   "short": "Print the skill document an agent reads first, or one of its files",
   "commands": [

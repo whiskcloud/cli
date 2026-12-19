@@ -207,7 +207,7 @@ func newRoot(s *session) *cobra.Command {
 		agentTokenCmd(s), tokensCmd(s), feedbackCmd(s),
 		functionsCmd(s), runsCmd(s), eventsCmd(s), approvalsCmd(s),
 		dbCmd(s), restoreCmd(s), exportCmd(s), billingCmd(s), auditCmd(s),
-		restartCmd(s),
+		restartCmd(s), settingsCmd(s),
 	)
 	root.AddCommand(linkCmds(s)...)
 	aliasLookups(root)

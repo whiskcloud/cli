@@ -76,7 +76,8 @@ from an app that is not linked is `CALLER_NOT_ACCEPTED`, and a call without the 
 `AUTH_REQUIRED`. A preview calls the other app's production.
 
 Apps can also say it in `whisk.yaml`: the caller lists `calls: [orders]` and the app being called
-lists `accepted_callers: [website]`. That works as before, and needs both apps deployed.
+lists `accepted_callers: [website]`. `whisk settings add accepted_callers website --app orders`
+changes the orders app's line without a build or a copy of its code.
 
 Events stay inside the app that sent them (§7), so between apps: read another app's tables
 through a shared database (§5); call it to ask something or to have it act by its own rules; to

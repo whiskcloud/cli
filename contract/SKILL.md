@@ -422,9 +422,8 @@ previews: { database: empty, ttl_days: 3 }   # previews start empty; days a prev
 not hold, such as git-ignored build output like `dist/`, fails the deploy with `MANIFEST_INVALID`
 naming it (`whisk doctor` warns first, `W004`). Serve build output from the app itself, or
 commit the folder. Static files never wake the app and are cached for a year, so give them
-content-hashed names. `always_on` is for apps that must answer at once. People can also
-switch it on the app's page in the dashboard, which commits the change to whisk.yaml and
-deploys it, so pull before you push again. An open
+content-hashed names. `always_on` is for apps that must answer at once; the app's dashboard page
+also switches it. An open
 WebSocket or event stream keeps an app awake by itself, and everything else should sleep. A sleeping app has 60 seconds to answer its health check when a
 visitor wakes it, whatever `health.timeout` allows a deploy, so an app that needs longer sets
 `always_on` (`W005`). A sleeping app starts again on its next request, so
@@ -438,9 +437,10 @@ a script, never from production.
 **Settings apply in seconds.** When a push changes only `whisk.yaml` since the live deploy and
 leaves `build`, `env`, the `static` folders and `b2b` as they were, Whisk skips the build and runs
 the live image with the new settings: routes and who can visit, `always_on`, `health`, secrets and
-the rest. It goes live in the time a deploy takes. Commit a settings change on its own to get
-this, and tell the human it applies straight away. A route made public still waits for a person
-to allow it.
+the rest. It goes live in the time a deploy takes. Commit a settings change alone to get
+this; it applies straight away. A route made public still waits for a person
+to allow it. `whisk settings set|add|remove <key> ... --app <app>` does this for any app without
+its code, committing to its `whisk.yaml`: pull before you push there.
 
 **Describe the app.** The business's home lists every app by its `title`, `description` and
 `category`, so set all three in whisk.yaml before the first deploy. People open apps from the home,
