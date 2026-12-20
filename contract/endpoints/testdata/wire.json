@@ -5117,6 +5117,9 @@
         "triggered_by_label": {
           "type": "string"
         },
+        "unit": {
+          "$ref": "#/$defs/apitypes.DeployUnit"
+        },
         "warnings": {
           "items": {
             "$ref": "#/$defs/apitypes.Warning"
@@ -5160,6 +5163,41 @@
         "git_url",
         "token",
         "value"
+      ],
+      "type": "object"
+    },
+    "apitypes.DeployUnit": {
+      "properties": {
+        "differs": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "digest": {
+          "type": "string"
+        },
+        "earlier": {
+          "type": "string"
+        },
+        "image": {
+          "type": "string"
+        },
+        "matches": {
+          "type": "string"
+        },
+        "run": {
+          "type": "string"
+        },
+        "secrets": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "digest",
+        "image",
+        "run",
+        "secrets"
       ],
       "type": "object"
     },

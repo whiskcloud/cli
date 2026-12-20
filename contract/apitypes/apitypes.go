@@ -218,6 +218,7 @@ type Deploy struct {
 	Rehearsal        *Rehearsal      `json:"rehearsal,omitempty"`
 	Data             *DataRollback   `json:"data,omitempty"`
 	Hold             *UpdateHold     `json:"hold,omitempty"`
+	Unit             *DeployUnit     `json:"unit,omitempty"`
 	StartedAt        *time.Time      `json:"started_at,omitempty"`
 	FinishedAt       *time.Time      `json:"finished_at,omitempty"`
 	CreatedAt        time.Time       `json:"created_at"`
