@@ -2192,6 +2192,31 @@
       ],
       "type": "object"
     },
+    "apitypes.AppWaiting": {
+      "properties": {
+        "app": {
+          "$ref": "#/$defs/apitypes.App"
+        },
+        "connections": {
+          "items": {
+            "$ref": "#/$defs/apitypes.Connection"
+          },
+          "type": "array"
+        },
+        "secrets": {
+          "items": {
+            "$ref": "#/$defs/apitypes.Secret"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "app",
+        "connections",
+        "secrets"
+      ],
+      "type": "object"
+    },
     "apitypes.Approval": {
       "properties": {
         "app": {
@@ -3327,6 +3352,9 @@
         },
         "waiting": {
           "type": "boolean"
+        },
+        "why": {
+          "type": "string"
         }
       },
       "required": [
@@ -5132,6 +5160,37 @@
         "git_url",
         "token",
         "value"
+      ],
+      "type": "object"
+    },
+    "apitypes.DeployWaiting": {
+      "properties": {
+        "app": {
+          "type": "string"
+        },
+        "app_name": {
+          "type": "string"
+        },
+        "created_at": {
+          "format": "date-time",
+          "type": "string"
+        },
+        "grants": {
+          "items": {
+            "$ref": "#/$defs/apitypes.GrantNeeded"
+          },
+          "type": "array"
+        },
+        "id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "app",
+        "app_name",
+        "created_at",
+        "grants",
+        "id"
       ],
       "type": "object"
     },
@@ -12824,6 +12883,45 @@
       ],
       "type": "object"
     },
+    "apitypes.Waiting": {
+      "properties": {
+        "approvals": {
+          "items": {
+            "$ref": "#/$defs/apitypes.Approval"
+          },
+          "type": "array"
+        },
+        "apps": {
+          "items": {
+            "$ref": "#/$defs/apitypes.AppWaiting"
+          },
+          "type": "array"
+        },
+        "count": {
+          "type": "integer"
+        },
+        "deploys": {
+          "items": {
+            "$ref": "#/$defs/apitypes.DeployWaiting"
+          },
+          "type": "array"
+        },
+        "requests": {
+          "items": {
+            "$ref": "#/$defs/apitypes.PersonRequest"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "approvals",
+        "apps",
+        "count",
+        "deploys",
+        "requests"
+      ],
+      "type": "object"
+    },
     "apitypes.Warning": {
       "properties": {
         "code": {
@@ -15378,6 +15476,11 @@
         "tz": {
           "type": "string"
         }
+      }
+    },
+    "GET /v1/orgs/{org}/waiting": {
+      "answer": {
+        "$ref": "#/$defs/apitypes.Waiting"
       }
     },
     "GET /v1/pricing": {

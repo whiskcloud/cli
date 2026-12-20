@@ -98,6 +98,7 @@ type Connection struct {
 	Elsewhere   map[string][]string `json:"elsewhere,omitempty"`
 	Grants      []ConnectionGrant   `json:"grants"`
 	Waiting     bool                `json:"waiting"`
+	Why         string              `json:"why,omitempty"`
 	Keypair     *ConnectionKeypair  `json:"keypair,omitempty"`
 	AI          *ConnectionAI       `json:"ai,omitempty"`
 	RedirectURI string              `json:"redirect_uri,omitempty"`
