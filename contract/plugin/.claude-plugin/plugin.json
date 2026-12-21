@@ -1,7 +1,7 @@
 {
   "name": "whisk",
   "displayName": "Whisk",
-  "version": "1.0.2",
+  "version": "1.0.3",
   "description": "Build and run your own business software. Describe what your team needs to Claude, and Whisk runs it as a secure app your whole team signs in to.",
   "author": {
     "name": "Whisk",

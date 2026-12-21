@@ -27,12 +27,35 @@ In Claude or Codex, connect `https://api.whisk.run/mcp` as a custom connector.
 ## What it contains and what it sends
 
 - **The Whisk connector**, at `https://api.whisk.run/mcp`. You sign in to Whisk through OAuth the
-  first time a tool is used, and choose the business it acts for. Its tools list, build, deploy,
-  check, roll back and restart that business's apps, read their logs, runs and code, and query
-  their data. Inviting someone, giving app access, replaying a job and changing data each show
-  what will change and wait for your yes. No tool takes a password or API key: you enter those on
-  the Whisk dashboard through the link a tool gives you.
+  first time a tool is used, and choose the business it acts for. No tool takes a password or API
+  key: you enter those on the Whisk dashboard through the link a tool gives you.
 - **The build-on-whisk skill**, which tells the assistant how to use those tools.
+
+## What the tools can do
+
+Most tools only read: they list apps, check deploys and drafts, and read an app's code, logs,
+runs, tables and connections. These tools change things:
+
+- **Publish.** `build_draft` puts an app online at a link anyone with it can open for three days,
+  and replaces that draft when it builds again. `deploy_app` puts an app or website live, or
+  replaces the live version. `roll_back_app` puts an earlier version back live. `restart_app`
+  starts the live version again.
+- **Send.** `invite_member` emails an invitation to join the business. `send_feedback` sends a
+  message to the Whisk team. `replay_run` runs a failed job again, so whatever that job sends,
+  such as emails or payments, is sent again. `call_connection` sends a request to software one of
+  the business's apps already connects to, such as Xero, and only a request that app is allowed
+  to make; that can create, change, pay or delete something there.
+- **Delete or change data.** `query_database` adds, changes or removes rows in an app's database.
+  `inbox_addresses` adds or removes the email addresses an app receives mail at.
+- **Change access.** `invite_member` adds a person to the business, and `give_app_access` lets a
+  person, a group or the whole business open an app.
+- **Change settings.** `change_app_settings` changes a live app's settings, such as which other
+  apps may call it or whether it stays on, and restarts it with them.
+
+`invite_member`, `give_app_access` and `replay_run`, and `query_database` when it changes or
+removes rows, first show what would change and do nothing until you say yes. `call_connection`
+makes its request at once; the skill has the assistant ask you first when the request creates,
+changes, pays or deletes something. No tool pays for anything on Whisk or changes your plan.
 
 The plugin runs nothing on your computer. It sends what you ask the connector to do, and the app
 code the assistant writes for you, to Whisk and nowhere else.
@@ -51,10 +74,12 @@ skills/build-on-whisk/SKILL.md   how to build, check and change apps with the co
 assets/                          logo (light and dark) and composer icon
 ```
 
-OpenAI's package is a ZIP of this folder, with the files at its root, built once its checks pass:
+OpenAI's package is a ZIP of this folder, with the files at its root, and Claude's directory
+takes `plugin.json`, `README.md`, `.mcp.json` and the skill. Each is built once its checks pass:
 
 ```
 contract/plugin-zip.sh whisk-plugin.zip
+contract/plugin-zip.sh whisk-claude-plugin.zip claude
 ```
 
 Claude's directory reads this folder from `whiskcloud/cli` at `contract/plugin`.
