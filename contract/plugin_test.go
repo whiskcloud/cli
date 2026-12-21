@@ -247,8 +247,8 @@ func checkPluginServer(t *testing.T) {
 		if s.Extensions.OpenAI.Auth.Type != "oauth" {
 			t.Errorf("server %s signs in with OAuth; auth.type is %q", name, s.Extensions.OpenAI.Auth.Type)
 		}
-		if auth := s.Extensions.OpenAI.Auth; auth.Resource != s.URL || len(auth.DefaultScopes) == 0 || len(auth.ScopesSupported) == 0 || auth.RegistrationURL == "" || auth.RevocationURL == "" {
-			t.Errorf("server %s: auth needs resource (the server's url), scopesSupported, defaultScopes, registrationUrl and revocationUrl; an upload without them clears what is live. Fix: copy them from auth.whisk.run's metadata", name)
+		if auth := s.Extensions.OpenAI.Auth; auth.Resource != s.URL || len(auth.DefaultScopes) == 0 || len(auth.ScopesSupported) == 0 || auth.RegistrationURL == "" || auth.RevocationURL == "" || auth.ServerBase == "" || auth.IssSupported == nil || auth.OIDC == nil {
+			t.Errorf("server %s: auth needs resource (the server's url), scopesSupported, defaultScopes, registrationUrl, revocationUrl, authorizationServerBase, authorizationResponseIssParameterSupported and oidcEnabled; an upload without them clears what is live. Fix: copy them from auth.whisk.run's metadata", name)
 		}
 		for _, p := range authProblems(s.Extensions.OpenAI.Auth) {
 			t.Errorf("server %s: %s", name, p)
@@ -263,6 +263,9 @@ type pluginAuth struct {
 	RegistrationURL  string   `json:"registrationUrl"`
 	RevocationURL    string   `json:"revocationUrl"`
 	Resource         string   `json:"resource"`
+	ServerBase       string   `json:"authorizationServerBase"`
+	IssSupported     *bool    `json:"authorizationResponseIssParameterSupported"`
+	OIDC             *bool    `json:"oidcEnabled"`
 	ScopesSupported  []string `json:"scopesSupported"`
 	DefaultScopes    []string `json:"defaultScopes"`
 	Client           struct {

@@ -23,6 +23,9 @@
             "tokenEndpointAuthMethodsSupported": [
               "none"
             ],
+            "authorizationServerBase": "https://auth.whisk.run",
+            "authorizationResponseIssParameterSupported": true,
+            "oidcEnabled": false,
             "client": {
               "mode": "cimd"
             }
