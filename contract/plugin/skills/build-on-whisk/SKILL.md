@@ -74,7 +74,7 @@ that makes the call.
 
 `invite_member`, `give_app_access`, `replay_run` and changes made with `query_database` show the
 person what will change and wait for their yes. `call_connection` makes its call at once, so
-before one that creates, changes, pays or deletes something, tell the person what it will do and
+before one that creates, changes or deletes something, tell the person what it will do and
 wait for their yes. Never confirm on their behalf, and never invite anyone as an owner.
 
 ## What stays on the Whisk dashboard

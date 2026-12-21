@@ -42,9 +42,9 @@ runs, tables and connections. These tools change things:
   starts the live version again.
 - **Send.** `invite_member` emails an invitation to join the business. `send_feedback` sends a
   message to the Whisk team. `replay_run` runs a failed job again, so whatever that job sends,
-  such as emails or payments, is sent again. `call_connection` sends a request to software one of
+  such as emails, is sent again. `call_connection` sends a request to software one of
   the business's apps already connects to, such as Xero, and only a request that app is allowed
-  to make; that can create, change, pay or delete something there.
+  to make; that can create, change or delete something there.
 - **Delete or change data.** `query_database` adds, changes or removes rows in an app's database.
   `inbox_addresses` adds or removes the email addresses an app receives mail at.
 - **Change access.** `invite_member` adds a person to the business, and `give_app_access` lets a
@@ -55,7 +55,7 @@ runs, tables and connections. These tools change things:
 `invite_member`, `give_app_access` and `replay_run`, and `query_database` when it changes or
 removes rows, first show what would change and do nothing until you say yes. `call_connection`
 makes its request at once; the skill has the assistant ask you first when the request creates,
-changes, pays or deletes something. No tool pays for anything on Whisk or changes your plan.
+changes or deletes something. No tool pays for anything on Whisk or changes your plan.
 
 The plugin runs nothing on your computer. It sends what you ask the connector to do, and the app
 code the assistant writes for you, to Whisk and nowhere else.
