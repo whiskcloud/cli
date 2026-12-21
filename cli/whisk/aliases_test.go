@@ -30,6 +30,7 @@ func TestWordsAgentsReachFor(t *testing.T) {
 		"builds":       "whisk deploys",
 		"builds list":  "whisk deploys list",
 		"builds log":   "whisk deploys log",
+		"deploys logs": "whisk deploys log",
 		"connection":   "whisk connections",
 	} {
 		c, _, err := root.Find(strings.Fields(typed))
@@ -59,12 +60,14 @@ func TestLookupAliasesFor(t *testing.T) {
 		siblings []string
 		want     []string
 	}{
-		{"alone", "info", []string{"info"}, []string{"show", "get"}},
-		{"sibling already has show and get", "info", []string{"info", "show", "get"}, nil},
-		{"sibling aliased get", "info", []string{"info", "list", "get"}, []string{"show"}},
-		{"show takes the others", "show", []string{"show", "list"}, []string{"info", "get"}},
-		{"no sibling named", "info", nil, []string{"info", "show", "get"}},
-		{"sub not a lookup name", "list", []string{"list", "info"}, nil},
+		{"alone", "info", []string{"info"}, []string{"show", "get", "infos"}},
+		{"sibling already has show and get", "info", []string{"info", "show", "get"}, []string{"infos"}},
+		{"sibling aliased get", "info", []string{"info", "list", "get"}, []string{"show", "infos"}},
+		{"show takes the others", "show", []string{"show", "list"}, []string{"info", "get", "shows"}},
+		{"no sibling named", "info", nil, []string{"info", "show", "get", "infos"}},
+		{"a plural agents type", "log", []string{"log", "info"}, []string{"logs"}},
+		{"already plural", "logs", []string{"logs"}, nil},
+		{"a sibling has the plural", "env", []string{"env", "envs"}, nil},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
