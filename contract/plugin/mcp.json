@@ -10,6 +10,19 @@
             "type": "oauth",
             "authorizationUrl": "https://auth.whisk.run/oauth/authorize",
             "tokenUrl": "https://auth.whisk.run/oauth/token",
+            "registrationUrl": "https://auth.whisk.run/oauth/register",
+            "revocationUrl": "https://auth.whisk.run/oauth/revoke",
+            "resource": "https://api.whisk.run/mcp",
+            "scopesSupported": [
+              "whisk"
+            ],
+            "defaultScopes": [
+              "whisk"
+            ],
+            "baseScopes": [],
+            "tokenEndpointAuthMethodsSupported": [
+              "none"
+            ],
             "client": {
               "mode": "cimd"
             }

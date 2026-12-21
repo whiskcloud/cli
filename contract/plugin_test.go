@@ -91,9 +91,13 @@ func TestPluginListing(t *testing.T) {
 		t.Errorf("%d keywords; OpenAI's upload refuses more than 25", len(m.Keywords))
 	}
 	promise := regexp.MustCompile(`(?i)\b(fastest|easiest|best|world-class|first-class|guarantee[sd]?|always|never fails?|every page)\b`)
+	pricing := regexp.MustCompile(`(?i)(\$\s?\d|\b(price[sd]?|pricing|plans?|subscriptions?|free|trial|discount|promotion|offer|per (user|month|seat)|cheaper)\b)`)
 	for _, field := range []string{m.Description, m.Extensions.OpenAI.Interface.ShortDescription, m.Extensions.OpenAI.Interface.LongDescription, strings.Join(m.Extensions.OpenAI.Interface.Capabilities, "\n")} {
 		for _, p := range promise.FindAllString(field, -1) {
 			t.Errorf("the listing promises %q; OpenAI's review refuses promises the plugin cannot hold. Fix: say what it does", p)
+		}
+		for _, p := range pricing.FindAllString(field, -1) {
+			t.Errorf("the listing mentions %q; OpenAI's review refuses pricing, plans and offers in the description. Fix: leave them to the pricing page", p)
 		}
 	}
 	in := m.Extensions.OpenAI.Interface
@@ -243,6 +247,9 @@ func checkPluginServer(t *testing.T) {
 		if s.Extensions.OpenAI.Auth.Type != "oauth" {
 			t.Errorf("server %s signs in with OAuth; auth.type is %q", name, s.Extensions.OpenAI.Auth.Type)
 		}
+		if auth := s.Extensions.OpenAI.Auth; auth.Resource != s.URL || len(auth.DefaultScopes) == 0 || len(auth.ScopesSupported) == 0 || auth.RegistrationURL == "" || auth.RevocationURL == "" {
+			t.Errorf("server %s: auth needs resource (the server's url), scopesSupported, defaultScopes, registrationUrl and revocationUrl; an upload without them clears what is live. Fix: copy them from auth.whisk.run's metadata", name)
+		}
 		for _, p := range authProblems(s.Extensions.OpenAI.Auth) {
 			t.Errorf("server %s: %s", name, p)
 		}
@@ -250,10 +257,14 @@ func checkPluginServer(t *testing.T) {
 }
 
 type pluginAuth struct {
-	Type             string `json:"type"`
-	AuthorizationURL string `json:"authorizationUrl"`
-	TokenURL         string `json:"tokenUrl"`
-	RegistrationURL  string `json:"registrationUrl"`
+	Type             string   `json:"type"`
+	AuthorizationURL string   `json:"authorizationUrl"`
+	TokenURL         string   `json:"tokenUrl"`
+	RegistrationURL  string   `json:"registrationUrl"`
+	RevocationURL    string   `json:"revocationUrl"`
+	Resource         string   `json:"resource"`
+	ScopesSupported  []string `json:"scopesSupported"`
+	DefaultScopes    []string `json:"defaultScopes"`
 	Client           struct {
 		Mode     string `json:"mode"`
 		ClientID string `json:"clientId"`
