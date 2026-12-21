@@ -165,7 +165,28 @@ type doctorGateResult struct {
 	Block *output.Error
 }
 
+func unknownKeyIn(f doctor.Finding) (string, bool) {
+	_, after, found := strings.Cut(f.Message, ": unknown key ")
+	key, _, _ := strings.Cut(after, ";")
+	return strings.TrimSpace(key), found && f.Rule == "W002" && f.Level == "error"
+}
+
+func unknownKey(f doctor.Finding) bool {
+	_, ok := unknownKeyIn(f)
+	return ok
+}
+
+func unknownKeys(fs []doctor.Finding) []string {
+	return lo.FilterMap(fs, func(f doctor.Finding, _ int) (string, bool) { return unknownKeyIn(f) })
+}
+
 func gateDoctor(rep doctor.Report) doctorGateResult {
+	keys := unknownKeys(rep.Findings)
+	if len(keys) > 0 && len(keys) == rep.Errors {
+		rest := gateDoctor(doctor.Report{Warnings: rep.Warnings, Findings: lo.Reject(rep.Findings, func(f doctor.Finding, _ int) bool { return unknownKey(f) })})
+		newer := fmt.Sprintf("This CLI does not know %s in whisk.yaml, so the platform checks %s instead. Run whisk update to get a CLI that knows every key.", strings.Join(lo.Uniq(keys), ", "), lo.Ternary(len(lo.Uniq(keys)) == 1, "it", "them"))
+		return doctorGateResult{Notes: append([]string{newer}, rest.Notes...)}
+	}
 	if !rep.OK() {
 		return doctorGateResult{Block: &output.Error{Code: "DOCTOR_FAILED", Message: fmt.Sprintf("%d error(s) must be fixed before deploying.", rep.Errors), Fix: "Fix each finding (whisk doctor shows them; --fix applies the safe ones), or pass --force to push anyway.", Exit: output.ExitValidation, Details: map[string]any{"errors": rep.Errors, "warnings": rep.Warnings, "findings": nonNil(rep.Findings)}}}
 	}

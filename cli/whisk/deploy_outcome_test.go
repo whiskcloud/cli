@@ -123,6 +123,18 @@ func TestRemoteCommands(t *testing.T) {
 	}
 }
 
+func TestGateDoctorLeavesUnknownKeysToThePlatform(t *testing.T) {
+	unknown := doctor.Finding{Rule: "W002", Level: "error", Message: "/propose_secrets: unknown key propose_secrets; did you mean secrets"}
+	other := doctor.Finding{Rule: "W002", Level: "error", Message: "/name: must match pattern"}
+	got := gateDoctor(doctor.Report{Errors: 1, Findings: []doctor.Finding{unknown}})
+	if got.Block != nil || len(got.Notes) != 1 || !strings.Contains(got.Notes[0], "propose_secrets in whisk.yaml") || !strings.Contains(got.Notes[0], "whisk update") {
+		t.Errorf("unknown key alone: %+v", got)
+	}
+	if got := gateDoctor(doctor.Report{Errors: 2, Findings: []doctor.Finding{unknown, other}}); got.Block == nil {
+		t.Errorf("another error still blocks: %+v", got)
+	}
+}
+
 func TestGateDoctor(t *testing.T) {
 	observe := doctor.Finding{Rule: "W140"}
 	staff := doctor.Finding{Rule: "W180", File: "src/admin.ts"}
