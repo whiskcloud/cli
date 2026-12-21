@@ -425,7 +425,7 @@ had every build a draft allows. Signing up lifts the limit.
 Fix: Ask the person to sign up to publish the draft and keep building.
 
 ```json
-{"error":{"code":"DRAFT_BUILDS_USED","message":"This draft has had its 5 builds.","fix":"Ask the person to sign up at https://whisk.run/drafts/k3x9q2m7 to publish it and keep building.","docs":"https://skill.whisk.run/errors/DRAFT_BUILDS_USED","details":{"limit":5,"claim_url":"https://whisk.run/drafts/k3x9q2m7"}}}
+{"error":{"code":"DRAFT_BUILDS_USED","message":"This person's drafts have had their 50 builds.","fix":"Ask the person to sign up at https://whisk.run/drafts/k3x9q2m7 to publish it and keep building.","docs":"https://skill.whisk.run/errors/DRAFT_BUILDS_USED","details":{"limit":50,"claim_url":"https://whisk.run/drafts/k3x9q2m7"}}}
 ```
 
 ## DRAFTS_BUSY
@@ -433,7 +433,8 @@ Fix: Ask the person to sign up to publish the draft and keep building.
 Status: 429 · Surface: api
 
 When: more drafts were started in the last hour, across everyone not signed in, than Whisk
-builds before people sign up. Drafts already started keep building.
+builds before people sign up, or one internet address started five in a day. Drafts already
+started keep building.
 
 Fix: Ask the person to sign up to Whisk and build the app in their business, or try again in an
 hour.
@@ -442,17 +443,31 @@ hour.
 {"error":{"code":"DRAFTS_BUSY","message":"Whisk started as many drafts as it builds in an hour.","fix":"Ask the person to sign up to Whisk and build the app in their business, or try again in an hour.","docs":"https://skill.whisk.run/errors/DRAFTS_BUSY","details":{"limit":30}}}
 ```
 
+## DRAFT_STORED
+
+Status: 409 · Surface: api
+
+When: a chat assistant that is not signed in asks to build a draft nobody kept within its seven
+days. The app is switched off and stored until `details.deleted_at`, then deleted.
+
+Fix: Ask the person to sign up at `details.claim_url`. The app comes back as it was, in their
+business.
+
+```json
+{"error":{"code":"DRAFT_STORED","message":"Job Tracker was not kept within seven days, so it is switched off and stored until 4 January 2027.","fix":"Ask the person to sign up at https://whisk.run/drafts/k3x9q2m7: the app comes back as it was, in their business.","docs":"https://skill.whisk.run/errors/DRAFT_STORED","details":{"app":"job-tracker","claim_url":"https://whisk.run/drafts/k3x9q2m7","deleted_at":"2027-01-04T00:00:00Z"}}}
+```
+
 ## DRAFT_GONE
 
 Status: 410 · Surface: api
 
 When: a draft's sign-up page was opened after the draft was claimed or deleted. A draft nobody
-claims is deleted three days after it was started.
+claims is deleted two weeks after it was started. Also when a `draft_key` answers to no draft.
 
 Fix: Ask the chat assistant to build the app again.
 
 ```json
-{"error":{"code":"DRAFT_GONE","message":"This draft was deleted three days after it was started.","fix":"Ask the chat assistant to build the app again.","docs":"https://skill.whisk.run/errors/DRAFT_GONE","details":{}}}
+{"error":{"code":"DRAFT_GONE","message":"Nobody signed up to keep this draft, so it was deleted two weeks after it was started.","fix":"Ask the chat assistant to build the app again.","docs":"https://skill.whisk.run/errors/DRAFT_GONE","details":{}}}
 ```
 
 ## PRIVATE_START_ENDED

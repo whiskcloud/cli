@@ -5573,6 +5573,10 @@
         "business": {
           "type": "string"
         },
+        "deleted_at": {
+          "format": "date-time",
+          "type": "string"
+        },
         "expires_at": {
           "format": "date-time",
           "type": "string"
@@ -5593,6 +5597,7 @@
       "required": [
         "app",
         "business",
+        "deleted_at",
         "expires_at",
         "name",
         "orgs",

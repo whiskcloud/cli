@@ -26,8 +26,9 @@ In Claude or Codex, connect `https://api.whisk.run/mcp` as a custom connector.
 
 ## What it contains and what it sends
 
-- **The Whisk connector**, at `https://api.whisk.run/mcp`. You sign in to Whisk through OAuth the
-  first time a tool is used, and choose the business it acts for. No tool takes a password or API
+- **The Whisk connector**, at `https://api.whisk.run/mcp`. You can build a
+  draft before you sign in. For anything else you sign in to Whisk through OAuth the first time it
+  is needed, and choose the business it acts for. No tool takes a password or API
   key: you enter those on the Whisk dashboard through the link a tool gives you.
 - **The build-on-whisk skill**, which tells the assistant how to use those tools.
 
@@ -36,8 +37,9 @@ In Claude or Codex, connect `https://api.whisk.run/mcp` as a custom connector.
 Most tools only read: they list apps, check deploys and drafts, and read an app's code, logs,
 runs, tables and connections. These tools change things:
 
-- **Publish.** `build_draft` puts an app online at a link anyone with it can open for three days,
-  and replaces that draft when it builds again. `deploy_app` puts an app or website live, or
+- **Publish.** `build_draft` runs an app at a private link for seven days, and replaces that draft
+  when it builds again. A draft nobody signs up to keep is switched off after seven days and
+  deleted seven days later. `deploy_app` puts an app or website live, or
   replaces the live version. `roll_back_app` puts an earlier version back live. `restart_app`
   starts the live version again.
 - **Send.** `invite_member` emails an invitation to join the business. `send_feedback` sends a

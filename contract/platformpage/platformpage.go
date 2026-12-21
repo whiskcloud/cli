@@ -99,7 +99,7 @@ const style = `:root{color-scheme:light}*{box-sizing:border-box}` +
 	`h1{margin:0 0 .75rem;font:400 1.75rem/1.2 Georgia,"Times New Roman",serif;letter-spacing:-.01em}` +
 	`p{margin:.5rem 0;color:#4c5670}` +
 	`.small{margin-top:1.25rem;padding-top:1rem;border-top:1px solid #e6e1d3;font-size:.8rem}` +
-	`.offer{margin:1.25rem 0 0;padding:.75rem 1rem;background:#fdf6e3;border-left:3px solid #e3a92b;` +
+	`.offer{margin:1.25rem 0 0;padding:.75rem 1rem;background:#fdf6e3;` +
 	`border-radius:6px;color:#14213d;font-size:.95rem}.offer a{color:#8a5a00;font-weight:600}` +
 	`code{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:.9em;color:#14213d}` +
 	`.account{margin-top:1.25rem;color:#14213d}.account a{color:#8a5a00;font-weight:600}` +

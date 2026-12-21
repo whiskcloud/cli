@@ -8,6 +8,7 @@ type DraftInfo struct {
 	App       string    `json:"app"`
 	URL       string    `json:"url"`
 	ExpiresAt time.Time `json:"expires_at"`
+	DeletedAt time.Time `json:"deleted_at"`
 	Orgs      []Org     `json:"orgs"`
 }
 
