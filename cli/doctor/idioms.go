@@ -162,6 +162,15 @@ func fileRouteExists(r Repo, routePath string) bool {
 	return false
 }
 
+func namesPort(text string) bool {
+	return strings.Contains(text, "$PORT") || strings.Contains(text, "${PORT")
+}
+
+func declaresOnly(line string) bool {
+	word, _, _ := strings.Cut(line, " ")
+	return slices.Contains([]string{"ARG", "ENV", "EXPOSE", "HEALTHCHECK", "LABEL"}, strings.ToUpper(word))
+}
+
 func portRead(r Repo) (bool, string) {
 	if r.Stack.Framework == "next" {
 		return true, "package.json"
@@ -175,12 +184,12 @@ func portRead(r Repo) (bool, string) {
 	}
 	for _, name := range dockerfiles(r) {
 		for _, line := range instructions(r) {
-			if (strings.HasPrefix(line, "CMD") || strings.HasPrefix(line, "ENTRYPOINT")) && strings.Contains(line, "$PORT") || strings.Contains(line, "${PORT") {
+			if namesPort(line) && !declaresOnly(line) {
 				return true, name
 			}
 		}
 	}
-	if pkg := r.Read("package.json"); pkg != nil && (strings.Contains(string(pkg), "$PORT") || strings.Contains(string(pkg), "${PORT")) {
+	if pkg := r.Read("package.json"); pkg != nil && (namesPort(string(pkg))) {
 		return true, "package.json"
 	}
 	return false, ""

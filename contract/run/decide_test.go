@@ -38,6 +38,7 @@ func TestSpawnReported(t *testing.T) {
 		{"crash", crash, nil, crash},
 		{"failure", boom, nil, boom},
 		{"failure once stopped", boom, context.Canceled, nil},
+		{"panic once stopped", Panic{Value: "x"}, context.Canceled, Panic{Value: "x"}},
 	} {
 		if got := spawnReported(tc.err, tc.ctxErr); !errors.Is(got, tc.want) {
 			t.Errorf("%s: spawnReported = %v, want %v", tc.name, got, tc.want)

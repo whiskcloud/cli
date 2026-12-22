@@ -137,6 +137,7 @@ func Run(ctx context.Context, asked Options, appCmd []string) error {
 	}
 	children, err := s.launch(ctx, o, m, env, appCmd)
 	if err != nil {
+		s.shutDown(children, servers)
 		return err
 	}
 	run.Spawn(ctx, "stub health check", func(ctx context.Context) error {
@@ -172,13 +173,10 @@ func (s *stub) launch(ctx context.Context, o Options, m manifest.Manifest, env, 
 		return nil, err
 	}
 	if err := s.migrate(ctx, o, m, env, appCmd); err != nil {
-		return nil, err
+		return engine, err
 	}
 	apps, err := s.startApp(ctx, o, m, env, appCmd)
-	if err != nil {
-		return nil, err
-	}
-	return slices.Concat(engine, apps), nil
+	return slices.Concat(engine, apps), err
 }
 
 func (s *stub) shutDown(children []*run.Cmd, servers []*http.Server) {
@@ -235,16 +233,17 @@ func (s *stub) startApp(ctx context.Context, o Options, m manifest.Manifest, env
 		return nil, fmt.Errorf("start app: %v", err)
 	}
 	s.logf("app started (pid %d): %s", cmd.Process.Pid, strings.Join(appCmd, " "))
-	workers := make([]*run.Cmd, len(m.Workers))
-	for i, w := range m.Workers {
+	started := make([]*run.Cmd, 1, 1+len(m.Workers))
+	started[0] = cmd
+	for _, w := range m.Workers {
 		wcmd := command(ctx, w.Command, WorkerEnv(env, w, o.DirectURL), "worker:"+w.Name, o.Log)
 		if err := wcmd.Start(); err != nil {
-			return nil, fmt.Errorf("start worker %s: %v", w.Name, err)
+			return started, fmt.Errorf("start worker %s: %v", w.Name, err)
 		}
-		workers[i] = wcmd
+		started = append(started, wcmd)
 		s.logf("worker %s started (pid %d): %s", w.Name, wcmd.Process.Pid, w.Command)
 	}
-	return slices.Concat([]*run.Cmd{cmd}, workers), nil
+	return started, nil
 }
 
 func waitAtMost(c *exec.Cmd, grace time.Duration) bool {

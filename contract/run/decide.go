@@ -11,15 +11,20 @@ import (
 	"github.com/whisk-run/contract/retry"
 )
 
+func panicked(err error) bool {
+	var p Panic
+	return errors.As(err, &p)
+}
+
 func reported(err, cause error) error {
-	if errors.Is(cause, context.Canceled) {
+	if errors.Is(cause, context.Canceled) && !panicked(err) {
 		return nil
 	}
 	return err
 }
 
 func spawnReported(err, ctxErr error) error {
-	if ctxErr != nil {
+	if ctxErr != nil && !panicked(err) {
 		return nil
 	}
 	return err

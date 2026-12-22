@@ -51,21 +51,17 @@ func targetOf(base, path string, b *url.URL, baseErr error, p *url.URL, pathErr 
 	if prefix == "" {
 		return u, nil
 	}
-	return underPrefix(prefix, b, p, u), nil
+	return underPrefix(prefix, b, u), nil
 }
 
-func underPrefix(prefix string, b, p, u *url.URL) *url.URL {
+func underPrefix(prefix string, b, u *url.URL) *url.URL {
 	joined := prefix + u.Path
-	return &url.URL{Scheme: u.Scheme, Opaque: u.Opaque, User: u.User, Host: u.Host, Path: joined, RawPath: rawUnder(b, p, joined), OmitHost: u.OmitHost,
+	return &url.URL{Scheme: u.Scheme, Opaque: u.Opaque, User: u.User, Host: u.Host, Path: joined, RawPath: rawUnder(b, u), OmitHost: u.OmitHost,
 		ForceQuery: u.ForceQuery, RawQuery: u.RawQuery, Fragment: u.Fragment, RawFragment: u.RawFragment}
 }
 
-func rawUnder(b, p *url.URL, joined string) string {
-	if p.RawPath == "" {
-		return ""
-	}
-	plain := &url.URL{Path: joined}
-	return strings.TrimRight(b.EscapedPath(), "/") + plain.EscapedPath()
+func rawUnder(b, u *url.URL) string {
+	return strings.TrimRight(b.EscapedPath(), "/") + u.EscapedPath()
 }
 
 type headerLine struct {

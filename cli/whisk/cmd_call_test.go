@@ -20,6 +20,7 @@ func TestCallTarget(t *testing.T) {
 	}{
 		{"https://site--acme.whisk.page", "/cms/api/pages?limit=5", "https://site--acme.whisk.page/cms/api/pages?limit=5"},
 		{"https://shop.example.com/", "/cms/api/product-pages/4", "https://shop.example.com/cms/api/product-pages/4"},
+		{"https://acme.example/shop", "/files/a%2Fb?x=1", "https://acme.example/shop/files/a%2Fb?x=1"},
 		{"https://site--acme.whisk.page", "/a/../b", "https://site--acme.whisk.page/b"},
 		{"https://site--acme.whisk.page", "https://evil.example/x", ""},
 		{"https://site--acme.whisk.page", "//evil.example/x", ""},

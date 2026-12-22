@@ -1,6 +1,7 @@
 package doctor
 
 import (
+	"cmp"
 	"fmt"
 	"slices"
 	"strings"
@@ -50,8 +51,11 @@ func scannedForSecrets(f File) bool {
 }
 
 func secretsIn(file string, findings []report.Finding) []secretHit {
-	return lo.Map(findings, func(finding report.Finding, _ int) secretHit {
+	hits := lo.Map(findings, func(finding report.Finding, _ int) secretHit {
 		return secretHit{Rule: finding.RuleID, File: file, Line: finding.StartLine + 1}
+	})
+	return slices.SortedStableFunc(slices.Values(hits), func(a, b secretHit) int {
+		return cmp.Or(cmp.Compare(a.Line, b.Line), cmp.Compare(a.Rule, b.Rule))
 	})
 }
 

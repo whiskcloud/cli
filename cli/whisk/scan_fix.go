@@ -74,7 +74,7 @@ func packageFix(found []lockedFinding) fixPackage {
 }
 
 func fixableAt(f api.PackageFinding) (ecosystem, lockfile string, ok bool) {
-	if f.Where != "source" || f.Path == "" || f.Fixed == "" {
+	if f.Path == "" || f.Fixed == "" {
 		return "", "", false
 	}
 	p := path.Clean(strings.TrimPrefix(f.Path, "/"))

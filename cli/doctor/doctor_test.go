@@ -18,6 +18,7 @@ import (
 	"github.com/whisk-run/cli/internal/config"
 	"github.com/whisk-run/contract/apitypes"
 	rules "github.com/whisk-run/contract/doctor"
+	"github.com/zricethezav/gitleaks/v8/report"
 )
 
 var passing = map[string]string{
@@ -410,6 +411,25 @@ func TestW020Loopback(t *testing.T) {
 	rep := runDoctor(t, files, false)
 	if !has(rep, "W020") {
 		t.Errorf("loopback listen not reported: %+v", rep.Findings)
+	}
+}
+
+func TestNamingThePortWithoutReadingIt(t *testing.T) {
+	for line, reads := range map[string]bool{
+		"EXPOSE ${PORT}": false, "expose $PORT": false, "ENV ADDRESS=0.0.0.0:${PORT}": false, "HEALTHCHECK CMD curl localhost:${PORT}": false,
+		"CMD [\"sh\",\"-c\",\"serve --port ${PORT}\"]": true, "ENTRYPOINT serve --port $PORT": true,
+	} {
+		if got := namesPort(line) && !declaresOnly(line); got != reads {
+			t.Errorf("%s: reads the port = %v, want %v", line, got, reads)
+		}
+	}
+}
+
+func TestSecretsComeInLineOrder(t *testing.T) {
+	got := secretsIn("a.ts", []report.Finding{{RuleID: "b", StartLine: 4}, {RuleID: "z", StartLine: 1}, {RuleID: "a", StartLine: 4}})
+	want := []secretHit{{"z", "a.ts", 2}, {"a", "a.ts", 5}, {"b", "a.ts", 5}}
+	if !slices.Equal(got, want) {
+		t.Errorf("secretsIn = %v, want %v", got, want)
 	}
 }
 

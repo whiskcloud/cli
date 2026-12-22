@@ -186,7 +186,11 @@ func announceNote(ctx context.Context, requestID string, noteID int64) {
 func deleteNote(db *DB) http.HandlerFunc {
 	return func(w http.ResponseWriter, req *http.Request) {
 		who := identityFrom(req.Header)
-		id, _ := strconv.ParseInt(chi.URLParam(req, "id"), 10, 32)
+		id, err := strconv.ParseInt(chi.URLParam(req, "id"), 10, 64)
+		if err != nil {
+			refuse(w, deleteRefusal(who, Note{}, false))
+			return
+		}
 		note, found, err := db.GetNote(req.Context(), callerOf(who), id)
 		if err != nil {
 			respond(w, nil, err)

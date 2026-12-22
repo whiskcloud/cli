@@ -637,7 +637,7 @@ func w063(r Repo, c Context) outcome {
 	}
 	findings := slices.Concat(lockFindings(c), scanFindings(c))
 	return outcome{findings: lo.FilterMap(toFix(findings), func(g packageGroup, _ int) (Finding, bool) {
-		if g.Where == "source" && c.LockCheck == nil && !stillPinned(r.Read(g.Path), g.Path, g.Package, g.Version) {
+		if !onlyInImage(g.PackageFinding) && c.LockCheck == nil && !stillPinned(r.Read(g.Path), g.Path, g.Package, g.Version) {
 			return Finding{}, false
 		}
 		return vulnerable(g), true
@@ -662,8 +662,10 @@ func scanFindings(c Context) []api.PackageFinding {
 	if c.Packages.Scan == nil {
 		return nil
 	}
-	return lo.Filter(c.Packages.Scan.Findings, func(f api.PackageFinding, _ int) bool { return f.Where == "image" || c.LockCheck == nil })
+	return lo.Filter(c.Packages.Scan.Findings, func(f api.PackageFinding, _ int) bool { return onlyInImage(f) || c.LockCheck == nil })
 }
+
+func onlyInImage(f api.PackageFinding) bool { return f.Where == "image" && f.Ecosystem == "" }
 
 func vulnerable(g packageGroup) Finding {
 	file, where := vulnerableAt(g)
@@ -672,7 +674,7 @@ func vulnerable(g packageGroup) Finding {
 }
 
 func vulnerableAt(g packageGroup) (file, where string) {
-	if g.Where == "image" {
+	if onlyInImage(g.PackageFinding) {
 		return "Dockerfile", "the live image"
 	}
 	return g.Path, "the lockfile"
@@ -711,7 +713,7 @@ func withAnother(g packageGroup, f api.PackageFinding) packageGroup {
 
 func withLiveReach(check, live []api.PackageFinding) []api.PackageFinding {
 	judged := lo.Filter(live, func(f api.PackageFinding, _ int) bool {
-		return f.Where == "source" && (f.Reach == api.ReachCalled || f.Reach == api.ReachNotCalled)
+		return !onlyInImage(f) && (f.Reach == api.ReachCalled || f.Reach == api.ReachNotCalled)
 	})
 	reach := lo.FromEntries(lo.FlatMap(judged, func(f api.PackageFinding, _ int) []lo.Entry[string, api.PackageReach] {
 		return lo.Map(advisoryKeys(f), func(k string, _ int) lo.Entry[string, api.PackageReach] {

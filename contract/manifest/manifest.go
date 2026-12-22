@@ -441,7 +441,7 @@ func dedupe(ps Problems) Problems {
 		}
 	})
 	kept := over.KeepAt(ps, func(i int, _ Problem) bool { return first[keys[i]] == i })
-	return slices.SortedStableFunc(slices.Values(kept), func(a, b Problem) int { return cmp.Compare(a.Path, b.Path) })
+	return slices.SortedStableFunc(slices.Values(kept), func(a, b Problem) int { return cmp.Or(cmp.Compare(a.Path, b.Path), cmp.Compare(a.Message, b.Message)) })
 }
 
 type schemaNode struct {

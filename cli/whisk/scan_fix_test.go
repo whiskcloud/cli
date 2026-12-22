@@ -20,6 +20,7 @@ func TestPlanScanFix(t *testing.T) {
 	image := finding("libzstd1", "", "1.5.4", "1.5.4+deb12u1", "high", "image", "", "CVE-2026-124851")
 	stdlib := finding("stdlib", "Go", "1.24.1", "1.24.5", "high", "source", "go.mod", "GO-2026-1")
 	uv := finding("jinja2", "PyPI", "3.1.4", "3.1.6", "high", "source", "api/uv.lock", "CVE-2026-2")
+	compiled := finding("golang.org/x/net", "Go", "0.62.0", "0.64.0", "high", "image", "server-go/go.mod", "CVE-2026-97044")
 	notCalled := spawn
 	notCalled.Reach = api.ReachNotCalled
 	outside := finding("left-pad", "npm", "1.0.0", "1.0.1", "high", "source", "../other/package-lock.json", "CVE-2026-3")
@@ -40,6 +41,11 @@ func TestPlanScanFix(t *testing.T) {
 			Dir: ".", Ecosystem: supply.Go, Lockfile: "go.mod",
 			Packages: []fixPackage{{Name: "github.com/jackc/pgx/v5", From: "5.7.2", Fixed: "5.9.2", ID: "CVE-2026-33815, CVE-2026-41889", Severity: "high"}},
 			Commands: [][]string{{"go", "get", "github.com/jackc/pgx/v5@v5.9.2"}, {"go", "mod", "tidy"}},
+		}}, 0},
+		{"a live package is updated in the lockfile that names it", []api.PackageFinding{compiled}, []fixStep{{
+			Dir: "server-go", Ecosystem: supply.Go, Lockfile: "server-go/go.mod",
+			Packages: []fixPackage{{Name: "golang.org/x/net", From: "0.62.0", Fixed: "0.64.0", ID: "CVE-2026-97044", Severity: "high"}},
+			Commands: [][]string{{"go", "get", "golang.org/x/net@v0.64.0"}, {"go", "mod", "tidy"}},
 		}}, 0},
 		{"a uv lockfile", []api.PackageFinding{uv}, []fixStep{{
 			Dir: "api", Ecosystem: supply.PyPI, Lockfile: "api/uv.lock",
