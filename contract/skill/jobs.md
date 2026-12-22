@@ -55,6 +55,12 @@ own app's functions (`INVOKE_FOREIGN`). Runs that sleep or wait count toward you
 flight, so set `concurrency` at or below it. The full table, with limits:
 https://skill.whisk.run/workflows.md.
 
+**Long work.** Whisk sees work only while a step's request is open, so do the work inside the step
+and answer when it is done. Work a step starts and leaves behind (a goroutine, a thread, a child
+process) looks idle: the app may sleep or be replaced under it. A deploy waits up to 15 minutes for
+the steps that are running, so split longer work into steps of a few minutes, save progress as it
+goes, and carry on from there when a step starts again.
+
 **Idempotency.** Runs retry and events can repeat. Key inserts on an id from the event, use
 `ON CONFLICT DO NOTHING`, and make every step safe to run twice. Retries default to 3 with
 backoff; a run that still fails is parked (`RUN_PARKED`) and the owner is notified; fix and
