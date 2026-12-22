@@ -111,7 +111,7 @@ func (s *session) installRelease(base, exe, served string, result map[string]any
 
 func (s *session) verifySums(base string, sums []byte) (bool, error) {
 	pinned := release.Pinned([]string{ReleasePublicKey, ReleasePublicKeyNext})
-	keyed := len(pinned) > 0
+	keyed := ReleasePublicKey != ""
 	if !keyed {
 		s.printer.Progress("this build embeds no release key; verifying the checksum only")
 		return false, nil
