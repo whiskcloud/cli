@@ -135,6 +135,18 @@ func TestFailure(t *testing.T) {
 	if k := Failure("fatal: Authentication failed for 'https://x/'\nfatal: the remote end hung up unexpectedly", PushUnknown); k != "auth" {
 		t.Errorf("a refused credential that hangs up is still auth: %s", k)
 	}
+	for _, c := range []struct{ status, want string }{
+		{"400", "refused"}, {"403", "refused"}, {"404", "refused"}, {"409", "refused"}, {"422", "refused"},
+		{"401", "network"}, {"408", "network"}, {"429", "network"}, {"503", "network"},
+	} {
+		stderr := "remote: BRANCH_RESERVED: upstream is Whisk's.\nremote: Work on a branch of your own.\nfatal: unable to access 'https://git.whisk.run/01J/a1.git/': The requested URL returned error: " + c.status
+		if k := Failure(stderr, PushUnknown); k != c.want {
+			t.Errorf("HTTP %s: %s, want %s", c.status, k, c.want)
+		}
+		if said := Refusal(stderr); said != "BRANCH_RESERVED: upstream is Whisk's. Work on a branch of your own." {
+			t.Errorf("refusal: %q", said)
+		}
+	}
 	if k := Failure("something else", PushUnknown); k != "other" {
 		t.Errorf("other: %s", k)
 	}

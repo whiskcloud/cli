@@ -1,6 +1,7 @@
 package whisk
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"net/url"
@@ -226,10 +227,17 @@ func pushFailed(res gitcmd.Result, outcome gitcmd.PushOutcome, summary string, t
 		return pushUnreachable(lastLine(tail), took, details)
 	case "auth":
 		return output.New("AUTH_REQUIRED", "The platform refused the token for git push.", "Run whisk login again and approve the code for this app (or the whole org), then retry.", details)
+	case "refused":
+		return pushRefused(gitcmd.Refusal(res.Stderr), lastLine(tail), details)
 	case "rejected":
 		return &output.Error{Code: "INVALID_REQUEST", Message: "The platform rejected the push: " + orDash(summary) + ".", Fix: "Read the server's lines in details.git, fix the cause, and run whisk deploy again.", Docs: werrors.DocsBase + "INVALID_REQUEST", Details: details, Exit: output.ExitValidation}
 	}
 	return fmt.Errorf("git push failed (exit %d): %s", res.ExitCode, lastLine(tail))
+}
+
+func pushRefused(said, line string, details map[string]any) *output.Error {
+	return &output.Error{Code: "INVALID_REQUEST", Message: endedSentence("The platform refused the push: " + cmp.Or(said, line)), Fix: "Do what the platform's answer says, then run whisk deploy again. Retrying alone will not help.",
+		Docs: werrors.DocsBase + "INVALID_REQUEST", Details: details, Exit: output.ExitValidation}
 }
 
 func withRequestID(err error, id string) error {

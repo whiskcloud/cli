@@ -272,12 +272,28 @@ func ParseStatus(stdout string) []string {
 	})
 }
 
+var reRefused = regexp.MustCompile(`unable to access .*returned error: 4(0[02-79]|[13-9][0-9]|2[0-8])\b`)
+
+func Refusal(stderr string) string {
+	said := slices.Collect(func(yield func(string) bool) {
+		for _, l := range strings.Split(stderr, "\n") {
+			line, remote := strings.CutPrefix(strings.TrimSpace(l), "remote:")
+			if text := strings.TrimSpace(line); remote && text != "" && !yield(text) {
+				return
+			}
+		}
+	})
+	return strings.Join(said, " ")
+}
+
 func Failure(stderr string, outcome PushOutcome) (kind string) {
 	low := strings.ToLower(stderr)
 	switch {
 	case strings.Contains(low, "ssl certificate problem"), strings.Contains(low, "unable to get local issuer certificate"),
 		strings.Contains(low, "server certificate verification failed"), strings.Contains(low, "certificate verify failed"):
 		return "tls"
+	case reRefused.MatchString(low):
+		return "refused"
 	case strings.Contains(low, "could not resolve host"), strings.Contains(low, "failed to connect"),
 		strings.Contains(low, "connection refused"), strings.Contains(low, "connection reset"),
 		strings.Contains(low, "timed out"), strings.Contains(low, "unable to access"):
