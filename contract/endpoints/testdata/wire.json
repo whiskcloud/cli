@@ -5671,6 +5671,9 @@
           "format": "date-time",
           "type": "string"
         },
+        "default_from": {
+          "type": "string"
+        },
         "dns_records": {
           "items": {
             "$ref": "#/$defs/apitypes.DNSRecord"
@@ -9684,6 +9687,17 @@
       "required": [
         "status"
       ],
+      "type": "object"
+    },
+    "apitypes.PatchEmailDomainRequest": {
+      "properties": {
+        "app": {
+          "type": "string"
+        },
+        "default_from": {
+          "type": "string"
+        }
+      },
       "type": "object"
     },
     "apitypes.PatchMemberRequest": {
@@ -15586,6 +15600,14 @@
       },
       "body": {
         "$ref": "#/$defs/apitypes.WhiskYAMLChange"
+      }
+    },
+    "PATCH /v1/orgs/{org}/email/domains/{id}": {
+      "answer": {
+        "$ref": "#/$defs/apitypes.EmailDomain"
+      },
+      "body": {
+        "$ref": "#/$defs/apitypes.PatchEmailDomainRequest"
       }
     },
     "PATCH /v1/orgs/{org}/groups/{id}": {

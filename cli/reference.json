@@ -1144,6 +1144,28 @@
     "short": "Stop sending from a domain; apps naming a from address at it are refused"
    },
    {
+    "usage": "whisk email domains set \u003cdomain\u003e",
+    "short": "Choose which app sends from a domain, and the address mail comes from when an app names none",
+    "flags": [
+     {
+      "name": "--default-from string",
+      "usage": "the sender when an app names none, such as \"Acme \u003chello@acme.com\u003e\""
+     },
+     {
+      "name": "--every-app",
+      "usage": "let every app of the business send from this domain"
+     },
+     {
+      "name": "--no-default",
+      "usage": "stop using this domain when an app names no sender"
+     },
+     {
+      "name": "--only-app string",
+      "usage": "the one app that sends from this domain"
+     }
+    ]
+   },
+   {
     "usage": "whisk email domains verify \u003cdomain\u003e",
     "short": "Check a sending domain's DNS records; it is verified once they are published"
    },

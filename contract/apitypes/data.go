@@ -31,6 +31,7 @@ type EmailDomain struct {
 	ID            string            `json:"id"`
 	Domain        string            `json:"domain"`
 	App           string            `json:"app,omitempty"`
+	DefaultFrom   string            `json:"default_from,omitempty"`
 	Status        EmailDomainStatus `json:"status"`
 	DNSRecords    []DNSRecord       `json:"dns_records"`
 	BounceRate    float64           `json:"bounce_rate"`
@@ -38,6 +39,11 @@ type EmailDomain struct {
 	VerifiedAt    time.Time         `json:"verified_at,omitzero"`
 	CheckedAt     time.Time         `json:"checked_at,omitzero"`
 	CreatedAt     time.Time         `json:"created_at"`
+}
+
+type PatchEmailDomainRequest struct {
+	App         *string `json:"app,omitempty"`
+	DefaultFrom *string `json:"default_from,omitempty"`
 }
 
 type EmailStatus struct {

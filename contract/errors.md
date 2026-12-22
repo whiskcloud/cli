@@ -4207,7 +4207,8 @@ Fix: Fix the request as described in `details.problems`.
 Status: 409 · Surface: api
 
 When: another request created or changed the same thing at the same moment, so this one could not
-be applied as sent.
+be applied as sent. Limiting a sending domain to one app answers it while other apps still send
+from the domain (`details.senders` names them).
 
 Fix: Read the current state and retry the request if it still applies.
 

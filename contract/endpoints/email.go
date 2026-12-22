@@ -13,7 +13,8 @@ var (
 	SetEmailProvider  = New[apitypes.EmailProviderRequest, apitypes.EmailProviderSet]("PUT /v1/orgs/{org}/email/provider")
 	GetEmailSend      = New[None, apitypes.EmailSend]("GET /v1/orgs/{org}/apps/{app}/email/sends/{id}")
 	AddEmailDomain    = New[apitypes.AddEmailDomainRequest, apitypes.EmailDomain]("POST /v1/orgs/{org}/email/domains")
+	PatchEmailDomain  = New[apitypes.PatchEmailDomainRequest, apitypes.EmailDomain]("PATCH /v1/orgs/{org}/email/domains/{id}")
 	SendEmail         = New[apitypes.SendEmailRequest, apitypes.EmailSent]("POST /v1/orgs/{org}/apps/{app}/email/send")
 
-	_ = public.Add(GetEmail, ListEmailDomains, VerifyEmailDomain, ResumeEmailDomain, DeleteEmailDomain, SetEmailProvider, GetEmailSend, AddEmailDomain, SendEmail)
+	_ = public.Add(GetEmail, ListEmailDomains, VerifyEmailDomain, ResumeEmailDomain, DeleteEmailDomain, SetEmailProvider, GetEmailSend, AddEmailDomain, PatchEmailDomain, SendEmail)
 )

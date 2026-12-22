@@ -182,7 +182,9 @@ app's name, with no setup; `from: "Training <training@whisk.page>"` sends as
 `training.<org>@whisk.page` instead. To send from the
 business's own domain, an owner or admin adds it with `whisk email domains add <domain>` (or under
 Settings, Email), creates the DNS records it prints, runs `whisk email domains verify <domain>`,
-and `from` names an address on it; any other domain gets `EMAIL_DOMAIN_UNVERIFIED` naming the domains that are. Set `reply_to`
+and `from` names an address on it; `whisk email domains set <domain>
+--default-from "Acme <hello@acme.com>"` makes that the sender whenever an app leaves `from` out, and
+`--only-app <app>` limits a domain to one app; any other domain gets `EMAIL_DOMAIN_UNVERIFIED` naming the domains that are. Set `reply_to`
 when people should be able to answer. Email is for transactional mail a person asked for or
 needs now, never mailings: one business may use only a share of Whisk's shared sending allowance,
 and past it sends answer `EMAIL_RATE_LIMITED` until the day or month resets.

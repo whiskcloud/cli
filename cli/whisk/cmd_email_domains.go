@@ -52,6 +52,9 @@ func emailDomainSays(d api.EmailDomain) string {
 	}
 	switch d.Status {
 	case apitypes.EmailDomainVerified:
+		if d.DefaultFrom != "" {
+			return fmt.Sprintf("%s is verified: %s from any address at it, and as %s when a message names no sender.", d.Domain, who, d.DefaultFrom)
+		}
 		return fmt.Sprintf("%s is verified: %s from any address at it.", d.Domain, who)
 	case apitypes.EmailDomainPending:
 		return fmt.Sprintf("%s is pending: its DNS records are not verified yet.", d.Domain)
@@ -82,19 +85,6 @@ func printEmailDomain(p output.Printer, w io.Writer, d api.EmailDomain) {
 
 func emailDomainNotFound(org, name, fix string) error {
 	return output.New("NOT_FOUND", fmt.Sprintf("%s is not a sending domain of %s.", name, org), fix, map[string]any{"domain": name})
-}
-
-func emailDomainsCmd(s *session) *cobra.Command {
-	domains := &cobra.Command{
-		Use:   "domains",
-		Short: "The business's own domains its apps send mail from",
-		Long: `A sending domain lets the business's apps send from an address of its own, such as
-orders@mail.yourbusiness.com, instead of the business's address on Whisk's domain. Add it, create
-the DNS records it prints at the domain's DNS host, then verify it; an app's mail then names a
-from address at it. Adding, verifying and removing need an owner or admin.`,
-	}
-	domains.AddCommand(emailDomainsListCmd(s), emailDomainsAddCmd(s), emailDomainsVerifyCmd(s), emailDomainsRemoveCmd(s))
-	return domains
 }
 
 func (s *session) emailDomainNamed(client *api.Client, org, name, fix string) (api.EmailDomain, error) {
@@ -191,6 +181,39 @@ DOMAIN_UNVERIFIED with the records in details; DNS can take up to an hour to app
 			s.printer.Result(map[string]any{"org": org, "domain": d, "records": emailDomainRecords(d)}, func(w io.Writer) { printEmailDomain(s.printer, w, d) })
 			return nil
 		},
+	}
+}
+
+func emailDomainUse(app string, everyApp bool, from string, noDefault, appGiven, fromGiven bool) (apitypes.PatchEmailDomainRequest, bool) {
+	var none string
+	in := apitypes.PatchEmailDomainRequest{}
+	switch {
+	case everyApp:
+		in.App = &none
+	case appGiven:
+		in.App = &app
+	}
+	switch {
+	case noDefault:
+		in.DefaultFrom = &none
+	case fromGiven:
+		in.DefaultFrom = &from
+	}
+	return in, in.App != nil || in.DefaultFrom != nil
+}
+
+func emailDomainsSetCommand(run func(*cobra.Command, []string) error) *cobra.Command {
+	return &cobra.Command{
+		Use:   "set <domain>",
+		Short: "Choose which app sends from a domain, and the address mail comes from when an app names none",
+		Long: `--only-app limits the domain to one app; --every-app gives it back to the whole business. Limiting
+it is refused with CONFLICT while other apps still send from it. --default-from names the sender
+of mail whose app names none: on a domain of the whole business it is every app's, and on one app's
+domain it is that app's and wins there. --no-default clears it. DNS records and verification stay.`,
+		Example: `  whisk email domains set acme.com --default-from "Acme <hello@acme.com>"
+  whisk email domains set clinic.com --only-app clinic`,
+		Args: cobra.ExactArgs(1),
+		RunE: run,
 	}
 }
 
