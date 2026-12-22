@@ -173,6 +173,8 @@ func sortedKeys(m map[string]string) []string {
 	return slices.Sorted(maps.Keys(m))
 }
 
+const Gitattributes = "* text=auto eol=lf\n"
+
 var GitignoreLines = []string{".whisk/dev/", ".env", ".env.*", "!.env.example"}
 
 func MergeGitignore(existing string) (string, []string) {

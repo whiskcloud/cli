@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 
 	"github.com/samber/lo"
 	"github.com/spf13/cobra"
@@ -94,6 +95,15 @@ func initGitignore(dir string) (string, bool, error) {
 	return note, false, nil
 }
 
+func initGitattributes(dir string) ([]string, error) {
+	_, err := os.Lstat(filepath.Join(dir, ".gitattributes"))
+	exists := err == nil
+	if exists {
+		return nil, nil
+	}
+	return []string{".gitattributes"}, safefile.Write(dir, ".gitattributes", []byte(scaffold.Gitattributes), 0o644)
+}
+
 func (s *session) runInit(f initFlags) error {
 	dir := s.env.Dir
 	slug, refusal := initSlug(f.name, filepath.Base(dir))
@@ -126,11 +136,15 @@ func (s *session) runInit(f initFlags) error {
 	if err != nil {
 		return err
 	}
+	attributes, err := initGitattributes(dir)
+	if err != nil {
+		return err
+	}
 	graphs, err := initGraphs(dir, m.Functions)
 	if err != nil {
 		return err
 	}
-	wrote := initWrote(templated, !present, note, wroteGitignore, graphs)
+	wrote := initWrote(templated, !present, note, wroteGitignore, slices.Concat(attributes, graphs))
 	kept := keptManifest(present, !present, templated)
 	return s.createdInit(f, m.Name, wrote, kept, host)
 }

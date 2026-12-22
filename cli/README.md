@@ -36,7 +36,8 @@ and a test fails when the two drift.
 These need no control plane and are the whole of the hard local logic:
 
 - `whisk init [--template ts|py|go|next|astro]` — detect the stack, write a commented `whisk.yaml`, the
-  `.gitignore` entries and example graphs. It creates nothing on the platform unless `--create`;
+  `.gitignore` entries, a `.gitattributes` that keeps line endings the same everywhere, and example
+  graphs. It creates nothing on the platform unless `--create`;
   the first `whisk deploy` in an unbound folder creates the app and binds it.
 - `whisk doctor [--fix]` — every rule in `doctor-rules.md`, by convention search over the tracked
   files. Levels and fix text come from the contract, so the document and the check cannot

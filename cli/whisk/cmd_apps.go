@@ -30,8 +30,9 @@ func initCommand(run func(*cobra.Command, []string) error) *cobra.Command {
 		Use:   "init",
 		Short: "Write whisk.yaml for this directory, or copy a template into an empty one",
 		Long: `Detects the stack (package.json, pyproject.toml, go.mod, Dockerfile), writes a commented
-whisk.yaml, adds .whisk/dev/ and .env* to .gitignore and, when --template is given into an empty
-directory, copies the template. An app moving from another host keeps what its Procfile, app.json,
+whisk.yaml, adds .whisk/dev/ and .env* to .gitignore, writes a .gitattributes that keeps line
+endings the same on Windows, Mac and Linux when there is none and, when --template is given into
+an empty directory, copies the template. An app moving from another host keeps what its Procfile, app.json,
 render.yaml, railway.json, railway.toml or fly.toml says: migrate step, workers, health path,
 Dockerfile, secret names and settings, with what is left to do listed in whisk.yaml. It only
 writes files: the first whisk deploy creates the app on the platform and binds the directory, and
