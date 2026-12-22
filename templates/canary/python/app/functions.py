@@ -10,7 +10,7 @@ from .db import count_notes, record_event
 from .whisk import approval, client, log
 
 
-@client.create_function(fn_id="nightly-summary", trigger=inngest.TriggerCron(cron="0 6 * * *"))
+@client.create_function(fn_id="nightly-summary", trigger=inngest.TriggerCron(cron="7 6 * * *"))
 def nightly_summary(ctx: inngest.ContextSync) -> dict[str, Any]:
     total = ctx.step.run("count-notes", count_notes)
     day = dt.date.today().isoformat()

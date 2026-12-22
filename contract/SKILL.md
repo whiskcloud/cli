@@ -757,7 +757,7 @@ that changes functions, and fix that one before saying a schedule works.
 ```yaml
 functions:
   - name: nightly-margin
-    cron: "0 6 * * *"
+    cron: "7 6 * * *"
     tz: Pacific/Auckland
     graph: workflows/nightly-margin.graph.yaml
   - name: po-approval

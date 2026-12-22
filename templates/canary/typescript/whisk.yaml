@@ -18,7 +18,7 @@ env:
 
 functions:
   - name: nightly-summary
-    cron: "0 6 * * *"
+    cron: "7 6 * * *"
     graph: workflows/nightly-summary.graph.yaml
   - name: canary-event
     event: canary.event

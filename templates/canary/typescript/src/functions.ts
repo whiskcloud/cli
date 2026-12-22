@@ -3,7 +3,7 @@ import { asSystem, notes, recordEvent } from "./db.js";
 import { approval, inngest, log } from "./whisk.js";
 
 export const nightlySummary = inngest.createFunction(
-  { id: "nightly-summary", triggers: [{ cron: "0 6 * * *" }] },
+  { id: "nightly-summary", triggers: [{ cron: "7 6 * * *" }] },
   async ({ step }) => {
     const total = await step.run("count-notes", async () => (await asSystem((tx) => tx.select({ n: count() }).from(notes)))[0].n);
     const day = new Date().toISOString().slice(0, 10);
