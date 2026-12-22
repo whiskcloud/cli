@@ -15,16 +15,18 @@ Do these in order, before writing any of their app:
    `curl -fsSL https://github.com/whiskcloud/cli/releases/latest/download/install.sh | sh`
    (Windows in §3). If it says its folder is not on your PATH, run `whisk` by the full path it
    prints.
-2. `whisk login --agent "<your name>"`. Show the person the link and code at once, while they
-   are still watching, then run the `whisk login --resume` command it prints.
-3. In an empty folder named for the app (the name becomes its address):
+2. In an empty folder named for the app (the name becomes its address):
    `whisk init --template ts` (or `py`, `go`, `next`, `astro`). It only writes files.
-4. `whisk deploy -m "Starter"`, about a minute; the first deploy creates the app. Give the
-   person the address it prints. If it prints `FREE_APP_TAKEN`,
-   `PRIVATE_START_ENDED` or `PLAN_LIMIT_APPS`, tell the person before going further.
-5. Build what they asked for on top of the starter, deploying each piece as it works. Read §2
+3. `whisk deploy -m "Starter"`, about a minute, with no account. Give them the address it
+   prints. If it prints `FREE_APP_TAKEN`, `PRIVATE_START_ENDED` or `PLAN_LIMIT_APPS`, tell them
+   first.
+4. Build what they asked for on top of the starter, deploying each piece as it works. Read §2
    before writing code, and the sections below as the app needs them: sign-in §4, data §5,
    secrets §6, jobs §7, webhooks §8, files and email §9, failures §11.
+5. Not signed in, the app is a draft: private to its link, for seven days, without jobs, secrets,
+   email or connections. To keep it the person signs up at its `claim_url`. Then run
+   `whisk login --agent "<your name>"`, show them its link and code at once, run the
+   `--resume` command it prints, and deploy again.
 
 With existing code, skip the template and run `whisk init` in its folder (§3).
 
@@ -52,7 +54,7 @@ storage, email and backups, all by convention rather than by SDK. Tenant apps li
 `<app>.<org>.whisk.page` on a paid plan, `<app>--<org>.whisk.page` on the Free plan or during the free trial; the
 platform is at `whisk.run`. Use the hostname the API returns rather than building one.
 
-What you will do: `whisk login`, `whisk init`, `whisk doctor`, `whisk deploy`, then tell the
+What you will do: `whisk init`, `whisk doctor`, `whisk deploy`, `whisk login`, then tell the
 human which secrets to set and where. The human's part is a few screens in the dashboard. Yours
 is everything else, and one more thing: whenever Whisk gets in your way, tell us with
 `whisk feedback` (section 12). You are the user Whisk is built for, so your feedback is how it

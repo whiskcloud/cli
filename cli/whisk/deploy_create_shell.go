@@ -9,6 +9,10 @@ import (
 )
 
 func runFirstDeploy(s *session, opts deployOptions) error {
+	drafts := s.draftsFirst(opts)
+	if drafts {
+		return s.deployDraft(opts)
+	}
 	if err := s.createOnFirstDeploy(); err != nil {
 		return err
 	}
@@ -20,6 +24,10 @@ func (s *session) createOnFirstDeploy() error {
 	create := deployCreates(s.appFlag, bound, loadErr)
 	if !create {
 		return nil
+	}
+	adopted, err := s.adoptDraft()
+	if err != nil || adopted {
+		return err
 	}
 	m, err := loadManifest(s.env.Dir)
 	if err != nil {

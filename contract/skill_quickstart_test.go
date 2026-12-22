@@ -12,7 +12,7 @@ func TestSkillQuickStartDeploysFirst(t *testing.T) {
 		t.Fatalf("SKILL.md must open with ## Quick start before ## 1")
 	}
 	qs := Skill[start:first]
-	steps := []string{"whisk login", "whisk init --template", "whisk deploy", "Build what they asked for"}
+	steps := []string{"whisk init --template", "whisk deploy", "Build what they asked for", "whisk login"}
 	at := 0
 	for _, s := range steps {
 		i := strings.Index(qs[at:], s)
