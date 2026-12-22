@@ -24,6 +24,33 @@ func TestAssetNameAndSums(t *testing.T) {
 	}
 }
 
+func TestAReleaseSignedByEitherPinnedKeyIsAccepted(t *testing.T) {
+	signer, _ := GenerateKey()
+	next, _ := GenerateKey()
+	stranger, _ := GenerateKey()
+	data := []byte("abcd  whisk_linux_amd64\n")
+	for _, c := range []struct {
+		name     string
+		by       Keypair
+		pinned   []string
+		verified bool
+		refused  error
+	}{
+		{"the signer's", signer, []string{signer.Public, ""}, true, nil},
+		{"the next key's, once it signs", next, []string{signer.Public, next.Public}, true, nil},
+		{"the key before, still pinned second", signer, []string{next.Public, signer.Public}, true, nil},
+		{"a key this build never pinned", stranger, []string{signer.Public, next.Public}, false, ErrBadSignature},
+		{"the next key's on a build from before it", next, []string{signer.Public, ""}, false, ErrBadSignature},
+		{"any key's on a build that pins none", signer, []string{"", ""}, false, nil},
+	} {
+		sig, _ := Sign(c.by.Private, data)
+		ok, err := VerifyAny(c.pinned, data, sig)
+		if ok != c.verified || !errors.Is(err, c.refused) {
+			t.Errorf("%s: got %v %v", c.name, ok, err)
+		}
+	}
+}
+
 func TestSignAndVerify(t *testing.T) {
 	kp, err := GenerateKey()
 	if err != nil {

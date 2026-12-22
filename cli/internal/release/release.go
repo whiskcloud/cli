@@ -131,6 +131,20 @@ func verifyInputOf(publicB64, signatureB64 string) (verifyInput, error) {
 	return verifyInput{pub: ed25519.PublicKey(pub), sig: sig}, nil
 }
 
+func Pinned(publics []string) []string {
+	return lo.Filter(publics, func(k string, _ int) bool { return strings.TrimSpace(k) != "" })
+}
+
+func AnyVerified(tried []error) (bool, error) {
+	if len(tried) == 0 {
+		return false, nil
+	}
+	if lo.Contains(tried, nil) {
+		return true, nil
+	}
+	return false, tried[0]
+}
+
 func verdict(ok bool) (bool, error) {
 	if !ok {
 		return false, ErrBadSignature

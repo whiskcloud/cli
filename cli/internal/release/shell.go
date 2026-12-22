@@ -8,6 +8,8 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"errors"
+
+	"github.com/samber/lo"
 )
 
 func GenerateKey() (Keypair, error) {
@@ -43,6 +45,13 @@ func Verify(publicB64 string, data []byte, signatureB64 string) (verified bool, 
 		return false, nil
 	}
 	return verdict(ed25519.Verify(in.pub, data, in.sig))
+}
+
+func VerifyAny(publics []string, data []byte, signatureB64 string) (bool, error) {
+	return AnyVerified(lo.Map(Pinned(publics), func(k string, _ int) error {
+		_, err := Verify(k, data, signatureB64)
+		return err
+	}))
 }
 
 func GenerateMLDSAKey() (Keypair, error) {

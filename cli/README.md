@@ -60,7 +60,8 @@ These need no control plane and are the whole of the hard local logic:
   (`whisk/mcp.go`: JSON-RPC 2.0 by hand, protocol 2025-06-18, tools generated from the cobra
   tree). `--list` prints what it offers.
 - `whisk update` — self-update from the platform's `/dl/`: VERSION, SHA256SUMS, and
-  SHA256SUMS.sig verified under the Ed25519 key in `whisk/release_pubkey.go` when one is embedded
+  SHA256SUMS.sig verified under either Ed25519 key in `whisk/release_pubkey.go` (the one that signs
+  and the one that signs next) when one is embedded
   (`internal/release`; `cmd/whisk-sign` is what `make release-key` and `make cli-dist` run).
 - `whisk login/logout/whoami/orgs/use` and `whisk apps` — the account and app commands, offline
   where they can be (`use` binds the directory even when the platform is unreachable).
