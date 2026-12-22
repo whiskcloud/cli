@@ -34,4 +34,4 @@ if (($userPath -split ";") -notcontains $dir) {
   Write-Host "added $dir to your PATH (open a new terminal for other windows to see it)"
 }
 Write-Host "whisk $version installed to $dir\whisk.exe"
-Write-Host "next: whisk login"
+Write-Host "next: whisk deploy, from your app"

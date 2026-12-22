@@ -33,7 +33,7 @@ got=$( (sha256sum "$tmp" 2>/dev/null || shasum -a 256 "$tmp") | cut -d' ' -f1)
 install -m 0755 "$tmp" "$dir/whisk"
 echo "whisk $version installed to $dir/whisk"
 case ":$PATH:" in
-  *":$dir:"*) echo "next: whisk login" ;;
+  *":$dir:"*) echo "next: whisk deploy, from your app" ;;
   *) echo "$dir is not on your PATH: run $dir/whisk, or add it, for example: export PATH=\"$dir:\$PATH\""
-     echo "next: $dir/whisk login" ;;
+     echo "next: $dir/whisk deploy, from your app" ;;
 esac

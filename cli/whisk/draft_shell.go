@@ -25,7 +25,7 @@ func (s *session) draftsFirst(opts deployOptions) bool {
 
 func (s *session) askDraft(tool string, args map[string]any) (draftState, error) {
 	var reply draftReply
-	if err := s.anonymousClient().Do(s.ctx, "POST", "/mcp", draftCall(tool, args), &reply); err != nil {
+	if err := s.anonymousClient().Do(s.ctx, "POST", api.MCP, draftCall(tool, args), &reply); err != nil {
 		return draftState{}, wrap(err)
 	}
 	return draftAnswered(reply)

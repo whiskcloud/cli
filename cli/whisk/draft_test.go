@@ -23,6 +23,10 @@ type draftServer struct {
 }
 
 func (d *draftServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost || r.URL.Path != "/mcp" {
+		http.NotFound(w, r)
+		return
+	}
 	var in struct {
 		Params struct {
 			Name      string         `json:"name"`

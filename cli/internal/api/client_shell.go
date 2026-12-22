@@ -10,7 +10,7 @@ import (
 )
 
 func (c *Client) once(ctx context.Context, method, path string, body []byte, hasBody bool, key string) (int, string, []byte, error) {
-	req, err := http.NewRequestWithContext(ctx, method, c.Base+"/v1"+path, bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(ctx, method, address(c.Base, path), bytes.NewReader(body))
 	if err != nil {
 		return 0, "", nil, err
 	}
