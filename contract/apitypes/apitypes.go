@@ -201,6 +201,7 @@ type Deploy struct {
 	Branch           string          `json:"branch"`
 	Message          string          `json:"message"`
 	Changes          []string        `json:"changes"`
+	SecurityUpdate   bool            `json:"security_update,omitempty"`
 	Status           status.Deploy   `json:"status"`
 	Phases           []Phase         `json:"phases"`
 	Error            *werrors.Detail `json:"error,omitempty"`

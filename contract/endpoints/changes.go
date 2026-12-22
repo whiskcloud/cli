@@ -11,6 +11,7 @@ var (
 )
 
 type OrgChangesQuery struct {
+	App    string `query:"app"`
 	Cursor string `query:"cursor"`
 	Limit  int    `query:"limit"`
 }

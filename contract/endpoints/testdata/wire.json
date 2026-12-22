@@ -5100,6 +5100,9 @@
         "rehearsal": {
           "$ref": "#/$defs/apitypes.Rehearsal"
         },
+        "security_update": {
+          "type": "boolean"
+        },
         "start_ms": {
           "type": "integer"
         },
@@ -15314,6 +15317,9 @@
         "$ref": "#/$defs/apitypes.Page[apitypes.Deploy]"
       },
       "query": {
+        "app": {
+          "type": "string"
+        },
         "cursor": {
           "type": "string"
         },
