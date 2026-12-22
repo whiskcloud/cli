@@ -33,11 +33,9 @@ func startedLine(startMS *int64) string {
 }
 
 func supersededResult(ev api.DeployEvent, environment string) map[string]any {
-	result := map[string]any{"deploy_id": ev.DeployID, "status": ev.Status, "note": "A newer deploy of this environment replaced this one. Follow it with whisk deploys."}
-	if environment != "" {
-		result["environment"] = environment
-	}
-	return result
+	return lo.Assign(
+		map[string]any{"deploy_id": ev.DeployID, "status": ev.Status, "note": "A newer deploy of this environment replaced this one. Follow it with whisk deploys."},
+		entry("environment", environment != "", environment))
 }
 
 func wantsBuildLog(code, buildID string) bool {
@@ -49,10 +47,7 @@ func excerptFrom(code, buildID, buildLog string, details map[string]any) []strin
 		return gitcmd.LastLines(buildLog, 40)
 	}
 	lines := errorLines(details)
-	if len(lines) > 40 {
-		lines = lines[len(lines)-40:]
-	}
-	return lines
+	return lines[max(0, len(lines)-40):]
 }
 
 func rollbackRefusal(withData bool, args []string) error {
@@ -63,11 +58,10 @@ func rollbackRefusal(withData bool, args []string) error {
 }
 
 func rollbackRequest(env string, args []string) api.CreateDeployRequest {
-	req := api.CreateDeployRequest{Environment: env}
 	if len(args) == 1 {
-		req.DeployID = args[0]
+		return api.CreateDeployRequest{Environment: env, DeployID: args[0]}
 	}
-	return req
+	return api.CreateDeployRequest{Environment: env}
 }
 
 func rollbackProgress(d api.Deploy, loc *time.Location) string {

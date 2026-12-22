@@ -13,6 +13,7 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/whisk-run/contract/over"
 	"github.com/whisk-run/contract/run"
 )
 
@@ -56,11 +57,12 @@ func AsksFor(ps []Package, known map[string]time.Time, r Registries) []Ask {
 }
 
 func askKeys(ps []Package) []string {
-	set := map[string]bool{}
-	for _, p := range ps {
-		set[askKey(p)] = true
-	}
-	return slices.Sorted(maps.Keys(set))
+	return slices.Sorted(slices.Values(over.Unique(over.Map(ps, askKey))))
+}
+
+type aged struct {
+	key string
+	age Age
 }
 
 func askOf(key string, pending []Package, r Registries) Ask {
@@ -142,28 +144,22 @@ type Answer struct {
 }
 
 func AgesOf(known map[string]time.Time, answers []Answer) map[string]Age {
-	out := map[string]Age{}
-	for k, t := range known {
-		out[k] = Age{Published: t}
-	}
-	for _, a := range answers {
-		releases := ReleasesIn(a)
-		for _, v := range a.Ask.Versions {
-			t, err := publishedIn(a, v)
-			out[AgeKey(Package{Ecosystem: a.Ask.Ecosystem, Name: a.Ask.Name, Version: v})] = withReleases(ageOf(t, err), releases)
-		}
-	}
-	return out
+	already := over.Map(slices.Sorted(maps.Keys(known)), func(k string) aged { return aged{k, Age{Published: known[k]}} })
+	found := over.Flat(answers, answeredAges)
+	return over.Table(slices.Concat(already, found), func(a aged) (string, Age) { return a.key, a.age })
+}
+
+func answeredAges(a Answer) []aged {
+	releases := ReleasesIn(a)
+	return over.Map(a.Ask.Versions, func(v string) aged {
+		t, err := publishedIn(a, v)
+		return aged{AgeKey(Package{Ecosystem: a.Ask.Ecosystem, Name: a.Ask.Name, Version: v}), withReleases(ageOf(t, err), releases)}
+	})
 }
 
 func Learned(ages map[string]Age) map[string]time.Time {
-	out := map[string]time.Time{}
-	for k, a := range ages {
-		if a.Err == "" && !a.Published.IsZero() {
-			out[k] = a.Published
-		}
-	}
-	return out
+	dated := over.Keep(slices.Sorted(maps.Keys(ages)), func(k string) bool { return ages[k].Err == "" && !ages[k].Published.IsZero() })
+	return over.Table(dated, func(k string) (string, time.Time) { return k, ages[k].Published })
 }
 
 func withReleases(a Age, releases []Release) Age {
@@ -295,14 +291,15 @@ func clientOr(c, fallback *http.Client) *http.Client {
 }
 
 func admitted(seen, found map[string]time.Time, limit int) map[string]time.Time {
-	out := map[string]time.Time{}
-	if len(seen)+len(found) <= limit {
-		for k, t := range seen {
-			out[k] = t
-		}
-	}
-	for k, t := range found {
-		out[k] = t
-	}
-	return out
+	held := map[bool]map[string]time.Time{true: seen}[len(seen)+len(found) <= limit]
+	return over.Table(slices.Concat(datedKeys(held), datedKeys(found)), func(d dated) (string, time.Time) { return d.key, d.at })
+}
+
+type dated struct {
+	key string
+	at  time.Time
+}
+
+func datedKeys(m map[string]time.Time) []dated {
+	return over.Map(slices.Sorted(maps.Keys(m)), func(k string) dated { return dated{k, m[k]} })
 }

@@ -4,23 +4,27 @@ import (
 	"bufio"
 	"bytes"
 	"fmt"
-	"io"
 	"path/filepath"
+	"slices"
 	"strings"
 
+	"github.com/samber/lo"
 	"github.com/spf13/cobra"
 
 	"github.com/whisk-run/cli/internal/api"
 	"github.com/whisk-run/cli/internal/output"
-	"github.com/whisk-run/contract/apitypes"
-	"github.com/whisk-run/contract/endpoints"
 )
 
-func secretsSetCmd(s *session, scope *string) *cobra.Command {
-	var previews bool
-	var note, envFile string
-	var fromStdin bool
-	set := &cobra.Command{
+type secretValue struct {
+	Name, Value string
+}
+
+func allAnswered(names []string, values []secretValue) bool { return len(values) == len(names) }
+
+func allSet(values []secretValue, done []api.Secret) bool { return len(done) == len(values) }
+
+func secretsSetCommand(run func(*cobra.Command, []string) error) *cobra.Command {
+	return &cobra.Command{
 		Use:   "set NAME [NAME...] [--from-env FILE] [--note TEXT]",
 		Short: "Set secret values, read from a hidden prompt, stdin or a dotenv file",
 		Long: `Stores a new version of each secret, declaring the name first when it has none. Apps that read
@@ -34,62 +38,25 @@ echo. Otherwise it is read from stdin, so pipe it in from wherever it is kept:
 One trailing newline is dropped. With --from-env every NAME=VALUE line of a dotenv file (- for
 stdin) is set; names given as well limit it to those. The CLI never prints a value: the answer
 names each secret and its new version. Previews receive what production does.`,
-		RunE: func(cmd *cobra.Command, args []string) error {
-			org, app, err := s.secretScope(*scope)
-			if err != nil {
-				return err
-			}
-			if cmd.Flags().Changed("previews") {
-				s.printer.Result(map[string]any{"org": org, "app": app, "names": args, "previews": true}, func(w io.Writer) {
-					fmt.Fprintln(w, "Nothing to change: previews receive what production does.")
-				})
-				return nil
-			}
-			values, err := s.secretValues(args, envFile, fromStdin)
-			if err != nil {
-				return err
-			}
-			client, _, err := s.client()
-			if err != nil {
-				return err
-			}
-			done := make([]api.Secret, 0, len(values))
-			for _, v := range values {
-				sec, err := api.Send(s.ctx, client, endpoints.SetSecretValue, apitypes.SecretValueRequest{Value: v.Value, AppID: app, Note: note}, org, v.Name)
-				if err != nil {
-					if len(done) > 0 {
-						s.printer.Progress("Set before the failure: %s", strings.Join(secretNames(done), ", "))
-					}
-					return wrap(err)
-				}
-				done = append(done, sec)
-			}
-			s.printer.Result(map[string]any{"org": org, "app": app, "secrets": done}, func(w io.Writer) {
-				for _, sec := range done {
-					fmt.Fprintf(w, "Set %s (%s scope) to version %d; apps that read it restart.\n", sec.Name, sec.Scope, sec.Version)
-				}
-			})
-			return nil
-		},
+		RunE: run,
 	}
-	set.Flags().BoolVar(&previews, "previews", false, "no longer does anything: previews receive what production does")
-	_ = set.Flags().MarkDeprecated("previews", "previews receive what production does, so there is nothing to share")
-	set.Flags().StringVar(&note, "note", "", "a note kept with the new version, such as where the value came from")
-	set.Flags().StringVar(&envFile, "from-env", "", "a dotenv file of NAME=VALUE lines to set, or - for stdin")
-	set.Flags().BoolVar(&fromStdin, "stdin", false, "read the value from stdin even on a terminal, instead of prompting")
-	return set
-}
-
-type secretValue struct {
-	Name, Value string
 }
 
 func secretNames(all []api.Secret) []string {
-	out := make([]string, len(all))
-	for i, sec := range all {
-		out[i] = sec.Name
+	return lo.Map(all, func(sec api.Secret, _ int) string { return sec.Name })
+}
+
+func setBefore(done []api.Secret) []string {
+	if len(done) == 0 {
+		return nil
 	}
-	return out
+	return []string{"Set before the failure: " + strings.Join(secretNames(done), ", ")}
+}
+
+func secretSetBlocks(done []api.Secret) []reportBlock {
+	return lo.Map(done, func(sec api.Secret, _ int) reportBlock {
+		return reportBlock{Text: fmt.Sprintf("Set %s (%s scope) to version %d; apps that read it restart.", sec.Name, sec.Scope, sec.Version)}
+	})
 }
 
 type secretPlan struct{ File, Prompt bool }
@@ -155,42 +122,54 @@ func envFileReadError(path string, err error) *output.Error {
 }
 
 func stdinValue(raw []byte) string {
-	raw = bytes.TrimSuffix(raw, []byte("\n"))
-	raw = bytes.TrimSuffix(raw, []byte("\r"))
-	return string(raw)
+	return string(bytes.TrimSuffix(bytes.TrimSuffix(raw, []byte("\n")), []byte("\r")))
+}
+
+const envLineLimit = 1 << 20
+
+type envLine struct {
+	Value secretValue
+	Skip  bool
+	Bad   bool
+}
+
+func parseEnvLine(text string) envLine {
+	trimmed := strings.TrimSpace(text)
+	if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+		return envLine{Skip: true}
+	}
+	name, value, ok := strings.Cut(strings.TrimSpace(strings.TrimPrefix(trimmed, "export ")), "=")
+	if !ok || strings.TrimSpace(name) == "" {
+		return envLine{Bad: true}
+	}
+	return envLine{Value: secretValue{Name: strings.TrimSpace(name), Value: unquote(strings.TrimSpace(value))}}
 }
 
 func parseEnvFile(raw []byte) ([]secretValue, error) {
-	var out []secretValue
-	at := map[string]int{}
-	sc := bufio.NewScanner(bytes.NewReader(raw))
-	sc.Buffer(make([]byte, 0, 64<<10), 1<<20)
-	for n := 1; sc.Scan(); n++ {
-		line := strings.TrimSpace(sc.Text())
-		if line == "" || strings.HasPrefix(line, "#") {
-			continue
-		}
-		line = strings.TrimSpace(strings.TrimPrefix(line, "export "))
-		name, value, ok := strings.Cut(line, "=")
-		name = strings.TrimSpace(name)
-		if !ok || name == "" {
-			return nil, output.New("INVALID_REQUEST", fmt.Sprintf("Line %d is not NAME=VALUE.", n), "Write one NAME=VALUE per line; lines starting with # are comments.", map[string]any{"line": n})
-		}
-		value = unquote(strings.TrimSpace(value))
-		if i, seen := at[name]; seen {
-			out[i].Value = value
-			continue
-		}
-		at[name] = len(out)
-		out = append(out, secretValue{Name: name, Value: value})
+	texts := strings.Split(string(raw), "\n")
+	tooLong := slices.IndexFunc(texts, func(line string) bool { return len(line) >= envLineLimit })
+	lines := lo.Map(texts[:lo.Ternary(tooLong < 0, len(texts), tooLong)], func(line string, _ int) envLine { return parseEnvLine(line) })
+	if bad := slices.IndexFunc(lines, func(l envLine) bool { return l.Bad }); bad >= 0 {
+		return nil, output.New("INVALID_REQUEST", fmt.Sprintf("Line %d is not NAME=VALUE.", bad+1), "Write one NAME=VALUE per line; lines starting with # are comments.", map[string]any{"line": bad + 1})
 	}
-	if err := sc.Err(); err != nil {
-		return nil, output.New("INVALID_REQUEST", "The file could not be read: "+err.Error(), "Keep each line under 1 MB.", nil)
+	if tooLong >= 0 {
+		return nil, output.New("INVALID_REQUEST", "The file could not be read: "+bufio.ErrTooLong.Error(), "Keep each line under 1 MB.", nil)
 	}
-	if len(out) == 0 {
+	entries := lo.FilterMap(lines, func(l envLine, _ int) (secretValue, bool) { return l.Value, !l.Skip })
+	if len(entries) == 0 {
 		return nil, output.New("INVALID_REQUEST", "The file has no NAME=VALUE lines.", "Write one NAME=VALUE per line.", nil)
 	}
-	return out, nil
+	return latestValues(entries), nil
+}
+
+func latestValues(entries []secretValue) []secretValue {
+	latest := valuesByName(entries)
+	names := lo.Uniq(lo.Map(entries, func(v secretValue, _ int) string { return v.Name }))
+	return lo.Map(names, func(name string, _ int) secretValue { return secretValue{Name: name, Value: latest[name]} })
+}
+
+func valuesByName(values []secretValue) map[string]string {
+	return lo.SliceToMap(values, func(v secretValue) (string, string) { return v.Name, v.Value })
 }
 
 func unquote(v string) string {
@@ -201,34 +180,28 @@ func unquote(v string) string {
 }
 
 func pickSecretValues(values []secretValue, names []string) ([]secretValue, error) {
-	picked := values
-	if len(names) > 0 {
-		byName := map[string]string{}
-		for _, v := range values {
-			byName[v.Name] = v.Value
-		}
-		var missing []string
-		picked = make([]secretValue, 0, len(names))
-		for _, name := range names {
-			value, ok := byName[name]
-			if !ok {
-				missing = append(missing, name)
-				continue
-			}
-			picked = append(picked, secretValue{Name: name, Value: value})
-		}
-		if len(missing) > 0 {
-			return nil, output.New("INVALID_REQUEST", "The file has no line for "+strings.Join(missing, ", ")+".", "Add NAME=VALUE lines for them, or leave the names out to set every line.", map[string]any{"names": missing})
-		}
+	picked, err := namedValues(values, names)
+	if err != nil {
+		return nil, err
 	}
-	var empty []string
-	for _, v := range picked {
-		if v.Value == "" {
-			empty = append(empty, v.Name)
-		}
-	}
+	empty := lo.FilterMap(picked, func(v secretValue, _ int) (string, bool) { return v.Name, v.Value == "" })
 	if len(empty) > 0 {
 		return nil, output.New("INVALID_REQUEST", strings.Join(empty, ", ")+" has no value in the file.", "Give each name its value, or leave it out.", map[string]any{"names": empty})
 	}
 	return picked, nil
+}
+
+func namedValues(values []secretValue, names []string) ([]secretValue, error) {
+	if len(names) == 0 {
+		return values, nil
+	}
+	byName := valuesByName(values)
+	missing := lo.Filter(names, func(name string, _ int) bool {
+		_, ok := byName[name]
+		return !ok
+	})
+	if len(missing) > 0 {
+		return nil, output.New("INVALID_REQUEST", "The file has no line for "+strings.Join(missing, ", ")+".", "Add NAME=VALUE lines for them, or leave the names out to set every line.", map[string]any{"names": missing})
+	}
+	return lo.Map(names, func(name string, _ int) secretValue { return secretValue{Name: name, Value: byName[name]} }), nil
 }

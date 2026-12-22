@@ -1,3 +1,5 @@
+//purity:shell
+
 package main
 
 import (

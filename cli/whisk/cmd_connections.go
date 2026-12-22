@@ -1,136 +1,63 @@
 package whisk
 
 import (
-	"context"
 	"encoding/json"
 	"fmt"
-	"io"
 	"maps"
 	"net/url"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/spf13/cobra"
+
+	"github.com/samber/lo"
 
 	"github.com/whisk-run/cli/internal/api"
 	"github.com/whisk-run/cli/internal/output"
 	"github.com/whisk-run/contract/apitypes"
 	"github.com/whisk-run/contract/connect"
-	"github.com/whisk-run/contract/endpoints"
 	werrors "github.com/whisk-run/contract/errors"
 )
 
-func connectionsCmd(s *session) *cobra.Command {
-	connections := &cobra.Command{Use: "connections", Aliases: []string{"connection"}, Short: "Outside systems the app reaches through Whisk's broker",
+func connectionsCommand() *cobra.Command {
+	return &cobra.Command{Use: "connections", Aliases: []string{"connection"}, Short: "Outside systems the app reaches through Whisk's broker",
 		Long: "Outside systems the app reaches through Whisk's broker without holding their credential. " +
 			"For the app's own database, whisk db connect opens a tunnel for psql or a GUI and prints its connection string."}
+}
 
-	list := &cobra.Command{
+func connectionsListCommand(run func(*cobra.Command, []string) error) *cobra.Command {
+	return &cobra.Command{
 		Use:   "list",
 		Short: "Each connection: grants by environment, state, what waits, calls today",
 		Args:  cobra.NoArgs,
-		RunE: func(cmd *cobra.Command, args []string) error {
-			client, org, app, err := s.appClient()
-			if err != nil {
-				return err
-			}
-			all, err := api.All(s.ctx, client, endpoints.ListConnections, org, app)
-			if err != nil {
-				return wrap(err)
-			}
-			url := connectionsURL(s.dashboard(), org, app)
-			s.printer.Result(map[string]any{"org": org, "app": app, "connections": all, "url": url}, func(w io.Writer) {
-				if len(all) == 0 {
-					fmt.Fprintln(w, "This app declares no connections. Declare one under connections: in whisk.yaml (CONTRACT.md §3.1).")
-					return
-				}
-				s.printer.Table(w, []string{"NAME", "HOST", "PRODUCTION", "PREVIEWS", "WAITS FOR", "CALLS TODAY"}, connectionRows(all))
-				fmt.Fprintf(w, "A person grants, resumes and revokes them at %s\n", url)
-			})
-			return nil
-		},
+		RunE:  run,
 	}
+}
 
-	show := &cobra.Command{
+func connectionsShowCommand(run func(*cobra.Command, []string) error) *cobra.Command {
+	return &cobra.Command{
 		Use:   "show NAME",
 		Short: "Whisk's summary of what a grant allows, and how each secret is used",
 		Args:  cobra.ExactArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			client, org, app, err := s.appClient()
-			if err != nil {
-				return err
-			}
-			all, err := api.All(s.ctx, client, endpoints.ListConnections, org, app)
-			if err != nil {
-				return wrap(err)
-			}
-			c, ok := findConnection(all, args[0])
-			if !ok {
-				return output.New("NOT_FOUND", fmt.Sprintf("%s declares no connection named %s.", app, args[0]),
-					"Run whisk connections list to see the app's connections.", map[string]any{"connection": args[0], "org": org, "app": app})
-			}
-			url := connectionsURL(s.dashboard(), org, app)
-			s.printer.Result(map[string]any{"org": org, "app": app, "connection": c, "url": url}, func(w io.Writer) {
-				fmt.Fprintln(w, addressLine(c.Name, c.Summary))
-				if c.Summary.Insecure {
-					fmt.Fprintf(w, "%s the address is not https, so calls and keys cross the network readable.\n", s.printer.Warn("Warning:"))
-				}
-				if c.Summary.TokenHost != "" {
-					fmt.Fprintf(w, "It first fetches a token from %s.\n", c.Summary.TokenHost)
-				}
-				if c.Summary.SignsBody {
-					fmt.Fprintln(w, "Its recipe signs each request's body.")
-				}
-				fmt.Fprintln(w)
-				fmt.Fprintln(w, "What the app may do:")
-				s.printer.Table(w, []string{"  ACTION", "METHOD", "PATH", "THE APP CALLS THIS"}, operationRows(c.Summary.Operations))
-				fmt.Fprintln(w)
-				if len(c.Summary.Secrets) == 0 {
-					fmt.Fprintln(w, "Keys: none. The recipe sends no credential.")
-				} else {
-					fmt.Fprintln(w, "How each key is used:")
-					s.printer.Table(w, []string{"  KEY", "USE"}, secretRows(c.Summary.Secrets))
-				}
-				for _, warn := range secretWarnings(c.Summary.Secrets) {
-					fmt.Fprintf(w, "%s %s\n", s.printer.Warn("Warning:"), warn)
-				}
-				fmt.Fprintln(w, "The app may send anything these addresses accept.")
-				fmt.Fprintln(w)
-				if c.Summary.AI != nil {
-					fmt.Fprintln(w, "AI spend cap, in US dollars:")
-					s.printer.Table(w, []string{"  WINDOW", "CAP", "SPENT", "CALLS"}, aiWindowRows(c.AI))
-					fmt.Fprintln(w, "What each answer costs:")
-					s.printer.Table(w, []string{"  NUMBER AT", "PRICE"}, aiPartRows(c.Summary.AI.Parts))
-					for _, line := range aiUnreadableLines(c.AI) {
-						fmt.Fprintf(w, "%s %s\n", s.printer.Warn("Stopped:"), line)
-					}
-					fmt.Fprintln(w)
-				}
-				for _, env := range []apitypes.ConnectionEnvironment{apitypes.ConnectionProduction, apitypes.ConnectionPreviews} {
-					fmt.Fprintf(w, "%s: %s\n", env, grantLine(c, env))
-				}
-				if len(c.Unset) > 0 {
-					fmt.Fprintf(w, "Keys with no value yet: %s. Set them at %s\n", strings.Join(c.Unset, ", "), pasteURL(secretsURL(s.dashboard(), org, app), c.Unset))
-				}
-				fmt.Fprintf(w, "A person grants, resumes or revokes it at %s\n", url)
-			})
-			return nil
-		},
+		RunE:  run,
 	}
+}
 
-	grant := &cobra.Command{
+func connectionsGrantCommand(run func(*cobra.Command, []string) error) *cobra.Command {
+	return &cobra.Command{
 		Use:   "grant NAME",
 		Short: "The link where a person grants it; exits 2, always",
 		Long: `Only a person grants a connection, freshly signed in, on the app's
 connections page. The CLI never grants, so this prints the NEEDS_HUMAN block with that page
 and exits 2. Relay it to the human and say plainly what each operation lets the app do.`,
 		Args: cobra.ExactArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error { return grantRun(s, args[0]) },
+		RunE: run,
 	}
+}
 
-	var env string
-	var all bool
-	pause := &cobra.Command{
+func connectionsPauseCommand(run func(*cobra.Command, []string) error) *cobra.Command {
+	return &cobra.Command{
 		Use:   "pause NAME [--env production|previews] | pause --all",
 		Short: "Stop a connection's calls now, or every connection's in the business with --all",
 		Long: `Pausing only takes access away, so an agent may: it is the first thing to do when an app may be
@@ -138,50 +65,12 @@ misbehaving. Calls stop at once; a call already on its way finishes. Without --e
 connection is paused in every environment. --all pauses every connection of every app in the
 business. Resuming is a person's, in the dashboard.`,
 		Args: cobra.MaximumNArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			name, environment, err := pausePlan(args, all, env)
-			if err != nil {
-				return err
-			}
-			if all {
-				client, org, err := s.orgClient()
-				if err != nil {
-					return err
-				}
-				out, err := api.Call(s.ctx, client, endpoints.PauseOrgConnections, org)
-				if err != nil {
-					return wrap(err)
-				}
-				s.printer.Result(map[string]any{"org": org, "all": true, "changed": out.Changed}, func(w io.Writer) {
-					fmt.Fprintln(w, pauseSentence("", "", out.Changed))
-				})
-				return nil
-			}
-			client, org, app, err := s.appClient()
-			if err != nil {
-				return err
-			}
-			out, err := client.PauseConnection(s.ctx, org, app, name, environment)
-			if err != nil {
-				return wrap(err)
-			}
-			url := connectionsURL(s.dashboard(), org, app)
-			s.printer.Result(map[string]any{"org": org, "app": app, "name": name, "environment": string(environment), "changed": out.Changed, "url": url}, func(w io.Writer) {
-				fmt.Fprintln(w, pauseSentence(name, environment, out.Changed))
-				if out.Changed > 0 {
-					fmt.Fprintf(w, "An owner or admin resumes it at %s\n", url)
-				}
-			})
-			return nil
-		},
+		RunE: run,
 	}
-	pause.Flags().StringVar(&env, "env", "", "production or previews (default: every environment)")
-	pause.Flags().BoolVar(&all, "all", false, "pause every connection of every app in the business")
+}
 
-	var lim connect.SpendCap
-	var calls apitypes.ConnectionLimitsRequest
-	var limitEnv string
-	limit := &cobra.Command{
+func connectionsLimitCommand(run func(*cobra.Command, []string) error) *cobra.Command {
+	return &cobra.Command{
 		Use:   "limit NAME [--calls-per-minute N] [--calls-per-day N] [--per-month USD] [--per-day USD] [--per-week USD] [--total USD] [--env production|previews]",
 		Short: "Set how many calls a connection may make, or how much an AI connection may spend",
 		Long: `Sets a connection's limits, in force from the next call with no push: calls refused at
@@ -198,54 +87,8 @@ change it themselves on the app's page.
 
 Without --env it is production's.`,
 		Args: cobra.ExactArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			spend := lim != (connect.SpendCap{})
-			environment, err := limitPlan(lim, spend, calls.LimitPerMinute, calls.LimitPerDay, limitEnv)
-			if err != nil {
-				return err
-			}
-			client, org, app, err := s.appClient()
-			if err != nil {
-				return err
-			}
-			result := map[string]any{"org": org, "app": app, "name": args[0], "environment": string(environment)}
-			var sentences []string
-			if calls.LimitPerMinute != 0 || calls.LimitPerDay != 0 {
-				calls.Environment = environment
-				out, err := api.Send(s.ctx, client, endpoints.SetConnectionLimits, calls, org, app, args[0])
-				if err != nil {
-					return wrap(err)
-				}
-				g, _ := grantIn(out, environment)
-				result["limit_per_minute"], result["limit_per_day"] = g.LimitPerMinute, g.LimitPerDay
-				sentences = append(sentences, callsSentence(args[0], environment, g))
-			}
-			if spend {
-				out, err := api.Send(s.ctx, client, endpoints.SetSpendCap, apitypes.SpendCapRequest{Environment: environment, SpendCap: lim}, org, app, args[0])
-				if err != nil {
-					return wrap(err)
-				}
-				result["spend_cap"], result["ai"] = lim, out.AI
-				sentences = append(sentences, limitSentence(args[0], environment, lim))
-			}
-			s.printer.Result(result, func(w io.Writer) {
-				for _, line := range sentences {
-					fmt.Fprintln(w, line)
-				}
-			})
-			return nil
-		},
+		RunE: run,
 	}
-	limit.Flags().IntVar(&calls.LimitPerMinute, "calls-per-minute", 0, "calls a minute, 1 to 1,000")
-	limit.Flags().IntVar(&calls.LimitPerDay, "calls-per-day", 0, "calls a day (UTC), 1 to 1,000,000")
-	limit.Flags().Float64Var(&lim.PerDay, "per-day", 0, "AI spending: US dollars a day (UTC)")
-	limit.Flags().Float64Var(&lim.PerWeek, "per-week", 0, "AI spending: US dollars a week, from Monday (UTC)")
-	limit.Flags().Float64Var(&lim.PerMonth, "per-month", 0, "AI spending: US dollars a month (UTC)")
-	limit.Flags().Float64Var(&lim.Total, "total", 0, "AI spending: US dollars in all")
-	limit.Flags().StringVar(&limitEnv, "env", "production", "production or previews")
-
-	connections.AddCommand(list, show, grant, pause, limit)
-	return connections
 }
 
 func connectionsURL(dash, org, app string) string {
@@ -263,6 +106,90 @@ func findConnection(all []api.Connection, name string) (api.Connection, bool) {
 		}
 	}
 	return api.Connection{}, false
+}
+
+func connectionListBlocks(all []api.Connection, url string) []reportBlock {
+	if len(all) == 0 {
+		return []reportBlock{{Text: "This app declares no connections. Declare one under connections: in whisk.yaml."}}
+	}
+	return []reportBlock{
+		{Header: []string{"NAME", "HOST", "PRODUCTION", "PREVIEWS", "WAITS FOR", "CALLS TODAY"}, Rows: connectionRows(all)},
+		{Text: "A person grants, resumes and revokes them at " + url},
+	}
+}
+
+func connectionNotFound(org, app, name string) *output.Error {
+	return output.New("NOT_FOUND", fmt.Sprintf("%s declares no connection named %s.", app, name),
+		"Run whisk connections list to see the app's connections.", map[string]any{"connection": name, "org": org, "app": app})
+}
+
+type connectionPage struct {
+	Secrets string
+	Grants  string
+}
+
+func connectionBlocks(p output.Printer, c api.Connection, page connectionPage, loc *time.Location) []reportBlock {
+	return slices.Concat(
+		[]reportBlock{{Text: addressLine(c.Name, c.Summary)}},
+		connectionNotes(p, c.Summary),
+		[]reportBlock{{}, {Text: "What the app may do:"}, {Header: []string{"  ACTION", "METHOD", "PATH", "THE APP CALLS THIS"}, Rows: operationRows(c.Summary.Operations)}, {}},
+		keyBlocks(p, c.Summary.Secrets),
+		[]reportBlock{{Text: "The app may send anything these addresses accept."}, {}},
+		aiBlocks(p, c, loc),
+		[]reportBlock{grantReport(loc, c, apitypes.ConnectionProduction), grantReport(loc, c, apitypes.ConnectionPreviews)},
+		unsetBlocks(c.Unset, page.Secrets),
+		[]reportBlock{{Text: "A person grants, resumes or revokes it at " + page.Grants}},
+	)
+}
+
+func grantReport(loc *time.Location, c api.Connection, env apitypes.ConnectionEnvironment) reportBlock {
+	return reportBlock{Text: fmt.Sprintf("%s: %s", env, grantLine(loc, c, env))}
+}
+
+func connectionNotes(p output.Printer, sum connect.Summary) []reportBlock {
+	return slices.Concat(
+		lo.Ternary(sum.Insecure, []reportBlock{{Text: p.Warn("Warning:") + " the address is not https, so calls and keys cross the network readable."}}, nil),
+		lo.Ternary(sum.TokenHost != "", []reportBlock{{Text: "It first fetches a token from " + sum.TokenHost + "."}}, nil),
+		lo.Ternary(sum.SignsBody, []reportBlock{{Text: "Its recipe signs each request's body."}}, nil),
+	)
+}
+
+func keyBlocks(p output.Printer, uses []connect.Use) []reportBlock {
+	return slices.Concat(keyTable(uses), lo.Map(secretWarnings(uses), func(warn string, _ int) reportBlock {
+		return reportBlock{Text: p.Warn("Warning:") + " " + warn}
+	}))
+}
+
+func keyTable(uses []connect.Use) []reportBlock {
+	if len(uses) == 0 {
+		return []reportBlock{{Text: "Keys: none. The recipe sends no credential."}}
+	}
+	return []reportBlock{{Text: "How each key is used:"}, {Header: []string{"  KEY", "USE"}, Rows: secretRows(uses)}}
+}
+
+func aiBlocks(p output.Printer, c api.Connection, loc *time.Location) []reportBlock {
+	if c.Summary.AI == nil {
+		return nil
+	}
+	return slices.Concat(
+		[]reportBlock{
+			{Text: "AI spend cap, in US dollars:"},
+			{Header: []string{"  WINDOW", "CAP", "SPENT", "CALLS"}, Rows: aiWindowRows(c.AI, loc)},
+			{Text: "What each answer costs:"},
+			{Header: []string{"  NUMBER AT", "PRICE"}, Rows: aiPartRows(c.Summary.AI.Parts)},
+		},
+		lo.Map(aiUnreadableLines(c.AI, loc), func(line string, _ int) reportBlock {
+			return reportBlock{Text: p.Warn("Stopped:") + " " + line}
+		}),
+		[]reportBlock{{}},
+	)
+}
+
+func unsetBlocks(unset []string, secretsPage string) []reportBlock {
+	if len(unset) == 0 {
+		return nil
+	}
+	return []reportBlock{{Text: fmt.Sprintf("Keys with no value yet: %s. Set them at %s", strings.Join(unset, ", "), pasteURL(secretsPage, unset))}}
 }
 
 func grantIn(c api.Connection, env apitypes.ConnectionEnvironment) (api.ConnectionGrant, bool) {
@@ -293,36 +220,31 @@ func grantState(c api.Connection, env apitypes.ConnectionEnvironment) string {
 	return "granted"
 }
 
-func grantLine(c api.Connection, env apitypes.ConnectionEnvironment) string {
+func grantLine(loc *time.Location, c api.Connection, env apitypes.ConnectionEnvironment) string {
 	state := grantState(c, env)
 	g, ok := grantIn(c, env)
 	if !ok {
 		return state
 	}
 	line := fmt.Sprintf("%s; granted by %s on %s; up to %d calls a minute and %d a day; %d calls and %d refused today",
-		state, orDash(g.GrantedBy), at(g.GrantedAt), g.LimitPerMinute, g.LimitPerDay, g.CallsToday, g.RefusedToday)
+		state, orDash(g.GrantedBy), atIn(loc, g.GrantedAt), g.LimitPerMinute, g.LimitPerDay, g.CallsToday, g.RefusedToday)
 	if len(g.Missing) > 0 {
-		line += "; not yet granted: " + operationList(g.Missing)
+		return line + "; not yet granted: " + operationList(g.Missing)
 	}
 	return line
 }
 
 func waitsFor(c api.Connection) string {
-	var parts []string
-	if c.Waiting {
-		parts = append(parts, "a grant")
-	}
-	var held []string
-	for _, n := range c.Unset {
+	held := lo.Map(c.Unset, func(n string, _ int) string {
 		if apps := c.Elsewhere[n]; len(apps) > 0 {
-			held = append(held, fmt.Sprintf("%s (held by %s: whisk secrets share %s --from %s)", n, strings.Join(apps, ", "), n, apps[0]))
-		} else {
-			held = append(held, n)
+			return fmt.Sprintf("%s (held by %s: whisk secrets share %s --from %s)", n, strings.Join(apps, ", "), n, apps[0])
 		}
-	}
-	if len(held) > 0 {
-		parts = append(parts, "keys "+strings.Join(held, ", "))
-	}
+		return n
+	})
+	parts := slices.Concat(
+		lo.Ternary(c.Waiting, []string{"a grant"}, nil),
+		lo.Ternary(len(held) > 0, []string{"keys " + strings.Join(held, ", ")}, nil),
+	)
 	if len(parts) == 0 {
 		return "-"
 	}
@@ -330,39 +252,27 @@ func waitsFor(c api.Connection) string {
 }
 
 func callsToday(c api.Connection) int {
-	n := 0
-	for _, g := range c.Grants {
-		n += g.CallsToday
-	}
-	return n
+	return lo.SumBy(c.Grants, func(g api.ConnectionGrant) int { return g.CallsToday })
 }
 
 func connectionRows(all []api.Connection) [][]string {
-	rows := make([][]string, len(all))
-	for i, c := range all {
-		rows[i] = []string{c.Name, orDash(c.Summary.Host), grantState(c, apitypes.ConnectionProduction), grantState(c, apitypes.ConnectionPreviews), waitsFor(c), fmt.Sprint(callsToday(c))}
-	}
-	return rows
+	return lo.Map(all, func(c api.Connection, _ int) []string {
+		return []string{c.Name, orDash(c.Summary.Host), grantState(c, apitypes.ConnectionProduction), grantState(c, apitypes.ConnectionPreviews), waitsFor(c), fmt.Sprint(callsToday(c))}
+	})
 }
 
 func addressLine(name string, sum connect.Summary) string {
 	line := fmt.Sprintf("%s sends requests to %s:%s", name, orDash(sum.Host), orDash(sum.Port))
 	if sum.BasePath != "" && sum.BasePath != "/" {
-		line += ", below " + sum.BasePath
+		return line + ", below " + sum.BasePath + "."
 	}
 	return line + "."
 }
 
 func operationRows(ops []connect.SummaryOperation) [][]string {
-	rows := make([][]string, len(ops))
-	for i, o := range ops {
-		verb := o.Verb
-		if verb == "" {
-			verb = o.Method
-		}
-		rows[i] = []string{"  " + verb, o.Method, o.Path, orDash(o.Label)}
-	}
-	return rows
+	return lo.Map(ops, func(o connect.SummaryOperation, _ int) []string {
+		return []string{"  " + lo.CoalesceOrEmpty(o.Verb, o.Method), o.Method, o.Path, orDash(o.Label)}
+	})
 }
 
 func secretUse(u connect.Use) string {
@@ -380,70 +290,65 @@ func hostList(hosts []string) string {
 }
 
 func secretRows(uses []connect.Use) [][]string {
-	rows := make([][]string, len(uses))
-	for i, u := range uses {
-		rows[i] = []string{"  " + u.Name, secretUse(u)}
-	}
-	return rows
+	return lo.Map(uses, func(u connect.Use, _ int) []string {
+		return []string{"  " + u.Name, secretUse(u)}
+	})
 }
 
 func secretWarnings(uses []connect.Use) []string {
-	var out []string
-	for _, u := range uses {
-		if u.Sent {
-			out = append(out, fmt.Sprintf("%s is sent to %s with every request. That system could record it.", u.Name, hostList(u.To)))
-		}
-	}
-	return out
+	return slices.Concat(lo.FilterMap(uses, func(u connect.Use, _ int) (string, bool) {
+		return fmt.Sprintf("%s is sent to %s with every request. That system could record it.", u.Name, hostList(u.To)), u.Sent
+	}))
 }
 
 func grantBlock(name, org, app, page string, elsewhere map[string][]string) *output.Error {
 	fix := fmt.Sprintf("Ask an owner or admin to open %s and tap Grant (and previews, if a preview needs it). Tell them plainly what each operation lets the app do (whisk connections show %s). A deploy waiting on it starts when it is granted.", page, name)
-	details := map[string]any{"url": page, "name": name, "org": org, "app": app}
-	if share := shareCommands(elsewhere); len(share) > 0 {
-		fix = "The business already holds its keys: run " + strings.Join(share, " and ") + " (no value is shown or sent), never ask for them again. Then: " + fix
-		details["elsewhere"] = elsewhere
-		details["share"] = share
+	refused := func(fix string, details map[string]any) *output.Error {
+		return &output.Error{
+			Code:    "NEEDS_HUMAN",
+			Message: fmt.Sprintf("Granting %s is for a person, freshly signed in, in the dashboard; the CLI never grants.", name),
+			Fix:     fix,
+			Docs:    "https://skill.whisk.run/errors/NEEDS_HUMAN",
+			Details: details,
+		}
 	}
-	return &output.Error{
-		Code:    "NEEDS_HUMAN",
-		Message: fmt.Sprintf("Granting %s is for a person, freshly signed in, in the dashboard; the CLI never grants.", name),
-		Fix:     fix,
-		Docs:    "https://skill.whisk.run/errors/NEEDS_HUMAN",
-		Details: details,
+	share := shareCommands(elsewhere)
+	if len(share) == 0 {
+		return refused(fix, map[string]any{"url": page, "name": name, "org": org, "app": app})
 	}
-}
-
-func grantRun(s *session, name string) error {
-	client, org, app, err := s.appClient()
-	if err != nil {
-		return err
-	}
-	elsewhere, err := keysElsewhere(s.ctx, client, org, app, name)
-	if err != nil {
-		return wrap(err)
-	}
-	return grantBlock(name, org, app, connectionURL(s.dashboard(), org, app, name), elsewhere)
-}
-
-func keysElsewhere(ctx context.Context, client *api.Client, org, app, name string) (map[string][]string, error) {
-	all, err := api.All(ctx, client, endpoints.ListConnections, org, app)
-	if err != nil {
-		return nil, err
-	}
-	c, _ := findConnection(all, name)
-	return c.Elsewhere, nil
+	return refused("The business already holds its keys: run "+strings.Join(share, " and ")+" (no value is shown or sent), never ask for them again. Then: "+fix,
+		map[string]any{"url": page, "name": name, "org": org, "app": app, "elsewhere": elsewhere, "share": share})
 }
 
 func shareCommands(elsewhere map[string][]string) []string {
-	names := slices.Sorted(maps.Keys(elsewhere))
-	out := make([]string, 0, len(names))
-	for _, n := range names {
-		if apps := elsewhere[n]; len(apps) > 0 {
-			out = append(out, fmt.Sprintf("whisk secrets share %s --from %s", n, apps[0]))
+	return lo.FilterMap(slices.Sorted(maps.Keys(elsewhere)), func(n string, _ int) (string, bool) {
+		apps := elsewhere[n]
+		if len(apps) == 0 {
+			return "", false
 		}
+		return fmt.Sprintf("whisk secrets share %s --from %s", n, apps[0]), true
+	})
+}
+
+func setsCallLimits(calls apitypes.ConnectionLimitsRequest) bool {
+	return calls.LimitPerMinute != 0 || calls.LimitPerDay != 0
+}
+
+type limitChange struct {
+	Fields    map[string]any
+	Sentences []string
+}
+
+func callLimitChange(name string, env apitypes.ConnectionEnvironment, c api.Connection) limitChange {
+	g, _ := grantIn(c, env)
+	return limitChange{
+		Fields:    map[string]any{"limit_per_minute": g.LimitPerMinute, "limit_per_day": g.LimitPerDay},
+		Sentences: []string{callsSentence(name, env, g)},
 	}
-	return out
+}
+
+func spendCapChange(name string, env apitypes.ConnectionEnvironment, lim connect.SpendCap, c api.Connection) limitChange {
+	return limitChange{Fields: map[string]any{"spend_cap": lim, "ai": c.AI}, Sentences: []string{limitSentence(name, env, lim)}}
 }
 
 func pausePlan(args []string, all bool, env string) (string, apitypes.ConnectionEnvironment, error) {
@@ -497,45 +402,42 @@ func callsSentence(name string, env apitypes.ConnectionEnvironment, g api.Connec
 func limitSentence(name string, env apitypes.ConnectionEnvironment, lim connect.SpendCap) string {
 	words := map[string]string{connect.PeriodDay: "a day", connect.PeriodWeek: "a week", connect.PeriodMonth: "a month", connect.PeriodTotal: "in all"}
 	caps := lim.Caps()
-	var parts []string
-	for _, p := range connect.Periods {
-		if v, ok := caps[p]; ok {
-			parts = append(parts, fmt.Sprintf("US$%.2f %s", v, words[p]))
-		}
-	}
+	parts := lo.FilterMap(connect.Periods, func(p string, _ int) (string, bool) {
+		v, ok := caps[p]
+		return fmt.Sprintf("US$%.2f %s", v, words[p]), ok
+	})
 	return fmt.Sprintf("%s may now spend %s in %s.", name, strings.Join(parts, ", "), env)
 }
 
 func pauseSentence(name string, env apitypes.ConnectionEnvironment, changed int) string {
-	grants := "grants"
-	if changed == 1 {
-		grants = "grant"
-	}
+	grants := lo.Ternary(changed == 1, "grant", "grants")
 	switch {
 	case name == "" && changed == 0:
 		return "No connection in the business was active, so nothing changed."
 	case name == "":
 		return fmt.Sprintf("Paused every connection in the business (%d %s). Calls stop at once; a call already on its way finishes.", changed, grants)
 	}
-	where := "every environment"
-	if env != "" {
-		where = string(env)
-	}
+	where := lo.CoalesceOrEmpty(string(env), "every environment")
 	if changed == 0 {
 		return fmt.Sprintf("%s had no active grant in %s, so nothing changed.", name, where)
 	}
 	return fmt.Sprintf("Paused %s in %s (%d %s). Calls stop at once; a call already on its way finishes.", name, where, changed, grants)
 }
 
+func pauseBlocks(name string, env apitypes.ConnectionEnvironment, changed int, url string) []reportBlock {
+	return slices.Concat(
+		[]reportBlock{{Text: pauseSentence(name, env, changed)}},
+		lo.Ternary(changed > 0, []reportBlock{{Text: "An owner or admin resumes it at " + url}}, nil),
+	)
+}
+
 func operationList(ops []connect.Operation) string {
-	parts := make([]string, len(ops))
-	for i, o := range ops {
-		parts[i] = o.Method + " " + o.Path
+	return strings.Join(lo.Map(ops, func(o connect.Operation, _ int) string {
 		if o.Name != "" {
-			parts[i] += " (" + o.Name + ")"
+			return o.Method + " " + o.Path + " (" + o.Name + ")"
 		}
-	}
-	return strings.Join(parts, ", ")
+		return o.Method + " " + o.Path
+	}), ", ")
 }
 
 func allowPage(dash, org, app, deployID string) string {
@@ -544,28 +446,34 @@ func allowPage(dash, org, app, deployID string) string {
 
 func grantChange(g api.GrantNeeded) string {
 	if g.Kind == apitypes.GrantSecret || g.Kind == apitypes.GrantAccess || g.Kind == apitypes.GrantData {
-		if c := strings.TrimSuffix(g.Change, "."); len(c) > 1 && c[0] >= 'A' && c[0] <= 'Z' && (c[1] < 'A' || c[1] > 'Z') {
-			return strings.ToLower(c[:1]) + c[1:]
-		} else if c != "" {
-			return c
-		}
-		return string(g.Kind) + " " + g.Name
+		return plainChange(g)
 	}
-	var what []string
-	if g.RecipeChanged {
-		what = append(what, "a new address or recipe")
-	}
-	if len(g.NewOperations) > 0 {
-		what = append(what, "new operations "+operationList(g.NewOperations))
-	}
-	s := g.Name
-	if g.Environment != "" {
-		s += " (" + string(g.Environment) + ")"
-	}
+	what := slices.Concat(
+		lo.Ternary(g.RecipeChanged, []string{"a new address or recipe"}, nil),
+		lo.Ternary(len(g.NewOperations) > 0, []string{"new operations " + operationList(g.NewOperations)}, nil),
+	)
 	if len(what) == 0 {
-		return s
+		return grantSubject(g)
 	}
-	return s + " with " + strings.Join(what, " and ")
+	return grantSubject(g) + " with " + strings.Join(what, " and ")
+}
+
+func grantSubject(g api.GrantNeeded) string {
+	if g.Environment != "" {
+		return g.Name + " (" + string(g.Environment) + ")"
+	}
+	return g.Name
+}
+
+func plainChange(g api.GrantNeeded) string {
+	c := strings.TrimSuffix(g.Change, ".")
+	switch {
+	case len(c) > 1 && c[0] >= 'A' && c[0] <= 'Z' && (c[1] < 'A' || c[1] > 'Z'):
+		return strings.ToLower(c[:1]) + c[1:]
+	case c != "":
+		return c
+	}
+	return string(g.Kind) + " " + g.Name
 }
 
 func blockedDetail(d *werrors.Detail) ([]api.GrantNeeded, []string) {
@@ -584,40 +492,45 @@ func blockedDetail(d *werrors.Detail) ([]api.GrantNeeded, []string) {
 }
 
 func grantsNeededBlock(deployID string, grants []api.GrantNeeded, unset []string, page string) *output.Error {
-	listed := make([]api.GrantNeeded, len(grants))
-	names := make([]string, len(grants))
-	changes := make([]string, len(grants))
-	for i, g := range grants {
-		if g.NewOperations == nil {
-			g.NewOperations = []connect.Operation{}
-		}
-		listed[i], names[i], changes[i] = g, g.Name, grantChange(g)
-	}
-	unset = nonNilStrings(unset)
+	listed := lo.Map(grants, func(g api.GrantNeeded, _ int) api.GrantNeeded { return listedGrant(g) })
+	names := lo.Map(grants, func(g api.GrantNeeded, _ int) string { return g.Name })
+	changes := lo.Map(listed, func(g api.GrantNeeded, _ int) string { return grantChange(g) })
 	who := allower(grants)
 	message := fmt.Sprintf("Deploy %s waits for %s to allow: %s.", deployID, who, strings.Join(changes, "; "))
 	fix := fmt.Sprintf("Ask %s to allow it at %s: it takes one step there, signed in. Tell them plainly what each item lets the app do. Do not try to allow it yourself: only a person, freshly signed in, can. The deploy starts when it is allowed.", who, page)
-	if len(unset) > 0 {
-		fix += fmt.Sprintf(" They paste %s on the same page.", strings.Join(unset, ", "))
-	}
 	return &output.Error{
 		Code:    "GRANT_NEEDED",
 		Message: message,
-		Fix:     fix,
+		Fix:     fix + pasteNote(unset),
 		Docs:    werrors.DocsBase + "GRANT_NEEDED",
-		Details: map[string]any{"deploy_id": deployID, "grants": listed, "names": names, "unset_secrets": unset, "url": page},
+		Details: map[string]any{"deploy_id": deployID, "grants": listed, "names": names, "unset_secrets": nonNilStrings(unset), "url": page},
 	}
 }
 
-func allower(grants []api.GrantNeeded) string {
-	name := ""
-	for _, g := range grants {
-		if g.Kind != apitypes.GrantSecret && g.Kind != apitypes.GrantConnection || g.SetBy == "" || g.SetByName == "" || name != "" && name != g.SetByName {
-			return "an owner or admin"
-		}
-		name = g.SetByName
+func listedGrant(g api.GrantNeeded) api.GrantNeeded {
+	return api.GrantNeeded{
+		Kind: g.Kind, Name: g.Name, Environment: g.Environment, Hash: g.Hash, RecipeChanged: g.RecipeChanged, Change: g.Change, AI: g.AI,
+		NewOperations: lo.Ternary(g.NewOperations == nil, []connect.Operation{}, g.NewOperations),
+		SetBy:         g.SetBy, SetByName: g.SetByName,
 	}
-	if name == "" {
+}
+
+func pasteNote(unset []string) string {
+	if len(unset) == 0 {
+		return ""
+	}
+	return fmt.Sprintf(" They paste %s on the same page.", strings.Join(unset, ", "))
+}
+
+func allower(grants []api.GrantNeeded) string {
+	if len(grants) == 0 {
+		return "an owner or admin"
+	}
+	name := grants[0].SetByName
+	shared := lo.EveryBy(grants, func(g api.GrantNeeded) bool {
+		return (g.Kind == apitypes.GrantSecret || g.Kind == apitypes.GrantConnection) && g.SetBy != "" && g.SetByName != "" && g.SetByName == name
+	})
+	if !shared {
 		return "an owner or admin"
 	}
 	return name + " or an owner"
@@ -632,43 +545,40 @@ func keysPage(d *werrors.Detail, secretsPage string, names []string) string {
 	return pasteURL(secretsPage, names)
 }
 
-func aiWindowRows(a *apitypes.ConnectionAI) [][]string {
+func aiWindowRows(a *apitypes.ConnectionAI, loc *time.Location) [][]string {
 	if a == nil {
 		return [][]string{}
 	}
-	rows := make([][]string, 0, len(a.Windows))
-	for _, w := range a.Windows {
-		calls := "running"
-		switch {
-		case w.Stopped && w.Until != nil:
-			calls = "stopped until " + when(w.Until)
-		case w.Stopped:
-			calls = "stopped until the cap is raised"
-		}
-		rows = append(rows, []string{"  " + string(w.Period), fmt.Sprintf("%.2f", w.Cap), fmt.Sprintf("%.2f", w.Spent), calls})
+	return lo.Map(a.Windows, func(w apitypes.AIWindow, _ int) []string {
+		return []string{"  " + string(w.Period), fmt.Sprintf("%.2f", w.Cap), fmt.Sprintf("%.2f", w.Spent), spendCalls(w, loc)}
+	})
+}
+
+func spendCalls(w apitypes.AIWindow, loc *time.Location) string {
+	switch {
+	case w.Stopped && w.Until != nil:
+		return "stopped until " + inZone(loc, w.Until)
+	case w.Stopped:
+		return "stopped until the cap is raised"
 	}
-	return rows
+	return "running"
 }
 
 func aiPartRows(parts []connect.AIPart) [][]string {
-	rows := make([][]string, 0, len(parts))
-	for _, p := range parts {
+	return lo.Map(parts, func(p connect.AIPart, _ int) []string {
 		price := fmt.Sprintf("US$%g per million", p.USDPerMillion)
 		if p.USDEach > 0 {
-			price = fmt.Sprintf("US$%g each", p.USDEach)
+			return []string{"  " + strings.Join(p.At, " or "), fmt.Sprintf("US$%g each", p.USDEach)}
 		}
-		rows = append(rows, []string{"  " + strings.Join(p.At, " or "), price})
-	}
-	return rows
+		return []string{"  " + strings.Join(p.At, " or "), price}
+	})
 }
 
-func aiUnreadableLines(a *apitypes.ConnectionAI) []string {
+func aiUnreadableLines(a *apitypes.ConnectionAI, loc *time.Location) []string {
 	if a == nil {
 		return nil
 	}
-	out := make([]string, 0, len(a.Unreadable))
-	for _, u := range a.Unreadable {
-		out = append(out, fmt.Sprintf("deploy %s: an answer to %q at %s named none of the cost parts. Fix ai.cost in whisk.yaml and deploy again.", u.DeployID, u.Operation, at(u.At)))
-	}
-	return out
+	return lo.Map(a.Unreadable, func(u apitypes.AIUnreadable, _ int) string {
+		return fmt.Sprintf("deploy %s: an answer to %q at %s named none of the cost parts. Fix ai.cost in whisk.yaml and deploy again.", u.DeployID, u.Operation, atIn(loc, u.At))
+	})
 }

@@ -6,21 +6,20 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"path/filepath"
 	"time"
 
 	"github.com/samber/lo"
 	"github.com/spf13/cobra"
+	"github.com/spf13/pflag"
 
 	"github.com/whisk-run/cli/internal/api"
 	"github.com/whisk-run/contract/apitypes"
 	"github.com/whisk-run/contract/endpoints"
+	"github.com/whisk-run/contract/over"
 )
-
-func printUpload(w io.Writer, u api.Upload) {
-	_, _ = io.WriteString(w, uploadText(u))
-}
 
 func uploadPause(ctx context.Context, d time.Duration) error {
 	select {
@@ -72,10 +71,7 @@ func uploadsShowCmd(s *session) *cobra.Command {
 		if err != nil {
 			return wrap(err)
 		}
-		log := s.env.Stderr
-		if s.quiet || s.json {
-			log = io.Discard
-		}
+		log := s.uploadLog()
 		u, err := followedIfWanted(s, client, org, app, wait, first, log)
 		if err != nil {
 			return wrap(err)
@@ -198,10 +194,9 @@ func fileFacts(path string) (*os.File, bool, int64, error) {
 }
 
 func fileHead(f *os.File) ([]byte, error) {
-	head := make([]byte, 512)
-	n, _ := io.ReadFull(f, head)
+	head, _ := io.ReadAll(io.LimitReader(f, 512))
 	_, err := f.Seek(0, io.SeekStart)
-	return head[:n], err
+	return head, err
 }
 
 func releaseFile(f *os.File) {
@@ -283,4 +278,151 @@ func walkEntry(root, rel string, step walkStep) walkResult {
 		return walkResult{rels: []string{rel}}
 	}
 	return walkResult{}
+}
+
+func uploadsAddCmd(s *session) *cobra.Command {
+	c := uploadsAddCommand(func(cmd *cobra.Command, args []string) error {
+		return s.addUploads(cmd.Flags(), args)
+	})
+	c.Flags().Bool("public", false, "anyone may see or play it, and other websites may embed it")
+	c.Flags().Bool("keep-paths", false, "give each file a path on the site: its place under the folder given")
+	c.Flags().String("path", "", "the path on the site of the one file given, such as /posters/install.jpg")
+	c.MarkFlagsMutuallyExclusive("keep-paths", "path")
+	c.Flags().String("content-type", "", "the type of every file given, such as video/mp4 (default: from each file's name and contents)")
+	c.Flags().Bool("wait", false, "follow each upload until its scan and conversion are done")
+	c.Flags().Bool("transcode-locally", false, "transcode video and sound here with FFmpeg, so it does not count towards the month's transcoding")
+	return c
+}
+
+func (s *session) addUploads(flags *pflag.FlagSet, args []string) error {
+	contentType, _ := flags.GetString("content-type")
+	sitePath, _ := flags.GetString("path")
+	public, _ := flags.GetBool("public")
+	keepPaths, _ := flags.GetBool("keep-paths")
+	wait, _ := flags.GetBool("wait")
+	transcode, _ := flags.GetBool("transcode-locally")
+	files, err := uploadsToAdd(s.env.Dir, args, contentType, keepPaths, sitePath)
+	if err != nil {
+		return err
+	}
+	defer closeUploads(files)
+	client, org, app, err := s.appClient()
+	if err != nil {
+		return err
+	}
+	log := s.uploadLog()
+	out, err := addAll(s, client, org, app, files, visibilityOf(public), wait, transcode, log)
+	if err != nil {
+		return err
+	}
+	s.printer.Result(map[string]any{"org": org, "app": app, "uploads": out}, func(w io.Writer) {
+		_, _ = io.WriteString(w, addedUploads(out))
+	})
+	return nil
+}
+
+func (s *session) uploadLog() io.Writer {
+	if s.quiet {
+		return io.Discard
+	}
+	if s.json {
+		return io.Discard
+	}
+	return s.env.Stderr
+}
+
+type addedUpload struct {
+	u   api.Upload
+	err error
+}
+
+func addAll(s *session, client *api.Client, org, app string, files []uploadFile, visibility string, wait, transcode bool, log io.Writer) ([]api.Upload, error) {
+	held, err := s.uploadsHeld(client, org, app, anySitePath(files))
+	if err != nil {
+		return nil, wrap(err)
+	}
+	added := over.Unfold(addingAll{}, func(st addingAll) (addedUpload, addingAll, bool) {
+		ended := st.ended(len(files))
+		if ended {
+			return addedUpload{}, st, false
+		}
+		u, err := s.addUnlessThere(client, org, app, &files[st.at], held, visibility, wait, transcode, log)
+		return addedUpload{u: u, err: err}, addingAll{at: st.at + 1, failed: err != nil}, true
+	})
+	return uploadsAdded(added)
+}
+
+func (s *session) uploadsHeld(client *api.Client, org, app string, wanted bool) ([]api.Upload, error) {
+	if !wanted {
+		return nil, nil
+	}
+	return client.ListUploads(s.ctx, org, app)
+}
+
+func (s *session) addUnlessThere(client *api.Client, org, app string, f *uploadFile, held []api.Upload, visibility string, wait, transcode bool, log io.Writer) (api.Upload, error) {
+	u, there := alreadyThere(*f, visibility, held)
+	if there {
+		fmt.Fprintf(log, "upload: %s is already at %s\n", f.name, u.Path)
+		return u, nil
+	}
+	return addOne(s, client, org, app, f, visibility, wait, transcode, log)
+}
+
+func closeUploads(files []uploadFile) {
+	for _, f := range files {
+		releaseFile(f.file)
+	}
+}
+
+func addUpload(s *session, client *api.Client, org, app string, f uploadFile, visibility string, log io.Writer) (api.Upload, error) {
+	large := f.size > partsFrom
+	if large {
+		return addInParts(s, client, org, app, f, visibility, log)
+	}
+	auth, err := client.AuthoriseUpload(s.ctx, org, app, f.name, f.contentType, visibility, f.size, false, copyNames(f.copies))
+	if err != nil {
+		return api.Upload{}, wrap(err)
+	}
+	if err := sendCopies(s, client, auth, f, log); err != nil {
+		return api.Upload{}, err
+	}
+	for _, note := range lo.Compact([]string{uploadScanNote(f, auth.ScanMaxBytes)}) {
+		fmt.Fprintln(log, note)
+	}
+	quiet := s.quiet || s.json
+	if !quiet {
+		fmt.Fprintf(s.env.Stderr, "upload: %s (%s, %s)\n", f.name, f.contentType, sizeMB(f.size))
+	}
+	if err := client.PostUpload(s.ctx, auth, f.name, f.contentType, f.file, f.size, uploadProgress(s.env.Stderr, f.size, quiet)); err != nil {
+		return api.Upload{}, uploadFailed(f, auth.ID, err)
+	}
+	u, err := api.Call(s.ctx, client, endpoints.GetUpload, org, app, auth.ID)
+	if err != nil {
+		return api.Upload{}, wrap(err)
+	}
+	return u, nil
+}
+
+func uploadsListCmd(s *session) *cobra.Command {
+	list := uploadsListCommand(func(cmd *cobra.Command, args []string) error {
+		client, org, app, err := s.appClient()
+		if err != nil {
+			return err
+		}
+		envName, _ := cmd.Flags().GetString("env")
+		list, err := client.ListEnvUploads(s.ctx, org, app, envName)
+		if err != nil {
+			return wrap(err)
+		}
+		s.printer.Result(map[string]any{"org": org, "app": app, "uploads": list}, func(w io.Writer) {
+			_, _ = io.WriteString(w, listedUploads(list, envName))
+		})
+		return nil
+	})
+	list.Flags().String("env", "", "only the uploads in this environment's files: production or preview:<branch> (default all)")
+	return list
+}
+
+func uploadType(name string, head []byte) string {
+	return typeByName(name, http.DetectContentType(head))
 }

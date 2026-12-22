@@ -1,6 +1,7 @@
 package whisk
 
 import (
+	"cmp"
 	"encoding/json"
 	"io"
 	"slices"
@@ -109,10 +110,7 @@ func toolFailure(err error) map[string]any {
 }
 
 func toolResult(code int, stdout, stderr string, argv []string) map[string]any {
-	text := strings.TrimSpace(stdout)
-	if text == "" {
-		text = strings.TrimSpace(stderr)
-	}
+	text := cmp.Or(strings.TrimSpace(stdout), strings.TrimSpace(stderr))
 	return map[string]any{
 		"isError": code != 0,
 		"content": []map[string]any{{"type": "text", "text": text}},

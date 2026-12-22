@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"net/url"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -32,15 +33,8 @@ type altchaSolution struct {
 	Signature string `json:"signature"`
 }
 
-func (a altcha) newChallenge(now time.Time) altchaChallenge {
-	number := int(now.UnixNano()>>8) % a.maxNumber
-	salt := randomToken(12) + "?expires=" + strconv.FormatInt(now.Add(10*time.Minute).Unix(), 10)
-	challenge := sha256Hex(salt + strconv.Itoa(number))
-	return altchaChallenge{Algorithm: "SHA-256", Challenge: challenge, Salt: salt, Signature: a.sign(challenge), MaxNumber: a.maxNumber}
-}
-
 func solve(c altchaChallenge) (altchaSolution, bool) {
-	for n := 0; n <= c.MaxNumber; n++ {
+	for n := range c.MaxNumber + 1 {
 		if sha256Hex(c.Salt+strconv.Itoa(n)) == c.Challenge {
 			return altchaSolution{Algorithm: c.Algorithm, Challenge: c.Challenge, Number: n, Salt: c.Salt, Signature: c.Signature}, true
 		}
@@ -48,30 +42,28 @@ func solve(c altchaChallenge) (altchaSolution, bool) {
 	return altchaSolution{}, false
 }
 
-func (a altcha) verify(payload string, now time.Time) bool {
+func solutionOf(payload string) (altchaSolution, bool) {
 	raw, err := base64.StdEncoding.DecodeString(payload)
 	if err != nil {
-		return false
+		return altchaSolution{}, false
 	}
 	var s altchaSolution
 	if err := json.Unmarshal(raw, &s); err != nil || s.Algorithm != "SHA-256" {
-		return false
+		return altchaSolution{}, false
 	}
-	if u, err := url.ParseQuery(afterQuestion(s.Salt)); err == nil {
-		if exp, err := strconv.ParseInt(u.Get("expires"), 10, 64); err == nil && now.Unix() > exp {
-			return false
-		}
-	}
-	if !hmac.Equal([]byte(a.sign(s.Challenge)), []byte(s.Signature)) {
-		return false
-	}
-	return sha256Hex(s.Salt+strconv.Itoa(s.Number)) == s.Challenge
+	return s, true
 }
 
-func (a altcha) sign(challenge string) string {
-	m := hmac.New(sha256.New, a.key)
-	m.Write([]byte(challenge))
-	return hex.EncodeToString(m.Sum(nil))
+func expired(query url.Values, parseErr error, now time.Time) bool {
+	if parseErr != nil {
+		return false
+	}
+	exp, err := strconv.ParseInt(query.Get("expires"), 10, 64)
+	return err == nil && now.Unix() > exp
+}
+
+func solves(s altchaSolution, signature string) bool {
+	return hmac.Equal([]byte(signature), []byte(s.Signature)) && sha256Hex(s.Salt+strconv.Itoa(s.Number)) == s.Challenge
 }
 
 func sha256Hex(s string) string {
@@ -80,12 +72,8 @@ func sha256Hex(s string) string {
 }
 
 func afterQuestion(s string) string {
-	for i := 0; i < len(s); i++ {
-		if s[i] == '?' {
-			return s[i+1:]
-		}
-	}
-	return ""
+	_, after, _ := strings.Cut(s, "?")
+	return after
 }
 
 func encodeSolution(s altchaSolution) string {

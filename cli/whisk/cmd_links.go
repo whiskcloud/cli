@@ -4,10 +4,48 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/spf13/cobra"
+
 	"github.com/samber/lo"
 
 	"github.com/whisk-run/contract/apitypes"
 )
+
+func linkCmdsLinkCommand(run func(*cobra.Command, []string) error) *cobra.Command {
+	return &cobra.Command{
+		Use:   "link <caller> <target> [why]",
+		Short: "Let one of the business's apps call another, with no deploy; why is shown to the person who approves it",
+		Args:  cobra.RangeArgs(2, 3),
+		RunE:  run,
+	}
+}
+
+func linkCmdsLinksCommand(run func(*cobra.Command, []string) error) *cobra.Command {
+	return &cobra.Command{
+		Use:   "links",
+		Short: "List the links between the business's apps",
+		Args:  cobra.NoArgs,
+		RunE:  run,
+	}
+}
+
+func linkCmdsApproveCommand(run func(*cobra.Command, []string) error) *cobra.Command {
+	return &cobra.Command{
+		Use:   "approve <id>",
+		Short: "Approve a proposed link, so its calls pass",
+		Args:  cobra.ExactArgs(1),
+		RunE:  run,
+	}
+}
+
+func linkCmdsUnlinkCommand(run func(*cobra.Command, []string) error) *cobra.Command {
+	return &cobra.Command{
+		Use:   "unlink <id>",
+		Short: "Remove a link; its calls are refused at once",
+		Args:  cobra.ExactArgs(1),
+		RunE:  run,
+	}
+}
 
 func linkStateText(l apitypes.AppLink) string {
 	if l.State == apitypes.AppLinkApproved {

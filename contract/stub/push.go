@@ -10,6 +10,8 @@ import (
 
 	"github.com/whisk-run/contract/apitypes"
 	werrors "github.com/whisk-run/contract/errors"
+	"github.com/whisk-run/contract/manifest"
+	"github.com/whisk-run/contract/over"
 	"github.com/whisk-run/contract/webpush"
 )
 
@@ -38,36 +40,6 @@ type keptPush struct {
 	Fallback     string                  `json:"fallback_email,omitempty"`
 	CreatedAt    time.Time               `json:"created_at"`
 	Deliveries   []apitypes.PushDelivery `json:"-"`
-}
-
-func (e *edge) servePush(w http.ResponseWriter, r *http.Request) bool {
-	switch r.URL.Path {
-	case webpush.PagePath:
-		pushScript(w, webpush.Page, "public, max-age=3600")
-	case webpush.WorkerPath:
-		w.Header().Set("Service-Worker-Allowed", "/.whisk/push/")
-		pushScript(w, webpush.Worker, "no-cache")
-	case webpush.KeyPath:
-		writeJSON(w, 200, map[string]string{"key": e.stub.push.key})
-	case webpush.InstallPath:
-		in := webpush.Install{Name: e.stub.manifest.Name}
-		if look := e.stub.manifest.SignIn; look != nil {
-			in.Colour, in.Background = look.Colour, look.Background
-		}
-		w.Header().Set("Content-Type", "application/manifest+json")
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write(webpush.Manifest(in))
-	default:
-		return false
-	}
-	return true
-}
-
-func pushScript(w http.ResponseWriter, body []byte, cache string) {
-	w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
-	w.Header().Set("Cache-Control", cache)
-	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(body)
 }
 
 func pushAction(rest, method string) (string, string) {
@@ -112,13 +84,8 @@ func deviceUpserted(list []keptDevice, in apitypes.AddPushDeviceRequest, endpoin
 }
 
 func devicesOf(list []keptDevice, user string) []apitypes.PushDevice {
-	out := []apitypes.PushDevice{}
-	for _, d := range list {
-		if user == "" || d.Device.User == user {
-			out = append(out, d.Device)
-		}
-	}
-	return out
+	theirs := over.Keep(list, func(d keptDevice) bool { return user == "" || d.Device.User == user })
+	return over.Map(theirs, func(d keptDevice) apitypes.PushDevice { return d.Device })
 }
 
 func removeTargetBody() werrors.Body {
@@ -127,35 +94,31 @@ func removeTargetBody() werrors.Body {
 }
 
 func devicesWithout(list []keptDevice, user, endpoint string) ([]keptDevice, int) {
-	kept := []keptDevice{}
-	for _, d := range list {
-		matches := (user == "" || d.Device.User == user) && (endpoint == "" || d.Endpoint == endpoint)
-		if !matches {
-			kept = append(kept, d)
-		}
-	}
+	kept := append([]keptDevice{}, over.Keep(list, func(d keptDevice) bool {
+		return !((user == "" || d.Device.User == user) && (endpoint == "" || d.Endpoint == endpoint))
+	})...)
 	return kept, len(list) - len(kept)
 }
 
 func deliveriesFor(list []keptDevice, users []string, at time.Time) []apitypes.PushDelivery {
-	out := []apitypes.PushDelivery{}
-	for _, d := range list {
-		if slices.Contains(users, d.Device.User) {
-			out = append(out, apitypes.PushDelivery{Device: d.Device.ID, User: d.Device.User, Status: "kept", Detail: keptPushDetail, At: &at})
-		}
-	}
-	return out
+	theirs := over.Keep(list, func(d keptDevice) bool { return slices.Contains(users, d.Device.User) })
+	return over.Map(theirs, func(d keptDevice) apitypes.PushDelivery {
+		return apitypes.PushDelivery{Device: d.Device.ID, User: d.Device.User, Status: "kept", Detail: keptPushDetail, At: &at}
+	})
 }
 
 func keptPushOf(id string, send webpush.Send, deliveries []apitypes.PushDelivery, at time.Time) keptPush {
-	status := "queued"
-	if len(deliveries) == 0 {
-		status = "no_devices"
-	}
 	was := send.Notification
 	n := webpush.Notification{Title: was.Title, Body: was.Body, URL: was.URL, Tag: was.Tag, Icon: was.Icon, Data: was.Data, Send: id}
-	return keptPush{PushSent: apitypes.PushSent{ID: id, Devices: len(deliveries), Status: status}, To: send.Users, Notification: n,
+	return keptPush{PushSent: apitypes.PushSent{ID: id, Devices: len(deliveries), Status: sendStatus(len(deliveries), "queued")}, To: send.Users, Notification: n,
 		TTL: send.TTL, Urgency: send.Urgency, Fallback: send.FallbackEmail, CreatedAt: at, Deliveries: deliveries}
+}
+
+func sendStatus(devices int, reached string) string {
+	if devices == 0 {
+		return "no_devices"
+	}
+	return reached
 }
 
 func lastSends(sends []keptPush, k keptPush) []keptPush {
@@ -164,11 +127,7 @@ func lastSends(sends []keptPush, k keptPush) []keptPush {
 }
 
 func newestFirst(sends []keptPush) []keptPush {
-	out := []keptPush{}
-	for i := len(sends) - 1; i >= 0; i-- {
-		out = append(out, sends[i])
-	}
-	return out
+	return over.MapAt(sends, func(i int, _ keptPush) keptPush { return sends[len(sends)-1-i] })
 }
 
 func pushSendAnswer(sends []keptPush, id string) (apitypes.PushSend, *werrors.Body) {
@@ -180,9 +139,42 @@ func pushSendAnswer(sends []keptPush, id string) (apitypes.PushSend, *werrors.Bo
 		return apitypes.PushSend{}, &b
 	}
 	k := sends[at]
-	status := "kept"
-	if k.Devices == 0 {
-		status = "no_devices"
+	return apitypes.PushSend{ID: k.ID, Status: sendStatus(k.Devices, "kept"), CreatedAt: k.CreatedAt, Deliveries: k.Deliveries}, nil
+}
+
+func installOf(m manifest.Manifest) webpush.Install {
+	if m.SignIn == nil {
+		return webpush.Install{Name: m.Name}
 	}
-	return apitypes.PushSend{ID: k.ID, Status: status, CreatedAt: k.CreatedAt, Deliveries: k.Deliveries}, nil
+	return webpush.Install{Name: m.Name, Colour: m.SignIn.Colour, Background: m.SignIn.Background}
+}
+
+type pushFile struct {
+	headers [][2]string
+	body    []byte
+}
+
+func asksForKey(path string) bool { return path == webpush.KeyPath }
+
+func pushFileAt(path string, m manifest.Manifest) pushFile {
+	switch path {
+	case webpush.PagePath:
+		return pushScript(webpush.Page, "public, max-age=3600")
+	case webpush.WorkerPath:
+		script := pushScript(webpush.Worker, "no-cache")
+		return pushFile{headers: slices.Concat([][2]string{{"Service-Worker-Allowed", "/.whisk/push/"}}, script.headers), body: script.body}
+	}
+	return pushFile{headers: [][2]string{{"Content-Type", "application/manifest+json"}}, body: webpush.Manifest(installOf(m))}
+}
+
+func pushScript(body []byte, cache string) pushFile {
+	return pushFile{headers: [][2]string{{"Content-Type", "text/javascript; charset=utf-8"}, {"Cache-Control", cache}}, body: body}
+}
+
+func removeProblem(user, endpoint string) *werrors.Body {
+	if user == "" && endpoint == "" {
+		b := removeTargetBody()
+		return &b
+	}
+	return nil
 }

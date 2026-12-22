@@ -7,6 +7,7 @@ import (
 	"slices"
 
 	"github.com/whisk-run/contract/names"
+	"github.com/whisk-run/contract/over"
 )
 
 var (
@@ -18,14 +19,8 @@ const SettingPlaceholder = "setting"
 
 func Settings(c Connection) []string {
 	raw, _ := json.Marshal(c)
-	var out []string
-	for _, m := range settingRef.FindAllStringSubmatch(string(raw), -1) {
-		if !slices.Contains(out, m[1]) {
-			out = append(out, m[1])
-		}
-	}
-	slices.Sort(out)
-	return out
+	names := over.Map(settingRef.FindAllStringSubmatch(string(raw), -1), func(m []string) string { return m[1] })
+	return slices.Sorted(slices.Values(over.Unique(names)))
 }
 
 func FillSettings(c Connection, values map[string]string) (Connection, error) {

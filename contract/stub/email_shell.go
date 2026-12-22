@@ -8,6 +8,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"net/mail"
 	"time"
 
 	werrors "github.com/whisk-run/contract/errors"
@@ -65,17 +66,13 @@ func (s *stub) readFiles(ctx context.Context, files []mailattach.File) ([]mailat
 	return s.readFrom(ctx, files, 0)
 }
 
-func (s *stub) readFrom(ctx context.Context, held []mailattach.File, at int) ([]mailattach.File, *mailattach.Problem) {
-	finished := at >= len(held)
-	if finished {
+func (s *stub) readFrom(ctx context.Context, held []mailattach.File, from int) ([]mailattach.File, *mailattach.Problem) {
+	at, left := nextStored(held, from)
+	if !left {
 		problem := mailattach.Check(held)
 		return filesUnless(held, problem), problem
 	}
 	f := held[at]
-	stored := f.StorageKey != ""
-	if !stored {
-		return s.readFrom(ctx, held, at+1)
-	}
 	content, size, err := s.getObject(ctx, f.StorageKey, mailattach.Budget(held))
 	problem := readProblem(err, at, f, held, size)
 	if problem != nil {
@@ -136,4 +133,20 @@ func signV4(req *http.Request, accessKey, secretKey, region string, now time.Tim
 		Method: req.Method, Path: req.URL.EscapedPath(), Payload: sigv4.Unsigned,
 		Headers: map[string]string{"host": req.URL.Host, "x-amz-content-sha256": sigv4.Unsigned, "x-amz-date": amz},
 	}))
+}
+
+func checkMessage(req sendRequest) ([]string, string) {
+	to, why := messageShape(req)
+	misshapen := why != ""
+	if misshapen {
+		return nil, why
+	}
+	for _, addr := range namedAddresses(req, to) {
+		_, err := mail.ParseAddress(addr)
+		refused := unaddressable(addr, err)
+		if refused {
+			return nil, addressRefusal(addr)
+		}
+	}
+	return to, ""
 }

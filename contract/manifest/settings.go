@@ -1,6 +1,7 @@
 package manifest
 
 import (
+	"cmp"
 	"encoding/json"
 	"errors"
 	"maps"
@@ -10,6 +11,8 @@ import (
 	"strings"
 
 	"gopkg.in/yaml.v3"
+
+	"github.com/whisk-run/contract/over"
 )
 
 type Change struct {
@@ -52,6 +55,13 @@ func (c Change) Keys() []string {
 	return without(slices.Sorted(slices.Values(all)), nil)
 }
 
+type wantedSetting struct {
+	key     string
+	value   any
+	changes bool
+	err     error
+}
+
 func planSettings(top yaml.Node, current map[string]any, c Change) (settingsPlan, error) {
 	keys := c.Keys()
 	if len(keys) == 0 {
@@ -63,21 +73,25 @@ func planSettings(top yaml.Node, current map[string]any, c Change) (settingsPlan
 	if err := refusedKeys(keys, c); err != nil {
 		return settingsPlan{}, err
 	}
-	wanted := make(map[string]any, len(keys))
-	changed := make([]string, 0, len(keys))
-	for _, k := range keys {
-		v, err := wantedValue(k, current, c)
-		if err != nil {
-			return settingsPlan{}, err
-		}
-		_, present := current[k]
-		if sameValue(current[k], v) && present == (v != nil) {
-			continue
-		}
-		wanted[k] = v
-		changed = append(changed, k)
+	all := over.Map(keys, func(k string) wantedSetting { return wantedFrom(k, current, c) })
+	if i := slices.IndexFunc(all, func(w wantedSetting) bool { return w.err != nil }); i >= 0 {
+		return settingsPlan{}, all[i].err
 	}
-	return settingsPlan{changed: changed, wanted: wanted}, nil
+	changing := over.Keep(all, func(w wantedSetting) bool { return w.changes })
+	return settingsPlan{
+		changed: over.Map(changing, func(w wantedSetting) string { return w.key }),
+		wanted:  over.Table(changing, func(w wantedSetting) (string, any) { return w.key, w.value }),
+	}, nil
+}
+
+func wantedFrom(k string, current map[string]any, c Change) wantedSetting {
+	v, err := wantedValue(k, current, c)
+	if err != nil {
+		return wantedSetting{key: k, err: err}
+	}
+	_, present := current[k]
+	same := sameValue(current[k], v) && present == (v != nil)
+	return wantedSetting{key: k, value: v, changes: !same}
 }
 
 func refusedKeys(keys []string, c Change) error {
@@ -115,33 +129,28 @@ func stringList(k string, v any) ([]string, error) {
 	if !ok {
 		return nil, errors.New(k + " is not a list, so nothing can be added to or removed from it; set it instead")
 	}
-	out := make([]string, 0, len(items))
-	for _, it := range items {
-		s, ok := it.(string)
-		if !ok {
-			return nil, errors.New(k + " is not a list of words, so nothing can be added to or removed from it; set it instead")
-		}
-		out = append(out, s)
+	if slices.ContainsFunc(items, notWord) {
+		return nil, errors.New(k + " is not a list of words, so nothing can be added to or removed from it; set it instead")
 	}
-	return out, nil
+	return over.Map(items, word), nil
+}
+
+func notWord(v any) bool {
+	_, ok := v.(string)
+	return !ok
+}
+
+func word(v any) string {
+	s, _ := v.(string)
+	return s
 }
 
 func without(list, drop []string) []string {
-	out := make([]string, 0, len(list))
-	for _, s := range list {
-		if !slices.Contains(drop, s) && !slices.Contains(out, s) {
-			out = append(out, s)
-		}
-	}
-	return out
+	return orEmpty(over.Unique(over.Keep(list, func(s string) bool { return !slices.Contains(drop, s) })))
 }
 
 func toAny(list []string) []any {
-	out := make([]any, 0, len(list))
-	for _, s := range list {
-		out = append(out, s)
-	}
-	return out
+	return over.Map(list, func(s string) any { return s })
 }
 
 func normalized(v any) (any, error) {
@@ -163,27 +172,20 @@ func sameValue(a, b any) bool {
 }
 
 func settingDocs(p settingsPlan) map[string]*yaml.Node {
-	out := make(map[string]*yaml.Node, len(p.changed))
-	for _, k := range p.changed {
-		out[k] = &yaml.Node{Kind: yaml.MappingNode, Content: []*yaml.Node{{Kind: yaml.ScalarNode, Tag: "!!str", Value: k}, valueNode(p.wanted[k])}}
-	}
-	return out
+	return over.Table(p.changed, func(k string) (string, *yaml.Node) {
+		return k, &yaml.Node{Kind: yaml.MappingNode, Content: []*yaml.Node{{Kind: yaml.ScalarNode, Tag: "!!str", Value: k}, valueNode(p.wanted[k])}}
+	})
 }
 
 func valueNode(v any) *yaml.Node {
 	switch x := v.(type) {
 	case map[string]any:
-		keys := slices.Sorted(maps.Keys(x))
-		content := make([]*yaml.Node, 0, 2*len(keys))
-		for _, k := range keys {
-			content = append(content, &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: k}, valueNode(x[k]))
-		}
-		return &yaml.Node{Kind: yaml.MappingNode, Content: content}
+		content := over.Flat(slices.Sorted(maps.Keys(x)), func(k string) []*yaml.Node {
+			return []*yaml.Node{{Kind: yaml.ScalarNode, Tag: "!!str", Value: k}, valueNode(x[k])}
+		})
+		return &yaml.Node{Kind: yaml.MappingNode, Content: orEmpty(content)}
 	case []any:
-		content := make([]*yaml.Node, 0, len(x))
-		for _, it := range x {
-			content = append(content, valueNode(it))
-		}
+		content := over.Map(x, valueNode)
 		flat := !slices.ContainsFunc(content, func(n *yaml.Node) bool { return n.Kind != yaml.ScalarNode })
 		return &yaml.Node{Kind: yaml.SequenceNode, Style: map[bool]yaml.Style{true: yaml.FlowStyle}[flat], Content: content}
 	case string:
@@ -199,6 +201,12 @@ func valueNode(v any) *yaml.Node {
 	return &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!null", Value: "null"}
 }
 
+type settingEdit struct {
+	text  string
+	at    span
+	found bool
+}
+
 func spliced(src []byte, top yaml.Node, p settingsPlan, texts map[string]string) []byte {
 	if len(p.changed) == 0 {
 		return src
@@ -207,37 +215,29 @@ func spliced(src []byte, top yaml.Node, p settingsPlan, texts map[string]string)
 	lines := strings.SplitAfter(text, "\n")
 	eol := map[bool]string{true: "\r\n", false: "\n"}[strings.Contains(text, "\r\n")]
 	spans := keySpans(top.Content, lines)
-	replaced := map[int]string{}
-	dropped := map[int]bool{}
-	tail := ""
-	for _, k := range p.changed {
-		line := settingText(texts[k], p.wanted[k], spans[k].comment, eol)
+	edits := over.Map(p.changed, func(k string) settingEdit {
 		sp, ok := spans[k]
-		if !ok {
-			tail += line
-			continue
-		}
-		replaced[sp.first] = line
-		for i := sp.first + 1; i <= sp.last; i++ {
-			dropped[i] = true
-		}
-	}
-	var b strings.Builder
-	for i, line := range lines {
-		r, swap := replaced[i]
-		switch {
-		case dropped[i]:
-		case swap:
-			b.WriteString(r)
-		default:
-			b.WriteString(line)
-		}
-	}
-	body := b.String()
+		return settingEdit{text: settingText(texts[k], p.wanted[k], sp.comment, eol), at: sp, found: ok}
+	})
+	body := editedLines(lines, over.Keep(edits, func(e settingEdit) bool { return e.found }))
+	tail := strings.Join(over.Map(over.Keep(edits, func(e settingEdit) bool { return !e.found }), func(e settingEdit) string { return e.text }), "")
 	if tail != "" && body != "" && !strings.HasSuffix(body, "\n") {
-		body += eol
+		return []byte(body + eol + tail)
 	}
 	return []byte(body + tail)
+}
+
+func editedLines(lines []string, edits []settingEdit) string {
+	replaced := over.Table(edits, func(e settingEdit) (int, string) { return e.at.first, e.text })
+	return strings.Join(over.MapAt(lines, func(i int, line string) string {
+		if slices.ContainsFunc(edits, func(e settingEdit) bool { return i > e.at.first && i <= e.at.last }) {
+			return ""
+		}
+		if r, swap := replaced[i]; swap {
+			return r
+		}
+		return line
+	}), "")
 }
 
 func settingText(rendered string, v any, comment, eol string) string {
@@ -252,23 +252,14 @@ func settingText(rendered string, v any, comment, eol string) string {
 }
 
 func keySpans(top []*yaml.Node, lines []string) map[string]span {
-	out := map[string]span{}
-	for i := 0; i+1 < len(top); i += 2 {
+	pairs := over.MapAt(make([]struct{}, len(top)/2), func(i int, _ struct{}) int { return 2 * i })
+	return over.Table(pairs, func(i int) (string, span) {
 		key := top[i]
-		last := len(lines) - 1
-		if i+2 < len(top) {
-			last = top[i+2].Line - 2
-		}
-		for last > key.Line-1 && looseLine(lines[last]) {
-			last--
-		}
-		comment := top[i+1].LineComment
-		if comment == "" {
-			comment = key.LineComment
-		}
-		out[key.Value] = span{first: key.Line - 1, last: last, comment: comment}
-	}
-	return out
+		last := over.While(lineBefore(top, i+2, len(lines)-1),
+			func(n int) bool { return n > key.Line-1 && looseLine(lines[n]) },
+			func(n int) int { return n - 1 })
+		return key.Value, span{first: key.Line - 1, last: last, comment: cmp.Or(top[i+1].LineComment, key.LineComment)}
+	})
 }
 
 func looseLine(line string) bool {
@@ -289,11 +280,7 @@ func settled(out []byte, before, next Manifest, current, after map[string]any, p
 }
 
 func pick(all map[string]any, keys []string) map[string]any {
-	out := make(map[string]any, len(keys))
-	for _, k := range keys {
-		out[k] = all[k]
-	}
-	return out
+	return over.Table(keys, func(k string) (string, any) { return k, all[k] })
 }
 
 func topNode(doc yaml.Node) yaml.Node {
@@ -305,4 +292,23 @@ func topNode(doc yaml.Node) yaml.Node {
 
 func (a Applied) Unchanged() bool {
 	return len(a.Changed) == 0
+}
+
+type rendering struct {
+	key, text string
+	err       error
+}
+
+func renderedTexts(all []rendering) (map[string]string, error) {
+	if i := slices.IndexFunc(all, func(r rendering) bool { return r.err != nil }); i >= 0 {
+		return nil, all[i].err
+	}
+	return over.Table(all, func(r rendering) (string, string) { return r.key, r.text }), nil
+}
+
+func lineBefore(top []*yaml.Node, next, otherwise int) int {
+	if next < len(top) {
+		return top[next].Line - 2
+	}
+	return otherwise
 }

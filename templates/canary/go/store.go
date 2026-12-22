@@ -1,9 +1,10 @@
+//purity:shell
+
 package main
 
 import (
 	"bytes"
 	"context"
-	"errors"
 	"io"
 	"net/http"
 	"os"
@@ -12,74 +13,68 @@ import (
 	"github.com/minio/minio-go/v7"
 )
 
-func storeRoute(w http.ResponseWriter, req *http.Request) {
+func diagStorage(w http.ResponseWriter) *minio.Client {
 	c, err := storageClient()
 	if err != nil {
 		writeJSON(w, 500, map[string]any{"configured": true, "error": err.Error()})
-		return
+		return nil
 	}
 	if c == nil {
 		writeJSON(w, 200, map[string]any{"configured": false})
+		return nil
+	}
+	return c
+}
+
+func storeRoute(w http.ResponseWriter, req *http.Request) {
+	c := diagStorage(w)
+	if c == nil {
 		return
 	}
 	bucket := os.Getenv("WHISK_STORAGE_BUCKET")
-	q := req.URL.Query()
 	out := map[string]any{"configured": true, "bucket": bucket, "prefix": os.Getenv("WHISK_STORAGE_PREFIX")}
-	call := func(f func(ctx context.Context) error) string {
-		ctx, cancel := context.WithTimeout(req.Context(), 10*time.Second)
-		defer cancel()
-		return storeOutcome(f(ctx))
-	}
-	if key := q.Get("put"); key != "" {
-		out["put"] = call(func(ctx context.Context) error {
-			_, err := c.PutObject(ctx, bucket, key, bytes.NewReader([]byte("canary")), 6, minio.PutObjectOptions{ContentType: "text/plain"})
-			return err
-		})
-	}
-	if key := q.Get("get"); key != "" {
-		out["get"] = call(func(ctx context.Context) error {
-			o, err := c.GetObject(ctx, bucket, key, minio.GetObjectOptions{})
-			if err != nil {
-				return err
-			}
-			defer o.Close()
-			_, err = io.Copy(io.Discard, o)
-			return err
-		})
-	}
-	if key := q.Get("delete"); key != "" {
-		out["delete"] = call(func(ctx context.Context) error {
-			return c.RemoveObject(ctx, bucket, key, minio.RemoveObjectOptions{})
-		})
-	}
-	if prefix := q.Get("list"); prefix != "" {
-		if prefix == "/" {
-			prefix = ""
-		}
-		out["list"] = call(func(ctx context.Context) error {
-			for o := range c.ListObjects(ctx, bucket, minio.ListObjectsOptions{Prefix: prefix, MaxKeys: 10}) {
-				if o.Err != nil {
-					return o.Err
-				}
-			}
-			return nil
-		})
+	for _, ask := range storeAsks(req.URL.Query()) {
+		out[ask.op] = storeOutcome(boundedStoreCall(req.Context(), c, bucket, ask))
 	}
 	writeJSON(w, 200, out)
 }
 
-func storeOutcome(err error) string {
-	if err == nil {
-		return "ok"
+func boundedStoreCall(parent context.Context, c *minio.Client, bucket string, ask storeAsk) error {
+	ctx, cancel := context.WithTimeout(parent, 10*time.Second)
+	defer cancel()
+	return storeCall(ctx, c, bucket, ask)
+}
+
+func storeCall(ctx context.Context, c *minio.Client, bucket string, ask storeAsk) error {
+	switch ask.op {
+	case "put":
+		body := bytes.NewReader([]byte("canary"))
+		_, err := c.PutObject(ctx, bucket, ask.name, body, 6, minio.PutObjectOptions{ContentType: "text/plain"})
+		return err
+	case "get":
+		return readObject(ctx, c, bucket, ask.name)
+	case "delete":
+		return c.RemoveObject(ctx, bucket, ask.name, minio.RemoveObjectOptions{})
+	default:
+		return listObjects(ctx, c, bucket, listPrefix(ask.name))
 	}
-	var resp minio.ErrorResponse
-	if errors.As(err, &resp) {
-		switch {
-		case resp.Code == "AccessDenied" || resp.StatusCode == http.StatusForbidden:
-			return "denied"
-		case resp.Code == "NoSuchKey" || resp.StatusCode == http.StatusNotFound:
-			return "missing"
+}
+
+func readObject(ctx context.Context, c *minio.Client, bucket, name string) error {
+	o, err := c.GetObject(ctx, bucket, name, minio.GetObjectOptions{})
+	if err != nil {
+		return err
+	}
+	defer o.Close()
+	_, copied := io.Copy(io.Discard, o)
+	return copied
+}
+
+func listObjects(ctx context.Context, c *minio.Client, bucket, prefix string) error {
+	for o := range c.ListObjects(ctx, bucket, minio.ListObjectsOptions{Prefix: prefix, MaxKeys: 10}) {
+		if o.Err != nil {
+			return o.Err
 		}
 	}
-	return "error: " + err.Error()
+	return nil
 }

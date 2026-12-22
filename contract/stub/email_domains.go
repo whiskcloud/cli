@@ -9,6 +9,7 @@ import (
 	"time"
 
 	werrors "github.com/whisk-run/contract/errors"
+	"github.com/whisk-run/contract/over"
 )
 
 type emailDNSRecord struct {
@@ -101,13 +102,16 @@ func pendingEmailDomain(id, name, app string, at time.Time) emailDomain {
 }
 
 func checkedEmailDomain(e emailDomain, now time.Time) emailDomain {
-	verified := e.VerifiedAt
-	status := e.Status
-	if e.Status == "pending" {
-		status, verified = "verified", &now
-	}
+	status, verified := checkedStatus(e, &now)
 	return emailDomain{ID: e.ID, Domain: e.Domain, App: e.App, Status: status, DNSRecords: e.DNSRecords, BounceRate: e.BounceRate,
 		ComplaintRate: e.ComplaintRate, VerifiedAt: verified, CheckedAt: &now, CreatedAt: e.CreatedAt}
+}
+
+func checkedStatus(e emailDomain, now *time.Time) (string, *time.Time) {
+	if e.Status == "pending" {
+		return "verified", now
+	}
+	return e.Status, e.VerifiedAt
 }
 
 func emailDomainsByName(list []emailDomain) []emailDomain {
@@ -142,15 +146,11 @@ func replacedEmailDomain(list []emailDomain, next emailDomain, found bool) []ema
 	if !found {
 		return list
 	}
-	return slices.Collect(func(yield func(emailDomain) bool) {
-		for _, e := range list {
-			if e.ID == next.ID {
-				e = next
-			}
-			if !yield(e) {
-				return
-			}
+	return over.Map(list, func(e emailDomain) emailDomain {
+		if e.ID == next.ID {
+			return next
 		}
+		return e
 	})
 }
 

@@ -20,10 +20,7 @@ import (
 )
 
 func packagesCmd(s *session) *cobra.Command {
-	c := &cobra.Command{
-		Use:   "packages",
-		Short: "Check the package versions a change adds before deploying them",
-	}
+	c := packagesCommand()
 	c.AddCommand(packagesCheckCmd(s), packagesSettleCmd(s), packagesReadyCmd(s))
 	return c
 }

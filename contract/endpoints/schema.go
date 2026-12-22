@@ -1,63 +1,43 @@
 package endpoints
 
 import (
-	"encoding"
-	"encoding/json"
+	"maps"
 	"reflect"
 	"regexp"
 	"slices"
 	"strings"
-	"time"
+
+	"github.com/whisk-run/contract/over"
 )
 
-func Wire(specs []Spec) map[string]any {
-	defs := map[string]any{}
-	g := &schemas{defs: defs, ref: "#/$defs/"}
-	routes := map[string]any{}
-	for _, s := range specs {
-		in, out := s.Wire()
-		route := map[string]any{"answer": g.of(out)}
-		switch {
-		case in == reflect.TypeFor[None]():
-		case len(QueryNames(in)) > 0:
-			route["query"] = querySchema(in)
-		default:
-			route["body"] = g.of(in)
-		}
-		routes[s.Pattern()] = route
-	}
-	return map[string]any{"routes": routes, "$defs": defs}
+type shape struct {
+	kind     reflect.Kind
+	name     string
+	pkg      string
+	text     string
+	none     bool
+	instant  bool
+	raw      bool
+	marshals bool
+	elem     int
+	members  []member
 }
 
-var (
-	marshaler     = reflect.TypeFor[json.Marshaler]()
-	textMarshaler = reflect.TypeFor[encoding.TextMarshaler]()
-	pkgPath       = regexp.MustCompile(`[\w.-]+(/[\w.-]+)+\.`)
-)
-
-func typeName(t reflect.Type) string {
-	return pkgPath.ReplaceAllStringFunc(t.PkgPath()+"."+t.Name(), func(s string) string {
-		return s[strings.LastIndex(s[:len(s)-1], "/")+1:]
-	})
+type member struct {
+	name      string
+	exported  bool
+	anonymous bool
+	json      string
+	tagged    bool
+	query     string
+	queried   bool
+	of        int
 }
 
-func Body(s Spec, components map[string]any) map[string]any {
-	in, _ := s.Wire()
-	if in == reflect.TypeFor[None]() || len(QueryNames(in)) > 0 {
-		return nil
-	}
-	g := &schemas{defs: components, ref: "#/components/schemas/", closed: true}
-	return g.of(in)
-}
-
-func QueryTypes(s Spec) map[string]string {
-	in, _ := s.Wire()
-	out := map[string]string{}
-	for name, schema := range querySchema(in) {
-		t, _ := schema.(map[string]any)["type"].(string)
-		out[name] = t
-	}
-	return out
+type routeShape struct {
+	pattern string
+	in      int
+	out     int
 }
 
 type schemas struct {
@@ -66,148 +46,301 @@ type schemas struct {
 	closed bool
 }
 
-func (g *schemas) of(t reflect.Type) map[string]any {
-	switch {
-	case t == reflect.TypeFor[None]():
-		return map[string]any{"type": "null"}
-	case t == reflect.TypeFor[time.Time]():
-		return map[string]any{"type": "string", "format": "date-time"}
-	case t == reflect.TypeFor[json.RawMessage]():
-		return map[string]any{}
-	case t.Kind() != reflect.Pointer && t.Kind() != reflect.Interface &&
-		(t.Implements(marshaler) || reflect.PointerTo(t).Implements(marshaler) || t.Implements(textMarshaler) || reflect.PointerTo(t).Implements(textMarshaler)):
-		return map[string]any{"x-marshals": typeName(t)}
+type definition struct {
+	name string
+	at   int
+}
+
+type writer struct {
+	shapes []shape
+	ref    string
+	closed bool
+}
+
+var pkgPath = regexp.MustCompile(`[\w.-]+(/[\w.-]+)+\.`)
+
+func typeName(s shape) string {
+	return pkgPath.ReplaceAllStringFunc(s.pkg+"."+s.name, func(s string) string {
+		return s[strings.LastIndex(s[:len(s)-1], "/")+1:]
+	})
+}
+
+func wireDocument(shapes []shape, routes []routeShape) map[string]any {
+	w := writer{shapes: shapes, ref: "#/$defs/"}
+	roots := over.Flat(routes, func(r routeShape) []int {
+		if w.sendsBody(r.in) {
+			return []int{r.out, r.in}
+		}
+		return []int{r.out}
+	})
+	return map[string]any{
+		"routes": maps.Collect(func(yield func(string, any) bool) {
+			for _, r := range routes {
+				if !yield(r.pattern, w.route(r)) {
+					return
+				}
+			}
+		}),
+		"$defs": w.definitions(roots, nil),
 	}
-	switch t.Kind() {
+}
+
+func (w writer) route(r routeShape) map[string]any {
+	answer := w.of(r.out)
+	switch {
+	case w.shapes[r.in].none:
+		return map[string]any{"answer": answer}
+	case len(queryNames(w.shapes, r.in)) > 0:
+		return map[string]any{"answer": answer, "query": querySchema(w.shapes, r.in)}
+	}
+	return map[string]any{"answer": answer, "body": w.of(r.in)}
+}
+
+func (w writer) sendsBody(at int) bool {
+	return !w.shapes[at].none && len(queryNames(w.shapes, at)) == 0
+}
+
+func (w writer) definitions(roots []int, known []string) map[string]any {
+	found := over.Fold(roots, make([]definition, 0), func(found []definition, at int) []definition {
+		return w.reach(at, known, found)
+	})
+	return maps.Collect(func(yield func(string, any) bool) {
+		for _, d := range found {
+			if !yield(d.name, w.structSchema(d.at)) {
+				return
+			}
+		}
+	})
+}
+
+func (w writer) reach(at int, known []string, found []definition) []definition {
+	s := w.shapes[at]
+	if s.none || s.instant || s.raw || s.marshals {
+		return found
+	}
+	switch s.kind {
+	case reflect.Pointer, reflect.Map:
+		return w.reach(s.elem, known, found)
+	case reflect.Slice, reflect.Array:
+		if w.shapes[s.elem].kind == reflect.Uint8 {
+			return found
+		}
+		return w.reach(s.elem, known, found)
+	case reflect.Struct:
+		return w.reachStruct(at, known, found)
+	default:
+		return found
+	}
+}
+
+func (w writer) reachStruct(at int, known []string, found []definition) []definition {
+	s := w.shapes[at]
+	if s.name == "" {
+		return w.reachMembers(at, known, found)
+	}
+	name := typeName(s)
+	if slices.Contains(known, name) || slices.ContainsFunc(found, func(d definition) bool { return d.name == name }) {
+		return found
+	}
+	return w.reachMembers(at, known, slices.Concat(found, []definition{{name: name, at: at}}))
+}
+
+func (w writer) reachMembers(at int, known []string, found []definition) []definition {
+	return over.Fold(w.inOrder(at), found, func(found []definition, m member) []definition {
+		switch {
+		case m.skipped():
+			return found
+		case w.embeds(m):
+			return w.reachMembers(w.deref(m.of), known, found)
+		case !m.exported:
+			return found
+		}
+		return w.reach(m.of, known, found)
+	})
+}
+
+func (w writer) inOrder(at int) []member {
+	members := w.shapes[at].members
+	return slices.Concat(over.Keep(members, w.embeds), over.Keep(members, func(m member) bool { return !w.embeds(m) }))
+}
+
+func (m member) skipped() bool {
+	name, opts, _ := strings.Cut(m.json, ",")
+	return name == "-" && opts == ""
+}
+
+func (w writer) deref(at int) int {
+	if w.shapes[at].kind == reflect.Pointer {
+		return w.shapes[at].elem
+	}
+	return at
+}
+
+func (w writer) embeds(m member) bool {
+	return m.anonymous && !m.tagged && w.shapes[w.deref(m.of)].kind == reflect.Struct
+}
+
+func (w writer) of(at int) map[string]any {
+	s := w.shapes[at]
+	switch {
+	case s.none:
+		return map[string]any{"type": "null"}
+	case s.instant:
+		return map[string]any{"type": "string", "format": "date-time"}
+	case s.raw:
+		return map[string]any{}
+	case s.marshals:
+		return map[string]any{"x-marshals": typeName(s)}
+	}
+	switch s.kind {
 	case reflect.Pointer:
-		return g.of(t.Elem())
+		return w.of(s.elem)
 	case reflect.Bool:
-		return named(t, map[string]any{"type": "boolean"})
+		return named(s, "boolean")
 	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
 		reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
-		return named(t, map[string]any{"type": "integer"})
+		return named(s, "integer")
 	case reflect.Float32, reflect.Float64:
-		return named(t, map[string]any{"type": "number"})
+		return named(s, "number")
 	case reflect.String:
-		return named(t, map[string]any{"type": "string"})
+		return named(s, "string")
 	case reflect.Slice, reflect.Array:
-		if t.Elem().Kind() == reflect.Uint8 {
+		if w.shapes[s.elem].kind == reflect.Uint8 {
 			return map[string]any{"type": "string", "format": "byte"}
 		}
-		return map[string]any{"type": "array", "items": g.of(t.Elem())}
+		return map[string]any{"type": "array", "items": w.of(s.elem)}
 	case reflect.Map:
-		return map[string]any{"type": "object", "additionalProperties": g.of(t.Elem())}
+		return map[string]any{"type": "object", "additionalProperties": w.of(s.elem)}
 	case reflect.Interface:
 		return map[string]any{}
-	case reflect.Invalid, reflect.Uintptr, reflect.Complex64, reflect.Complex128, reflect.Chan, reflect.Func, reflect.UnsafePointer:
-		return map[string]any{"x-unsupported": t.String()}
 	case reflect.Struct:
-		if t.Name() == "" {
-			return g.structSchema(t)
+		if s.name == "" {
+			return w.structSchema(at)
 		}
-		name := typeName(t)
-		if _, ok := g.defs[name]; !ok {
-			g.defs[name] = map[string]any{}
-			g.defs[name] = g.structSchema(t)
-		}
-		return map[string]any{"$ref": g.ref + name}
+		return map[string]any{"$ref": w.ref + typeName(s)}
+	default:
+		return map[string]any{"x-unsupported": s.text}
 	}
-	return map[string]any{"x-unsupported": t.String()}
 }
 
-func named(t reflect.Type, s map[string]any) map[string]any {
-	if t.Name() != "" && t.PkgPath() != "" {
-		s["x-type"] = typeName(t)
+func named(s shape, kind string) map[string]any {
+	if s.name != "" && s.pkg != "" {
+		return map[string]any{"type": kind, "x-type": typeName(s)}
 	}
-	return s
+	return map[string]any{"type": kind}
 }
 
-func (g *schemas) structSchema(t reflect.Type) map[string]any {
-	props := map[string]any{}
-	var required []string
-	own := map[string]bool{}
-	var embeddedRequired []string
-	for _, embedded := range []bool{true, false} {
-		for i := range t.NumField() {
-			f := t.Field(i)
-			if isEmbedded(f) != embedded {
-				continue
-			}
-			fieldProps, fieldRequired := g.fieldSchema(f)
-			for k, v := range fieldProps {
-				props[k] = v
-				own[k] = !embedded
-			}
-			if embedded {
-				embeddedRequired = append(embeddedRequired, fieldRequired...)
-			} else {
-				required = append(required, fieldRequired...)
-			}
-		}
-	}
-	for _, n := range embeddedRequired {
-		if !own[n] {
-			required = append(required, n)
-		}
-	}
-	out := map[string]any{"type": "object", "properties": props}
-	if g.closed {
-		out["additionalProperties"] = false
-		return out
-	}
-	if len(required) > 0 {
-		slices.Sort(required)
-		out["required"] = slices.Compact(required)
-	}
-	return out
+type property struct {
+	name     string
+	schema   any
+	own      bool
+	required bool
 }
 
-func (g *schemas) fieldSchema(f reflect.StructField) (map[string]any, []string) {
-	tag, hasTag := f.Tag.Lookup("json")
-	name, opts, _ := strings.Cut(tag, ",")
-	if name == "-" && opts == "" {
-		return nil, nil
+func (w writer) properties(at int) []property {
+	return over.Flat(w.inOrder(at), w.property)
+}
+
+func (w writer) structSchema(at int) map[string]any {
+	found := w.properties(at)
+	props := maps.Collect(func(yield func(string, any) bool) {
+		for _, p := range found {
+			if !yield(p.name, p.schema) {
+				return
+			}
+		}
+	})
+	if w.closed {
+		return map[string]any{"type": "object", "properties": props, "additionalProperties": false}
 	}
-	if ft := derefType(f.Type); f.Anonymous && !hasTag && ft.Kind() == reflect.Struct {
-		embedded := g.structSchema(ft)
-		required, _ := embedded["required"].([]string)
-		return embedded["properties"].(map[string]any), required
+	required := requiredNames(found)
+	if len(required) == 0 {
+		return map[string]any{"type": "object", "properties": props}
 	}
-	if !f.IsExported() {
-		return nil, nil
+	return map[string]any{"type": "object", "properties": props, "required": required}
+}
+
+func requiredNames(found []property) []string {
+	own := over.Set(over.Map(over.Keep(found, func(p property) bool { return p.own }), func(p property) string { return p.name }))
+	asked := over.Keep(found, func(p property) bool { return p.required && (p.own || !own[p.name]) })
+	return over.Unique(slices.Sorted(slices.Values(over.Map(asked, func(p property) string { return p.name }))))
+}
+
+func (w writer) property(m member) []property {
+	name, opts, _ := strings.Cut(m.json, ",")
+	switch {
+	case m.skipped():
+		return nil
+	case w.embeds(m):
+		return w.promoted(w.deref(m.of))
+	case !m.exported:
+		return nil
 	}
 	if name == "" {
-		name = f.Name
+		return []property{w.field(m.name, opts, m.of)}
 	}
-	s := g.of(f.Type)
-	if strings.Contains(opts, "string") {
-		s = map[string]any{"type": "string", "x-encodes": s}
-	}
-	if strings.Contains(opts, "omitempty") || strings.Contains(opts, "omitzero") {
-		return map[string]any{name: s}, nil
-	}
-	return map[string]any{name: s}, []string{name}
+	return []property{w.field(name, opts, m.of)}
 }
 
-func derefType(t reflect.Type) reflect.Type {
-	if t.Kind() == reflect.Pointer {
-		return t.Elem()
-	}
-	return t
-}
-
-func querySchema(t reflect.Type) map[string]any {
-	props := map[string]any{}
-	for i := range t.NumField() {
-		f := t.Field(i)
-		if name, ok := f.Tag.Lookup("query"); ok && name != "-" {
-			props[name] = (&schemas{defs: map[string]any{}}).of(f.Type)
+func (w writer) promoted(at int) []property {
+	found := w.properties(at)
+	required := w.requiredOf(found)
+	last := maps.Collect(func(yield func(string, any) bool) {
+		for _, p := range found {
+			if !yield(p.name, p.schema) {
+				return
+			}
 		}
-	}
-	return props
+	})
+	return over.Map(slices.Sorted(maps.Keys(last)), func(name string) property {
+		return property{name: name, schema: last[name], required: slices.Contains(required, name)}
+	})
 }
 
-func isEmbedded(f reflect.StructField) bool {
-	_, hasTag := f.Tag.Lookup("json")
-	return f.Anonymous && !hasTag && derefType(f.Type).Kind() == reflect.Struct
+func (w writer) requiredOf(found []property) []string {
+	if w.closed {
+		return nil
+	}
+	return requiredNames(found)
+}
+
+func (w writer) field(name, opts string, at int) property {
+	required := !strings.Contains(opts, "omitempty") && !strings.Contains(opts, "omitzero")
+	if strings.Contains(opts, "string") {
+		return property{name: name, schema: map[string]any{"type": "string", "x-encodes": w.of(at)}, own: true, required: required}
+	}
+	return property{name: name, schema: w.of(at), own: true, required: required}
+}
+
+func queryNames(shapes []shape, at int) []string {
+	s := shapes[pointee(shapes, at)]
+	tagged := over.Keep(s.members, func(m member) bool { return m.queried && m.query != "-" })
+	return over.Unique(slices.Sorted(slices.Values(over.Map(tagged, func(m member) string { return m.query }))))
+}
+
+func pointee(shapes []shape, at int) int {
+	return over.While(at, func(at int) bool { return shapes[at].kind == reflect.Pointer }, func(at int) int { return shapes[at].elem })
+}
+
+func querySchema(shapes []shape, at int) map[string]any {
+	w := writer{shapes: shapes}
+	return maps.Collect(func(yield func(string, any) bool) {
+		for _, m := range shapes[at].members {
+			if m.queried && m.query != "-" && !yield(m.query, w.of(m.of)) {
+				return
+			}
+		}
+	})
+}
+
+func queryTypes(schema map[string]any) map[string]string {
+	return maps.Collect(func(yield func(string, string) bool) {
+		for _, name := range slices.Sorted(maps.Keys(schema)) {
+			field, _ := schema[name].(map[string]any)
+			t, _ := field["type"].(string)
+			if !yield(name, t) {
+				return
+			}
+		}
+	})
 }

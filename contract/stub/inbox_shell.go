@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/whisk-run/contract/inbound"
+	"github.com/whisk-run/contract/over"
 )
 
 func (a *api) receiveMail(w http.ResponseWriter, r *http.Request) {
@@ -49,11 +50,7 @@ func (a *api) receiveMail(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *stub) keepAll(specs []fileSpec) []inbound.File {
-	files := []inbound.File{}
-	for _, spec := range specs {
-		files = append(files, s.keep(spec))
-	}
-	return files
+	return over.Map(specs, s.keep)
 }
 
 func (s *stub) keep(spec fileSpec) inbound.File {

@@ -3,16 +3,16 @@ package endpoints
 import (
 	"context"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/url"
 	"reflect"
 	"slices"
-	"sort"
-	"strconv"
 	"strings"
 	"sync"
 
 	"github.com/whisk-run/contract/apitypes"
+	"github.com/whisk-run/contract/over"
 )
 
 type None struct{}
@@ -22,22 +22,7 @@ type Route[In, Out any] struct {
 	Path   string
 }
 
-func New[In, Out any](pattern string) Route[In, Out] {
-	method, path, ok := strings.Cut(pattern, " ")
-	if !ok || method == "" || !strings.HasPrefix(path, "/v1/") {
-		panic("endpoints: a route's pattern is \"METHOD /v1/path\", got " + strconv.Quote(pattern))
-	}
-	if q := reflect.TypeFor[In](); !hasBody(method) && !hasQuery(q) && q != reflect.TypeFor[None]() {
-		panic("endpoints: " + pattern + " takes " + q.String() + ", and a GET or HEAD sends no body: tag its fields query")
-	}
-	return Route[In, Out]{Method: method, Path: path}
-}
-
 func (r Route[In, Out]) Pattern() string { return r.Method + " " + r.Path }
-
-func (r Route[In, Out]) Wire() (in, out reflect.Type) {
-	return reflect.TypeFor[In](), reflect.TypeFor[Out]()
-}
 
 func (r Route[In, Out]) URL(values ...string) (string, error) {
 	return fill(r.Path, values)
@@ -50,101 +35,65 @@ type Spec interface {
 
 type Doer func(ctx context.Context, method, path string, in, out any) error
 
-func Call[Out any](ctx context.Context, do Doer, r Route[None, Out], values ...string) (Out, error) {
-	return Send(ctx, do, r, None{}, values...)
-}
-
-func Send[In, Out any](ctx context.Context, do Doer, r Route[In, Out], in In, values ...string) (Out, error) {
-	var out Out
-	path, err := r.URL(values...)
-	if err != nil {
-		return out, err
-	}
-	var body any
-	switch t := reflect.TypeFor[In](); {
-	case t == reflect.TypeFor[None]():
-	case hasQuery(t):
-		path += Query(in)
-	default:
-		body = in
-	}
-	var into any = &out
-	if reflect.TypeFor[Out]() == reflect.TypeFor[None]() {
-		into = nil
-	}
-	return out, do(ctx, r.Method, path, body, into)
-}
-
-func Query(in any) string {
-	v := reflect.Indirect(reflect.ValueOf(in))
-	if v.Kind() != reflect.Struct {
-		return ""
-	}
-	q := url.Values{}
-	for i := range v.NumField() {
-		name, ok := v.Type().Field(i).Tag.Lookup("query")
-		if !ok || name == "-" || v.Field(i).IsZero() {
-			continue
-		}
-		q[name] = queryValues(v.Field(i))
-	}
-	if len(q) == 0 {
-		return ""
-	}
-	return "?" + q.Encode()
-}
-
-func queryValues(f reflect.Value) []string {
-	if f.Kind() == reflect.Slice {
-		out := make([]string, f.Len())
-		for i := range out {
-			out[i] = fmt.Sprint(f.Index(i).Interface())
-		}
-		return out
-	}
-	return []string{fmt.Sprint(f.Interface())}
-}
-
-func QueryNames(t reflect.Type) []string {
-	var out []string
-	for t.Kind() == reflect.Pointer {
-		t = t.Elem()
-	}
-	if t.Kind() != reflect.Struct {
-		return nil
-	}
-	for i := range t.NumField() {
-		if name, ok := t.Field(i).Tag.Lookup("query"); ok && name != "-" {
-			out = append(out, name)
-		}
-	}
-	sort.Strings(out)
-	return slices.Compact(out)
-}
-
 func hasBody(method string) bool {
 	return method != http.MethodGet && method != http.MethodHead
 }
 
-func hasQuery(t reflect.Type) bool { return len(QueryNames(t)) > 0 }
-
 func fill(path string, values []string) (string, error) {
 	segs := strings.Split(path, "/")
-	n := 0
-	for i, s := range segs {
-		if !strings.HasPrefix(s, "{") || !strings.HasSuffix(s, "}") {
-			continue
-		}
-		if n == len(values) {
-			return "", fmt.Errorf("endpoints: %s needs a value for %s, and only %d were given", path, s, len(values))
-		}
-		segs[i] = Segment(values[n])
-		n++
+	holes := over.Keep(segs, isHole)
+	switch {
+	case len(values) < len(holes):
+		return "", fmt.Errorf("endpoints: %s needs a value for %s, and only %d were given", path, holes[len(values)], len(values))
+	case len(values) > len(holes):
+		return "", fmt.Errorf("endpoints: %s takes %d values, and %d were given", path, len(holes), len(values))
 	}
-	if n != len(values) {
-		return "", fmt.Errorf("endpoints: %s takes %d values, and %d were given", path, n, len(values))
+	before := over.Scan(segs, 0, func(_, n int, s string) int {
+		if isHole(s) {
+			return n + 1
+		}
+		return n
+	})
+	return strings.Join(over.MapAt(segs, func(i int, s string) string {
+		if isHole(s) {
+			return Segment(values[before[i]])
+		}
+		return s
+	}), "/"), nil
+}
+
+func isHole(segment string) bool {
+	return strings.HasPrefix(segment, "{") && strings.HasSuffix(segment, "}")
+}
+
+func malformed(method, path string, cut bool) bool {
+	return !cut || method == "" || !strings.HasPrefix(path, "/v1/")
+}
+
+func cannotCarry(method string, queried, nothing bool) bool {
+	return !hasBody(method) && !queried && !nothing
+}
+
+type queryParam struct {
+	name   string
+	sent   bool
+	values []string
+}
+
+func sends(name string, tagged, zero bool) bool { return tagged && name != "-" && !zero }
+
+func queryString(params []queryParam) string {
+	q := url.Values(maps.Collect(func(yield func(string, []string) bool) {
+		for _, p := range params {
+			if p.sent && !yield(p.name, p.values) {
+				return
+			}
+		}
+	}))
+	if len(q) == 0 {
+		return ""
 	}
-	return strings.Join(segs, "/"), nil
+	return "?" + q.Encode()
 }
 
 func Segment(s string) string {
@@ -180,11 +129,6 @@ func (t *Table) Sorted() []Spec {
 var public = &Table{}
 
 func Public() []Spec { return public.Sorted() }
-
-func Exec(ctx context.Context, do Doer, r Route[None, None], values ...string) error {
-	_, err := Send(ctx, do, r, None{}, values...)
-	return err
-}
 
 func All[In, T any](ctx context.Context, do Doer, r Route[In, apitypes.Page[T]], in In, values ...string) ([]T, error) {
 	all := []T{}

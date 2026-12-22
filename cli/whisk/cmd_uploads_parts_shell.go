@@ -4,10 +4,12 @@ package whisk
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -53,19 +55,60 @@ func startedPartsUpload(s *session, client *api.Client, org, app string, f uploa
 	st, found := readPartsState(statePath)
 	resumed, perr := resumeAttempt(s.ctx, client, org, app, st, found)
 	choice := resumeDecision(found, perr)
+	if refused := resumeRefusal(choice, perr); refused != nil {
+		return partsUpload{}, wrap(refused)
+	}
 	switch choice {
 	case carryOn:
-		_, _ = io.WriteString(log, scanNoteLine(f, 0))
-		say("carrying on %s: %d of %d parts already stored", f.name, storedParts(resumed), resumed.Count)
-		return partsUpload{id: st.ID, parts: resumed}, nil
+		return carriedOnUpload(f, st.ID, resumed, log, say), nil
 	case startAgain:
-		_ = os.Remove(statePath)
-		say("starting %s again: its earlier upload is no longer kept", f.name)
-	case giveUp:
-		return partsUpload{}, wrap(perr)
-	case startFresh:
+		forgetUpload(statePath, f.name, say)
+	case startFresh, giveUp:
 	}
 	return freshPartsUpload(s, client, org, app, f, visibility, log, say, statePath, modified)
+}
+
+func carriedOnUpload(f uploadFile, id string, resumed api.UploadParts, log io.Writer, say func(string, ...any)) partsUpload {
+	_, _ = io.WriteString(log, scanNoteLine(f, 0))
+	say("carrying on %s: %d of %d parts already stored", f.name, storedParts(resumed), resumed.Count)
+	return partsUpload{id: id, parts: resumed}
+}
+
+func forgetUpload(statePath, name string, say func(string, ...any)) {
+	_ = os.Remove(statePath)
+	say("starting %s again: its earlier upload is no longer kept", name)
+}
+
+type partSender struct {
+	ctx      context.Context
+	mu       sync.Mutex
+	current  atomic.Pointer[api.UploadParts]
+	sent     atomic.Int64
+	refresh  func(context.Context) (api.UploadParts, error)
+	progress func(int64)
+}
+
+func (w *partSender) urlFor(number int, force bool) (api.UploadPart, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	stale := urlsStale(w.current.Load().URLsExpireAt, time.Now(), force)
+	if stale {
+		fresh, err := w.refresh(w.ctx)
+		if err != nil {
+			return api.UploadPart{}, err
+		}
+		w.current.Store(&fresh)
+	}
+	return partOrError(w.current.Load().Parts, number)
+}
+
+func (w *partSender) stored(bytes int64) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	total := w.sent.Add(bytes)
+	if w.progress != nil {
+		w.progress(total)
+	}
 }
 
 func sentRemaining(s *session, client *api.Client, org, app string, f uploadFile, up partsUpload, quiet bool) error {
@@ -127,44 +170,20 @@ func drained(failures chan error) error {
 func sendParts(parent context.Context, client *api.Client, file io.ReaderAt, parts api.UploadParts, refresh func(context.Context) (api.UploadParts, error), progress func(int64)) error {
 	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
-	var mu sync.Mutex
-	var current atomic.Pointer[api.UploadParts]
-	var sent atomic.Int64
-	current.Store(&parts)
+	w := &partSender{ctx: ctx, refresh: refresh, progress: progress}
+	w.current.Store(&parts)
 	todo, already := partsToSend(parts.Parts)
-	sent.Store(already)
-	resumed := progress != nil && already > 0
+	w.sent.Store(already)
+	resumed := reportsResumed(progress != nil, already)
 	if resumed {
 		progress(already)
 	}
-	urlFor := func(number int, force bool) (api.UploadPart, error) {
-		mu.Lock()
-		defer mu.Unlock()
-		stale := urlsStale(current.Load().URLsExpireAt, time.Now(), force)
-		if stale {
-			fresh, err := refresh(ctx)
-			if err != nil {
-				return api.UploadPart{}, err
-			}
-			current.Store(&fresh)
-		}
-		return partOrError(current.Load().Parts, number)
-	}
-	stored := func(bytes int64) {
-		mu.Lock()
-		defer mu.Unlock()
-		total := sent.Add(bytes)
-		if progress != nil {
-			progress(total)
-		}
-	}
 	send := func(number int) error {
-		return sendPart(ctx, client, file, parts, number, urlFor, stored, 0, false)
+		return sendPart(ctx, client, file, parts, number, w.urlFor, w.stored, 0, false)
 	}
 	failures := make(chan error, 1)
 	err := run.Each(ctx, partWorkers, todo, func(ctx context.Context, number int) error {
-		cancelled := ctx.Err() != nil
-		if cancelled {
+		if ctx.Err() != nil {
 			return nil
 		}
 		err := send(number)
@@ -189,21 +208,45 @@ func sendPart(ctx context.Context, client *api.Client, file io.ReaderAt, parts a
 	if err != nil {
 		return err
 	}
-	skip := p.URL == ""
+	skip := alreadyStored(p)
 	if skip {
 		return nil
 	}
-	_, err = client.PutPart(ctx, p.URL, io.NewSectionReader(file, int64(number-1)*parts.PartSize, p.Bytes), p.Bytes)
-	if err == nil {
+	_, unsent := client.PutPart(ctx, p.URL, io.NewSectionReader(file, partOffset(number, parts.PartSize), p.Bytes), p.Bytes)
+	if unsent == nil {
 		stored(p.Bytes)
 		return nil
 	}
-	plan := partRetryPlan(partStatusOf(err), attempt, partRetry, ctx.Err() != nil)
+	return retryPart(ctx, client, file, parts, number, urlFor, stored, attempt, unsent)
+}
+
+func retryPart(ctx context.Context, client *api.Client, file io.ReaderAt, parts api.UploadParts, number int, urlFor func(int, bool) (api.UploadPart, error), stored func(int64), attempt int, unsent error) error {
+	plan := partRetryPlan(partStatusOf(unsent), attempt, partRetry, ctx.Err() != nil)
 	if !plan.Retry {
-		return fmt.Errorf("part %d of %d: %w", number, parts.Count, err)
+		return fmt.Errorf("part %d of %d: %w", number, parts.Count, unsent)
 	}
 	if werr := uploadPause(ctx, plan.Wait); werr != nil {
 		return werr
 	}
 	return sendPart(ctx, client, file, parts, number, urlFor, stored, attempt+1, plan.Refresh)
+}
+
+func readPartsState(path string) (partsState, bool) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return partsState{}, false
+	}
+	var st partsState
+	if err := json.Unmarshal(b, &st); err != nil {
+		return partsState{}, false
+	}
+	return usableState(st)
+}
+
+func writePartsState(path string, st partsState) {
+	b, _ := json.Marshal(st)
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return
+	}
+	_ = os.WriteFile(path, b, 0o600)
 }

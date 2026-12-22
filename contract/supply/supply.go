@@ -2,15 +2,17 @@ package supply
 
 import (
 	"bufio"
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"maps"
 	"path"
 	"regexp"
 	"slices"
-	"sort"
 	"strings"
 	"time"
+
+	"github.com/whisk-run/contract/over"
 )
 
 const (
@@ -68,195 +70,207 @@ const npmRegistry = "https://registry.npmjs.org/"
 
 func ParseNPM(file string, b []byte) ([]Package, error) {
 	var lock struct {
-		Packages map[string]struct {
-			Name      string `json:"name"`
-			Version   string `json:"version"`
-			Resolved  string `json:"resolved"`
-			Integrity string `json:"integrity"`
-			Link      bool   `json:"link"`
-			InBundle  bool   `json:"inBundle"`
-		} `json:"packages"`
+		Packages map[string]npmEntry `json:"packages"`
 	}
 	if err := json.Unmarshal(b, &lock); err != nil {
 		return nil, fmt.Errorf("%s is not JSON: %w", file, err)
 	}
-	out := []Package{}
-	for _, key := range slices.Sorted(maps.Keys(lock.Packages)) {
-		e := lock.Packages[key]
-		i := strings.LastIndex(key, "node_modules/")
-		if i < 0 || e.Link || e.InBundle {
-			continue
-		}
-		name := e.Name
-		if name == "" {
-			name = key[i+len("node_modules/"):]
-		}
-		p := Package{Ecosystem: NPM, Name: name, Version: e.Version, Lockfile: file}
-		if !strings.HasPrefix(e.Resolved, npmRegistry) {
-			p.Source = e.Resolved
-			if p.Source == "" {
-				p.Source = "(no address)"
-			}
-		}
-		p.NoHash = e.Integrity == ""
-		out = append(out, p)
+	return Unique(over.Flat(slices.Sorted(maps.Keys(lock.Packages)), func(key string) []Package {
+		return npmPackage(file, key, lock.Packages[key])
+	})), nil
+}
+
+type npmEntry struct {
+	Name      string `json:"name"`
+	Version   string `json:"version"`
+	Resolved  string `json:"resolved"`
+	Integrity string `json:"integrity"`
+	Link      bool   `json:"link"`
+	InBundle  bool   `json:"inBundle"`
+}
+
+func npmPackage(file, key string, e npmEntry) []Package {
+	i := strings.LastIndex(key, "node_modules/")
+	if i < 0 || e.Link || e.InBundle {
+		return nil
 	}
-	return Unique(out), nil
+	name := cmp.Or(e.Name, key[i+len("node_modules/"):])
+	return []Package{{Ecosystem: NPM, Name: name, Version: e.Version, Source: npmSource(e.Resolved), NoHash: e.Integrity == "", Lockfile: file}}
+}
+
+func npmSource(resolved string) string {
+	if strings.HasPrefix(resolved, npmRegistry) {
+		return ""
+	}
+	return cmp.Or(resolved, "(no address)")
 }
 
 func ParseGoSum(file string, b []byte) []Package {
-	out := []Package{}
-	sc := bufio.NewScanner(strings.NewReader(string(b)))
-	for sc.Scan() {
-		f := strings.Fields(sc.Text())
+	return Unique(over.Flat(scannedLines(string(b), bufio.MaxScanTokenSize), func(line string) []Package {
+		f := strings.Fields(line)
 		if len(f) != 3 || strings.HasSuffix(f[1], "/go.mod") {
-			continue
+			return nil
 		}
-		out = append(out, Package{Ecosystem: Go, Name: f[0], Version: f[1], Lockfile: file})
-	}
-	return Unique(out)
+		return []Package{{Ecosystem: Go, Name: f[0], Version: f[1], Lockfile: file}}
+	}))
+}
+
+const uvLineLimit = 4 * 1024 * 1024
+
+type uvState struct {
+	current Package
+	open    bool
+	own     bool
+	done    []Package
 }
 
 func ParseUV(file string, b []byte) []Package {
-	out := []Package{}
-	var cur *Package
-	own := false
-	flush := func() {
-		if cur != nil && cur.Name != "" && !own {
-			out = append(out, *cur)
-		}
-		cur, own = nil, false
+	states := over.Scan(scannedLines(string(b), uvLineLimit), uvState{}, func(_ int, s uvState, line string) uvState {
+		return s.read(file, strings.TrimSpace(line))
+	})
+	closed := over.Flat(states, func(s uvState) []Package { return s.done })
+	return Unique(slices.Concat(closed, states[len(states)-1].finished()))
+}
+
+func (s uvState) finished() []Package {
+	if s.open && s.current.Name != "" && !s.own {
+		return []Package{s.current}
 	}
-	sc := bufio.NewScanner(strings.NewReader(string(b)))
-	sc.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
-	for sc.Scan() {
-		line := strings.TrimSpace(sc.Text())
-		if strings.HasPrefix(line, "[") {
-			if line == "[[package]]" {
-				flush()
-				cur = &Package{Ecosystem: PyPI, Lockfile: file}
-				continue
-			}
-			if cur != nil && !strings.HasPrefix(line, "[package.") {
-				flush()
-			}
-			continue
-		}
-		if cur == nil {
-			continue
-		}
-		k, v, ok := strings.Cut(line, "=")
-		if !ok {
-			continue
-		}
-		k, v = strings.TrimSpace(k), strings.TrimSpace(v)
-		switch k {
-		case "name":
-			cur.Name = strings.Trim(v, `"`)
-		case "version":
-			cur.Version = strings.Trim(v, `"`)
-		case "source":
-			kind, addr := uvSource(v)
-			switch kind {
-			case "registry":
-				if addr != "https://pypi.org/simple" {
-					cur.Source = addr
-				}
-			case "virtual", "editable", "directory":
-				own = true
-			default:
-				cur.Source = kind + " " + addr
-			}
-		}
+	return nil
+}
+
+func (s uvState) kept() uvState {
+	return uvState{current: s.current, open: s.open, own: s.own}
+}
+
+func (s uvState) read(file, line string) uvState {
+	switch {
+	case line == "[[package]]":
+		return uvState{current: Package{Ecosystem: PyPI, Lockfile: file}, open: true, done: s.finished()}
+	case strings.HasPrefix(line, "[") && s.open && !strings.HasPrefix(line, "[package."):
+		return uvState{done: s.finished()}
+	case strings.HasPrefix(line, "[") || !s.open:
+		return s.kept()
 	}
-	flush()
-	return Unique(out)
+	k, v, ok := strings.Cut(line, "=")
+	if !ok {
+		return s.kept()
+	}
+	return s.field(strings.TrimSpace(k), strings.TrimSpace(v))
+}
+
+func (s uvState) field(k, v string) uvState {
+	switch k {
+	case "name":
+		return s.holding(Package{Ecosystem: s.current.Ecosystem, Name: strings.Trim(v, `"`), Version: s.current.Version, Source: s.current.Source, Lockfile: s.current.Lockfile})
+	case "version":
+		return s.holding(Package{Ecosystem: s.current.Ecosystem, Name: s.current.Name, Version: strings.Trim(v, `"`), Source: s.current.Source, Lockfile: s.current.Lockfile})
+	case "source":
+		return s.sourced(v)
+	}
+	return s.kept()
+}
+
+func (s uvState) holding(p Package) uvState {
+	return uvState{current: p, open: s.open, own: s.own}
+}
+
+func (s uvState) sourced(v string) uvState {
+	kind, addr := uvSource(v)
+	switch kind {
+	case "registry":
+		if addr == "https://pypi.org/simple" {
+			return s.kept()
+		}
+		return s.from(addr)
+	case "virtual", "editable", "directory":
+		return uvState{current: s.current, open: s.open, own: true}
+	}
+	return s.from(kind + " " + addr)
+}
+
+func (s uvState) from(source string) uvState {
+	return s.holding(Package{Ecosystem: s.current.Ecosystem, Name: s.current.Name, Version: s.current.Version, Source: source, Lockfile: s.current.Lockfile})
 }
 
 const cratesRegistry = "registry+https://github.com/rust-lang/crates.io-index"
 
 func ParseCargo(file string, b []byte) []Package {
 	blocks := strings.Split(string(b), "[[package]]")
-	field := func(block, name string) (string, bool) {
-		for line := range strings.SplitSeq(block, "\n") {
-			k, v, ok := strings.Cut(line, "=")
-			if ok && strings.TrimSpace(k) == name {
-				return strings.Trim(strings.TrimSpace(v), `"`), true
-			}
+	return Unique(over.Flat(blocks[1:], func(block string) []Package { return cargoPackage(file, block) }))
+}
+
+func cargoField(block, name string) (string, bool) {
+	for line := range strings.SplitSeq(block, "\n") {
+		k, v, ok := strings.Cut(line, "=")
+		if ok && strings.TrimSpace(k) == name {
+			return strings.Trim(strings.TrimSpace(v), `"`), true
 		}
-		return "", false
 	}
-	out := []Package{}
-	for _, block := range blocks[1:] {
-		source, fromSomewhere := field(block, "source")
-		if !fromSomewhere {
-			continue
-		}
-		name, _ := field(block, "name")
-		version, _ := field(block, "version")
-		_, hashed := field(block, "checksum")
-		p := Package{Ecosystem: Crate, Name: name, Version: version, Lockfile: file, NoHash: !hashed}
-		if source != cratesRegistry {
-			p.Source = source
-		}
-		out = append(out, p)
+	return "", false
+}
+
+func cargoPackage(file, block string) []Package {
+	source, fromSomewhere := cargoField(block, "source")
+	if !fromSomewhere {
+		return nil
 	}
-	return Unique(out)
+	name, _ := cargoField(block, "name")
+	version, _ := cargoField(block, "version")
+	_, hashed := cargoField(block, "checksum")
+	return []Package{{Ecosystem: Crate, Name: name, Version: version, Source: otherSource(source), Lockfile: file, NoHash: !hashed}}
+}
+
+func otherSource(source string) string {
+	if source == cratesRegistry {
+		return ""
+	}
+	return source
 }
 
 func uvSource(v string) (kind, addr string) {
-	v = strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(v, "{"), "}"))
-	k, a, _ := strings.Cut(v, "=")
-	a = strings.TrimSpace(a)
-	if i := strings.Index(a, `"`); i == 0 {
-		if j := strings.Index(a[1:], `"`); j >= 0 {
-			a = a[1 : j+1]
+	inner := strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(v, "{"), "}"))
+	k, a, _ := strings.Cut(inner, "=")
+	return strings.TrimSpace(k), leadingQuoted(strings.TrimSpace(a))
+}
+
+func leadingQuoted(a string) string {
+	if rest, ok := strings.CutPrefix(a, `"`); ok {
+		if quoted, _, closed := strings.Cut(rest, `"`); closed {
+			return quoted
 		}
 	}
-	return strings.TrimSpace(k), a
+	return a
 }
 
 func Unique(ps []Package) []Package {
-	seen := map[Package]bool{}
-	out := make([]Package, 0, len(ps))
-	for _, p := range ps {
-		if !seen[p] {
-			seen[p] = true
-			out = append(out, p)
-		}
-	}
-	sort.Slice(out, func(i, j int) bool {
-		a, b := out[i], out[j]
-		if a.Ecosystem != b.Ecosystem {
-			return a.Ecosystem < b.Ecosystem
-		}
-		if a.Name != b.Name {
-			return a.Name < b.Name
-		}
-		if a.Version != b.Version {
-			return a.Version < b.Version
-		}
-		return a.Lockfile < b.Lockfile
-	})
-	return out
+	sorted := slices.SortedFunc(slices.Values(over.Unique(ps)), comparePackages)
+	return slices.AppendSeq(make([]Package, 0, len(ps)), slices.Values(sorted))
+}
+
+func comparePackages(a, b Package) int {
+	return cmp.Or(cmp.Compare(a.Ecosystem, b.Ecosystem), cmp.Compare(a.Name, b.Name), cmp.Compare(a.Version, b.Version), cmp.Compare(a.Lockfile, b.Lockfile))
 }
 
 func Added(before, after []Package) []Package {
-	had := map[string]bool{}
-	for _, p := range before {
-		had[p.Ecosystem+" "+p.Key()] = true
-	}
-	out := []Package{}
-	seen := map[string]bool{}
-	for _, p := range Unique(after) {
-		k := p.Ecosystem + " " + p.Key()
-		if had[k] || seen[k] {
-			continue
+	had := over.Set(over.Map(before, AgeKey))
+	candidates := Unique(after)
+	keys := over.Map(candidates, AgeKey)
+	first := maps.Collect(func(yield func(string, int) bool) {
+		for i, k := range slices.Backward(keys) {
+			if !yield(k, i) {
+				return
+			}
 		}
-		seen[k] = true
-		out = append(out, p)
+	})
+	return orNone(over.KeepAt(candidates, func(i int, _ Package) bool { return !had[keys[i]] && first[keys[i]] == i }))
+}
+
+func orNone[T any](list []T) []T {
+	if list == nil {
+		return []T{}
 	}
-	return out
+	return list
 }
 
 func Allowed(files map[string][]byte) map[string]string {
@@ -301,45 +315,34 @@ type Age struct {
 }
 
 func Needs(added []Package, allow map[string]string) []Package {
-	out := []Package{}
-	for _, p := range added {
-		if p.Source == "" && !p.NoHash && allow[p.Key()] == "" {
-			out = append(out, p)
-		}
-	}
-	return out
+	return orNone(over.Keep(added, func(p Package) bool { return p.Source == "" && !p.NoHash && allow[p.Key()] == "" }))
 }
 
 func Decide(added []Package, ages map[string]Age, allow map[string]string, now time.Time, asked int) []Problem {
 	days := waitDays(asked)
+	return orNone(over.Flat(added, func(p Package) []Problem { return decideOne(p, ages, allow, now, days) }))
+}
+
+func decideOne(p Package, ages map[string]Age, allow map[string]string, now time.Time, days int) []Problem {
 	wait := time.Duration(days) * 24 * time.Hour
-	out := []Problem{}
-	for _, p := range added {
-		switch {
-		case p.Source != "":
-			out = append(out, Problem{Code: CodeSource, Package: p, Reason: "fetched from " + p.Source + " instead of the registry"})
-			continue
-		case p.NoHash:
-			out = append(out, Problem{Code: CodeNoHash, Package: p, Reason: "the lockfile has no integrity hash for it"})
-			continue
-		case allow[p.Key()] != "":
-			continue
-		}
-		a, ok := ages[AgeKey(p)]
-		switch {
-		case !ok || a.Published.IsZero():
-			why := a.Err
-			if why == "" {
-				why = "the registry did not say when it was published"
-			}
-			out = append(out, Problem{Code: CodeAgeUnknown, Package: p, Reason: why})
-		case now.Sub(a.Published) < wait:
-			out = append(out, Problem{Code: CodeTooNew, Package: p, Published: a.Published, Ready: a.Published.Add(wait),
-				Reason: fmt.Sprintf("published %s, under %d days ago", a.Published.UTC().Format(time.RFC3339), days),
-				Settle: SettleOn(p.Version, a.Releases, now.Add(-wait))})
-		}
+	switch {
+	case p.Source != "":
+		return []Problem{{Code: CodeSource, Package: p, Reason: "fetched from " + p.Source + " instead of the registry"}}
+	case p.NoHash:
+		return []Problem{{Code: CodeNoHash, Package: p, Reason: "the lockfile has no integrity hash for it"}}
+	case allow[p.Key()] != "":
+		return nil
 	}
-	return out
+	a, ok := ages[AgeKey(p)]
+	switch {
+	case !ok || a.Published.IsZero():
+		return []Problem{{Code: CodeAgeUnknown, Package: p, Reason: cmp.Or(a.Err, "the registry did not say when it was published")}}
+	case now.Sub(a.Published) < wait:
+		return []Problem{{Code: CodeTooNew, Package: p, Published: a.Published, Ready: a.Published.Add(wait),
+			Reason: fmt.Sprintf("published %s, under %d days ago", a.Published.UTC().Format(time.RFC3339), days),
+			Settle: SettleOn(p.Version, a.Releases, now.Add(-wait))}}
+	}
+	return nil
 }
 
 var pseudo = regexp.MustCompile(`-(?:0\.)?(\d{14})-[0-9a-f]{12}(?:\.\d+)?$`)
@@ -358,13 +361,12 @@ func PseudoTime(version string) time.Time {
 
 func Worst(problems []Problem) Problem {
 	rank := map[string]int{CodeSource: 0, CodeNoHash: 1, CodeTooNew: 2, CodeAgeUnknown: 3}
-	top := problems[0]
-	for _, p := range problems[1:] {
+	return over.Fold(problems[1:], problems[0], func(top, p Problem) Problem {
 		if rank[p.Code] < rank[top.Code] {
-			top = p
+			return p
 		}
-	}
-	return top
+		return top
+	})
 }
 
 func AgeKey(p Package) string { return p.Ecosystem + " " + p.Key() }

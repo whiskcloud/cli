@@ -2,38 +2,22 @@ package doctor
 
 import (
 	"fmt"
-	"os"
+	"maps"
 	"path"
 	"path/filepath"
 	"regexp"
-	"sort"
+	"slices"
 	"strings"
 
+	"github.com/samber/lo"
 	"gopkg.in/yaml.v3"
 
 	"github.com/whisk-run/cli/internal/stack"
+	rules "github.com/whisk-run/contract/doctor"
 	"github.com/whisk-run/contract/manifest"
 )
 
 const WakeLimitSeconds = 60
-
-func w004(r Repo, _ Context) outcome {
-	var out outcome
-	for i, s := range r.Manifest.Static {
-		dir := strings.Trim(path.Clean(filepath.ToSlash(s.Dir)), "/")
-		if dir == "" || dir == "." {
-			continue
-		}
-		onDisk := false
-		if info, err := os.Stat(filepath.Join(r.Dir, filepath.FromSlash(dir))); err == nil && info.IsDir() {
-			onDisk = true
-		}
-		if why := staticProblem(r.Files, dir, r.IsGit && r.GitOK, onDisk); why != "" {
-			out = out.add("W004", manifestFile, yamlLine(r.ManifestNode, fmt.Sprintf("/static/%d/dir", i)), fmt.Sprintf("static folder %s %s; static files are read from the commit, not from the build.", dir, why))
-		}
-	}
-	return out
-}
 
 func staticProblem(files []File, dir string, git, onDisk bool) string {
 	prefix := dir + "/"
@@ -63,19 +47,25 @@ func yamlHas(root *yaml.Node, keys ...string) bool {
 	if root == nil {
 		return false
 	}
-	node := root
-	if node.Kind == yaml.DocumentNode && len(node.Content) > 0 {
-		node = node.Content[0]
+	return mappingHas(documentBody(root), keys)
+}
+
+func documentBody(root *yaml.Node) *yaml.Node {
+	if root.Kind == yaml.DocumentNode && len(root.Content) > 0 {
+		return root.Content[0]
 	}
-	for _, k := range keys {
-		if node.Kind != yaml.MappingNode {
-			return false
-		}
-		if node = mappingValue(node, k); node == nil {
-			return false
-		}
+	return root
+}
+
+func mappingHas(node *yaml.Node, keys []string) bool {
+	if len(keys) == 0 {
+		return true
 	}
-	return true
+	if node.Kind != yaml.MappingNode {
+		return false
+	}
+	next := mappingValue(node, keys[0])
+	return next != nil && mappingHas(next, keys[1:])
 }
 
 var timerPatterns = map[stack.Lang][]*regexp.Regexp{
@@ -94,11 +84,11 @@ var timerPatterns = map[stack.Lang][]*regexp.Regexp{
 
 var timerPackages = regexp.MustCompile(`^github\.com/(?:robfig/cron(?:/v3)?|go-co-op/gocron(?:/v2)?)$`)
 
-func timers(f File) []hit {
+func timers(r Repo, f File) []hit {
 	lang := stack.LangOf(f.Path)
 	hs := matches(f, timerPatterns[lang], 0)
 	if lang == stack.GO {
-		return append(goImports(f, timerPackages), hs...)
+		return slices.Concat(goImports(r, f, timerPackages), hs)
 	}
 	return hs
 }
@@ -113,33 +103,23 @@ func pageCode(p string, static []string) bool {
 }
 
 func serverCode(r Repo) []File {
-	static := make([]string, 0, len(r.Manifest.Static))
-	for _, s := range r.Manifest.Static {
-		static = append(static, s.Dir)
-	}
-	static = append(static, browserFolders(r.Files)...)
-	var out []File
-	for _, lang := range []stack.Lang{stack.JS, stack.PY, stack.GO} {
-		for _, f := range r.Code(lang) {
-			if !pageCode(f.Path, static) {
-				out = append(out, f)
-			}
-		}
-	}
-	return out
+	static := slices.Concat(lo.Map(r.Manifest.Static, func(s manifest.Static, _ int) string { return s.Dir }), browserFolders(r.Files))
+	return lo.FlatMap([]stack.Lang{stack.JS, stack.PY, stack.GO}, func(lang stack.Lang, _ int) []File {
+		return lo.Filter(r.Code(lang), func(f File, _ int) bool { return !pageCode(f.Path, static) })
+	})
 }
 
 func w023(r Repo, _ Context) outcome {
-	var out outcome
-	for _, f := range serverCode(r) {
+	return outcome{findings: lo.FilterMap(serverCode(r), func(f File, _ int) (Finding, bool) {
 		if stack.LangOf(f.Path) == stack.JS && browserFile(f) {
-			continue
+			return Finding{}, false
 		}
-		if hs := timers(f); len(hs) > 0 {
-			out = out.add("W023", f.Path, hs[0].Line, fmt.Sprintf("%s runs a timer or scheduler inside the app (%s), which stops when the app sleeps and runs once per container.", f.Path, strings.TrimSpace(hs[0].Name)))
+		hs := timers(r, f)
+		if len(hs) == 0 {
+			return Finding{}, false
 		}
-	}
-	return out
+		return rules.NewFinding("W023", f.Path, hs[0].Line, fmt.Sprintf("%s runs a timer or scheduler inside the app (%s), which stops when the app sleeps and runs once per container.", f.Path, strings.TrimSpace(hs[0].Name))), true
+	})}
 }
 
 var sessionPatterns = []*regexp.Regexp{
@@ -149,16 +129,16 @@ var sessionPatterns = []*regexp.Regexp{
 }
 
 func w024(r Repo, _ Context) outcome {
-	var out outcome
-	for _, f := range serverCode(r) {
+	return outcome{findings: lo.FilterMap(serverCode(r), func(f File, _ int) (Finding, bool) {
 		if migrationFile(f.Path) || directWorkerFile(r.Manifest, f.Path) {
-			continue
+			return Finding{}, false
 		}
-		if hs := matches(f, sessionPatterns, 0); len(hs) > 0 {
-			out = out.add("W024", f.Path, hs[0].Line, fmt.Sprintf("%s uses session state on the database connection (%s), which the pooled connection does not keep between statements.", f.Path, strings.Trim(strings.TrimSpace(hs[0].Name), "\"'`")))
+		hs := matches(f, sessionPatterns, 0)
+		if len(hs) == 0 {
+			return Finding{}, false
 		}
-	}
-	return out
+		return rules.NewFinding("W024", f.Path, hs[0].Line, fmt.Sprintf("%s uses session state on the database connection (%s), which the pooled connection does not keep between statements.", f.Path, strings.Trim(strings.TrimSpace(hs[0].Name), "\"'`"))), true
+	})}
 }
 
 func migrationFile(p string) bool {
@@ -197,31 +177,19 @@ func w043(r Repo, _ Context) outcome {
 	if len(r.Manifest.Functions) == 0 {
 		return outcome{}
 	}
-	ids := map[string]bool{}
-	for _, f := range serverCode(r) {
-		for _, h := range matches(f, functionIDPatterns[stack.LangOf(f.Path)], 1) {
-			ids[h.Name] = true
-		}
-	}
+	ids := lo.Keyify(lo.FlatMap(serverCode(r), func(f File, _ int) []string {
+		return lo.Map(matches(f, functionIDPatterns[stack.LangOf(f.Path)], 1), func(h hit, _ int) string { return h.Name })
+	}))
 	if len(ids) == 0 {
 		return skip("W043", "no function id was found in code (createFunction({ id }), create_function(fn_id=), FunctionOpts{ID:})")
 	}
-	var out outcome
-	for i, fn := range r.Manifest.Functions {
-		if !ids[fn.Name] {
-			out = out.add("W043", manifestFile, yamlLine(r.ManifestNode, fmt.Sprintf("/functions/%d/name", i)), fmt.Sprintf("Function %s is declared in whisk.yaml, but no function in code has that id (found: %s), so it is never registered.", fn.Name, strings.Join(sortedKeys(ids), ", ")))
+	found := strings.Join(slices.Sorted(maps.Keys(ids)), ", ")
+	return outcome{findings: lo.FilterMap(r.Manifest.Functions, func(fn manifest.Function, i int) (Finding, bool) {
+		if _, ok := ids[fn.Name]; ok {
+			return Finding{}, false
 		}
-	}
-	return out
-}
-
-func sortedKeys(m map[string]bool) []string {
-	out := make([]string, 0, len(m))
-	for k := range m {
-		out = append(out, k)
-	}
-	sort.Strings(out)
-	return out
+		return rules.NewFinding("W043", manifestFile, yamlLine(r.ManifestNode, fmt.Sprintf("/functions/%d/name", i)), fmt.Sprintf("Function %s is declared in whisk.yaml, but no function in code has that id (found: %s), so it is never registered.", fn.Name, found)), true
+	})}
 }
 
 func w064(r Repo, _ Context) outcome {
@@ -232,14 +200,12 @@ func w064(r Repo, _ Context) outcome {
 	if len(names) == 0 {
 		return skip("W064", "no Dockerfile; the build uses Railpack, which reads build secrets itself")
 	}
-	src := string(r.Read(names[0]))
-	var out outcome
-	for i, name := range r.Manifest.Build.Secrets {
-		if !mountsSecret(src, name) {
-			out = out.add("W064", manifestFile, yamlLine(r.ManifestNode, fmt.Sprintf("/build/secrets/%d", i)), fmt.Sprintf("Build secret %s is not mounted by any RUN in %s, so the build never sees it.", name, names[0]))
+	return outcome{findings: lo.FilterMap(r.Manifest.Build.Secrets, func(name string, i int) (Finding, bool) {
+		if mountsSecret(r.parsed.dockerfile, name) {
+			return Finding{}, false
 		}
-	}
-	return out
+		return rules.NewFinding("W064", manifestFile, yamlLine(r.ManifestNode, fmt.Sprintf("/build/secrets/%d", i)), fmt.Sprintf("Build secret %s is not mounted by any RUN in %s, so the build never sees it.", name, names[0])), true
+	})}
 }
 
 var identityPatterns = map[stack.Lang][]*regexp.Regexp{
@@ -263,17 +229,13 @@ var identityPatterns = map[stack.Lang][]*regexp.Regexp{
 }
 
 func w092(r Repo, _ Context) outcome {
-	var out outcome
-	for _, f := range serverCode(r) {
-		for _, h := range matches(f, identityPatterns[stack.LangOf(f.Path)], 0) {
-			if assigns(f.Content, h) {
-				continue
-			}
-			out = out.add("W092", f.Path, h.Line, fmt.Sprintf("%s reads who the caller is from %s; the platform's X-Whisk-* headers are the only identity it vouches for.", f.Path, strings.TrimSpace(h.Name)))
-			break
+	return outcome{findings: lo.FilterMap(serverCode(r), func(f File, _ int) (Finding, bool) {
+		h, ok := lo.Find(matches(f, identityPatterns[stack.LangOf(f.Path)], 0), func(h hit) bool { return !assigns(f.Content, h) })
+		if !ok {
+			return Finding{}, false
 		}
-	}
-	return out
+		return rules.NewFinding("W092", f.Path, h.Line, fmt.Sprintf("%s reads who the caller is from %s; the platform's X-Whisk-* headers are the only identity it vouches for.", f.Path, strings.TrimSpace(h.Name))), true
+	})}
 }
 
 func assigns(content []byte, h hit) bool {
@@ -290,12 +252,14 @@ func assigns(content []byte, h hit) bool {
 	return strings.HasPrefix(rest, "=") && !strings.HasPrefix(rest, "==")
 }
 
-var outsideServices = []struct {
+type outsideService struct {
 	lang     stack.Lang
 	pattern  *regexp.Regexp
 	instead  string
 	category string
-}{
+}
+
+var outsideServices = []outsideService{
 	{stack.JS, regexp.MustCompile(`(?:from\s+|require\(\s*|import\s+)["'](@auth0/[\w.-]+|auth0|@clerk/[\w.-]+|next-auth|@auth/core|@supabase/auth-js|@supabase/auth-helpers-[\w-]+|firebase/auth|lucia)["']`), "the platform's login and X-Whisk-* headers (skill §4)", "sign-in"},
 	{stack.JS, regexp.MustCompile(`(?:from\s+|require\(\s*|import\s+)["'](nodemailer|@sendgrid/mail|resend|mailgun\.js|mailgun-js|postmark|@aws-sdk/client-ses)["']`), "email: true (skill §9)", "email"},
 	{stack.JS, regexp.MustCompile(`(?:from\s+|require\(\s*|import\s+)["'](@upstash/redis|@upstash/ratelimit)["']`), "kv: true (skill §9)", "cache"},
@@ -307,29 +271,29 @@ var outsideServices = []struct {
 	{stack.GO, regexp.MustCompile(`^github\.com/upstash/[\w./-]+$`), "kv: true (skill §9)", "cache"},
 }
 
+type serviceUse struct {
+	service outsideService
+	hit     hit
+}
+
 func w093(r Repo, _ Context) outcome {
-	var out outcome
-	seen := map[string]bool{}
-	for _, f := range serverCode(r) {
+	uses := lo.FlatMap(serverCode(r), func(f File, _ int) []serviceUse {
 		lang := stack.LangOf(f.Path)
-		for _, svc := range outsideServices {
-			if svc.lang != lang {
-				continue
-			}
-			hs := matches(f, []*regexp.Regexp{svc.pattern}, 1)
-			if lang == stack.GO {
-				hs = goImports(f, svc.pattern)
-			}
-			for _, h := range hs {
-				if seen[h.Name] {
-					continue
-				}
-				seen[h.Name] = true
-				out = out.add("W093", f.Path, h.Line, fmt.Sprintf("%s uses %s for %s, which Whisk already provides: use %s.", f.Path, h.Name, svc.category, svc.instead))
-			}
-		}
+		spoken := lo.Filter(outsideServices, func(svc outsideService, _ int) bool { return svc.lang == lang })
+		return lo.FlatMap(spoken, func(svc outsideService, _ int) []serviceUse {
+			return lo.Map(serviceHits(r, f, lang, svc.pattern), func(h hit, _ int) serviceUse { return serviceUse{service: svc, hit: h} })
+		})
+	})
+	return outcome{findings: lo.Map(lo.UniqBy(uses, func(u serviceUse) string { return u.hit.Name }), func(u serviceUse, _ int) Finding {
+		return rules.NewFinding("W093", u.hit.File, u.hit.Line, fmt.Sprintf("%s uses %s for %s, which Whisk already provides: use %s.", u.hit.File, u.hit.Name, u.service.category, u.service.instead))
+	})}
+}
+
+func serviceHits(r Repo, f File, lang stack.Lang, pattern *regexp.Regexp) []hit {
+	if lang == stack.GO {
+		return goImports(r, f, pattern)
 	}
-	return out
+	return matches(f, []*regexp.Regexp{pattern}, 1)
 }
 
 var customerScopePatterns = []*regexp.Regexp{
@@ -340,7 +304,7 @@ var customerScopePatterns = []*regexp.Regexp{
 
 func helperModule(p string) bool {
 	switch path.Base(p) {
-	case "whisk.ts", "whisk.js", "whisk.py", "whisk.go":
+	case "whisk.ts", "whisk.js", "whisk.py", "whisk.go", "whisk_shell.go":
 		return true
 	}
 	return false
@@ -365,4 +329,26 @@ func w179(r Repo, _ Context) outcome {
 		return outcome{}
 	}
 	return one("W179", manifestFile, yamlLine(r.ManifestNode, "/promoted"), "whisk.yaml says promoted, which Whisk does not read: whether the app is a Promoted app is set on its page in the dashboard.")
+}
+
+type staticFolder struct {
+	index int
+	dir   string
+}
+
+func staticFolders(m manifest.Manifest) []staticFolder {
+	return lo.FilterMap(m.Static, func(s manifest.Static, i int) (staticFolder, bool) {
+		dir := strings.Trim(path.Clean(filepath.ToSlash(s.Dir)), "/")
+		return staticFolder{index: i, dir: dir}, dir != "" && dir != "."
+	})
+}
+
+func missingStatic(r Repo, folders []staticFolder, onDisk []bool) outcome {
+	return outcome{findings: lo.FilterMap(folders, func(f staticFolder, i int) (Finding, bool) {
+		why := staticProblem(r.Files, f.dir, r.IsGit && r.GitOK, onDisk[i])
+		if why == "" {
+			return Finding{}, false
+		}
+		return rules.NewFinding("W004", manifestFile, yamlLine(r.ManifestNode, fmt.Sprintf("/static/%d/dir", f.index)), fmt.Sprintf("static folder %s %s; static files are read from the commit, not from the build.", f.dir, why)), true
+	})}
 }

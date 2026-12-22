@@ -5,10 +5,15 @@ import (
 	"fmt"
 	"path"
 	"regexp"
+	"slices"
 	"strings"
+
+	"github.com/samber/lo"
 
 	"github.com/whisk-run/cli/internal/output"
 	"github.com/whisk-run/cli/internal/stack"
+	rules "github.com/whisk-run/contract/doctor"
+	"github.com/whisk-run/contract/over"
 )
 
 const SlowStartMS = 3000
@@ -20,41 +25,6 @@ type startCommand struct {
 	env  map[string]string
 }
 
-func startCommands(r Repo) []startCommand {
-	var roots []startCommand
-	if names := dockerfiles(r); len(names) > 0 {
-		roots = finalStartInstructions(names[0], instructionLines(r.Read(names[0])))
-	} else {
-		scripts, lines := packageScripts(r.Read("package.json"))
-		for _, name := range []string{"prestart", "start"} {
-			if text, ok := scripts[name]; ok {
-				roots = append(roots, lineCommands("package.json", lines[name], text, nil)...)
-			}
-		}
-	}
-	seen := map[string]bool{}
-	var out []startCommand
-	var walk func(c startCommand, depth int)
-	walk = func(c startCommand, depth int) {
-		key := fmt.Sprintf("%s:%d:%s", c.File, c.Line, c.Text)
-		if seen[key] {
-			return
-		}
-		seen[key] = true
-		out = append(out, c)
-		if depth >= 3 {
-			return
-		}
-		for _, next := range followed(r, c) {
-			walk(next, depth+1)
-		}
-	}
-	for _, c := range roots {
-		walk(c, 0)
-	}
-	return out
-}
-
 func lineCommands(file string, line int, text string, env map[string]string) []startCommand {
 	var out []startCommand
 	for _, c := range shellCommands(text, env) {
@@ -63,44 +33,69 @@ func lineCommands(file string, line int, text string, env map[string]string) []s
 	return out
 }
 
-func finalStartInstructions(file string, ins []instruction) []startCommand {
-	stage := finalStage(ins)
-	env := stageEnv(stage)
-	var cmd, entry *instruction
-	for i := range stage {
-		switch stage[i].Keyword {
-		case "CMD":
-			cmd = &stage[i]
-		case "ENTRYPOINT":
-			entry = &stage[i]
-		}
-	}
-	found := []*instruction{entry, cmd}
-	if entry != nil && cmd != nil && entry.Line > cmd.Line {
-		found = []*instruction{cmd, entry}
-	}
-	var out []startCommand
-	for _, in := range found {
-		switch {
-		case in == nil || len(in.Args) == 0:
-		case in.Exec:
-			out = append(out, execCommands(file, in.Line, in.Args, env)...)
-		default:
-			out = append(out, lineCommands(file, in.Line, in.Args[0], env)...)
-		}
-	}
-	return out
+type startWalk struct {
+	found []startCommand
+	keys  []string
 }
 
-func execCommands(file string, line int, args []string, env map[string]string) []startCommand {
-	name := args[0][strings.LastIndex(args[0], "/")+1:]
-	if shells[name] {
-		for i := 1; i+1 < len(args); i++ {
-			if args[i] == "-c" {
-				return lineCommands(file, line, args[i+1], env)
-			}
-		}
+func startKey(c startCommand) string { return fmt.Sprintf("%s:%d:%s", c.File, c.Line, c.Text) }
+
+func (w startWalk) has(c startCommand) bool { return slices.Contains(w.keys, startKey(c)) }
+
+func (w startWalk) with(c startCommand) startWalk {
+	return startWalk{found: slices.Concat(w.found, []startCommand{c}), keys: slices.Concat(w.keys, []string{startKey(c)})}
+}
+
+func atDeepest(depth int) bool { return depth >= 3 }
+
+type startForm int
+
+const (
+	startsNothing startForm = iota
+	startsExec
+	startsShell
+)
+
+func formOf(in instruction) startForm {
+	switch {
+	case len(in.Args) == 0:
+		return startsNothing
+	case in.Exec:
+		return startsExec
 	}
+	return startsShell
+}
+
+func startInstructions(stage []instruction) []instruction {
+	cmd, hasCmd := lastOf(stage, "CMD")
+	entry, hasEntry := lastOf(stage, "ENTRYPOINT")
+	switch {
+	case hasEntry && hasCmd && entry.Line > cmd.Line:
+		return []instruction{cmd, entry}
+	case hasEntry && hasCmd:
+		return []instruction{entry, cmd}
+	case hasEntry:
+		return []instruction{entry}
+	case hasCmd:
+		return []instruction{cmd}
+	}
+	return nil
+}
+
+func lastOf(ins []instruction, keyword string) (instruction, bool) {
+	return lo.Last(lo.Filter(ins, func(in instruction, _ int) bool { return in.Keyword == keyword }))
+}
+
+func execScript(args []string) (string, bool) {
+	name := args[0][strings.LastIndex(args[0], "/")+1:]
+	last := len(args) - 1
+	if i := over.First(1, last, func(i int) bool { return args[i] == "-c" }); shells[name] && i < last {
+		return args[i+1], true
+	}
+	return "", false
+}
+
+func execLine(file string, line int, args []string, env map[string]string) []startCommand {
 	return []startCommand{{File: file, Line: line, Text: strings.Join(args, " "), env: env}}
 }
 
@@ -109,39 +104,21 @@ var (
 	reShellFile  = regexp.MustCompile(`[A-Za-z0-9_./-]+\.sh\b`)
 )
 
-func followed(r Repo, c startCommand) []startCommand {
-	var out []startCommand
-	scripts, lines := packageScripts(r.Read("package.json"))
-	for _, m := range rePackageRun.FindAllStringSubmatch(c.Text, -1) {
-		name := m[2]
-		if m[1] == "npm" && !strings.Contains(m[0], " run") && name != "start" && name != "test" {
-			continue
-		}
-		for _, n := range []string{"pre" + name, name} {
-			if s, ok := scripts[n]; ok {
-				out = append(out, lineCommands("package.json", lines[n], s, c.env)...)
-			}
-		}
+func scriptsNamed(m []string) []string {
+	name := m[2]
+	if m[1] == "npm" && !strings.Contains(m[0], " run") && name != "start" && name != "test" {
+		return nil
 	}
-	for _, p := range reShellFile.FindAllString(c.Text, -1) {
-		file, ok := repoPath(r, p)
-		if !ok {
-			continue
-		}
-		for _, sc := range shellCommands(string(r.Read(file)), c.env) {
-			out = append(out, startCommand{File: file, Line: sc.Line, Text: sc.Text, env: c.env})
-		}
-	}
-	return out
+	return []string{"pre" + name, name}
 }
 
 func repoPath(r Repo, p string) (string, bool) {
-	p = strings.TrimPrefix(p, "./")
-	if !strings.HasPrefix(p, "/") {
-		p = path.Clean(p)
-		return p, r.Read(p) != nil
+	rel := strings.TrimPrefix(p, "./")
+	if !strings.HasPrefix(rel, "/") {
+		clean := path.Clean(rel)
+		return clean, r.Read(clean) != nil
 	}
-	parts := strings.Split(strings.TrimPrefix(p, "/"), "/")
+	parts := strings.Split(strings.TrimPrefix(rel, "/"), "/")
 	for i := range parts {
 		cand := strings.Join(parts[i:], "/")
 		if r.Read(cand) != nil {
@@ -160,20 +137,27 @@ func packageScripts(src []byte) (map[string]string, map[string]int) {
 	if src == nil || json.Unmarshal(src, &pkg) != nil || len(pkg.Scripts) == 0 {
 		return nil, nil
 	}
-	lines := map[string]int{}
+	return pkg.Scripts, scriptLines(src, pkg.Scripts)
+}
+
+type scriptAt struct {
+	name   string
+	offset int
+}
+
+func scriptLines(src []byte, scripts map[string]string) map[string]int {
 	from := strings.Index(string(src), `"scripts"`)
 	if from < 0 {
-		return pkg.Scripts, lines
+		return map[string]int{}
 	}
-	for _, m := range reScriptKey.FindAllSubmatchIndex(src[from:], -1) {
+	keys := lo.FilterMap(reScriptKey.FindAllSubmatchIndex(src[from:], -1), func(m []int, _ int) (scriptAt, bool) {
 		name := string(src[from+m[2] : from+m[3]])
-		if _, ok := pkg.Scripts[name]; ok {
-			if _, done := lines[name]; !done {
-				lines[name] = lineAt(src, from+m[0])
-			}
-		}
-	}
-	return pkg.Scripts, lines
+		_, ok := scripts[name]
+		return scriptAt{name: name, offset: from + m[0]}, ok
+	})
+	return lo.SliceToMap(lo.UniqBy(keys, func(k scriptAt) string { return k.name }), func(k scriptAt) (string, int) {
+		return k.name, lineAt(src, k.offset)
+	})
 }
 
 var tsAtStart = regexp.MustCompile(`(?:^|[\s"'\[,=;&|(])(tsx|ts-node(?:-dev|-esm)?|babel-node)(?:$|[\s"',\]/;&|)])`)
@@ -207,32 +191,27 @@ var migrateCode = map[stack.Lang][]*regexp.Regexp{
 }
 
 func entryFiles(r Repo, cmds []startCommand) []File {
-	var names []string
-	for _, c := range cmds {
-		names = append(names, commandFiles(c.Text)...)
-	}
+	names := slices.Concat(
+		lo.FlatMap(cmds, func(c startCommand, _ int) []string { return commandFiles(c.Text) }),
+		packageMain(r.Read("package.json")),
+		conventionalEntries,
+	)
+	code := lo.SliceToMap(r.AllCode(), func(f File) (string, File) { return f.Path, f })
+	found := lo.Filter(lo.FlatMap(names, func(n string, _ int) []string { return sourceCandidates(n) }), func(cand string, _ int) bool {
+		_, ok := code[cand]
+		return ok && stack.LangOf(cand) != stack.GO
+	})
+	return lo.Map(lo.Uniq(found), func(cand string, _ int) File { return code[cand] })
+}
+
+func packageMain(src []byte) []string {
 	var pkg struct {
 		Main string `json:"main"`
 	}
-	if src := r.Read("package.json"); src != nil && json.Unmarshal(src, &pkg) == nil && pkg.Main != "" {
-		names = append(names, pkg.Main)
+	if src == nil || json.Unmarshal(src, &pkg) != nil || pkg.Main == "" {
+		return nil
 	}
-	names = append(names, conventionalEntries...)
-	code := map[string]File{}
-	for _, f := range r.AllCode() {
-		code[f.Path] = f
-	}
-	seen := map[string]bool{}
-	var out []File
-	for _, n := range names {
-		for _, cand := range sourceCandidates(n) {
-			if f, ok := code[cand]; ok && !seen[cand] && stack.LangOf(cand) != stack.GO {
-				seen[cand] = true
-				out = append(out, f)
-			}
-		}
-	}
-	return out
+	return []string{pkg.Main}
 }
 
 var conventionalEntries = []string{
@@ -249,39 +228,28 @@ var (
 )
 
 func commandFiles(text string) []string {
-	var out []string
-	for _, p := range reCodePath.FindAllString(text, -1) {
-		if strings.Contains(p, "migrat") {
-			continue
-		}
-		out = append(out, p)
-	}
-	for _, m := range reASGIApp.FindAllStringSubmatch(text, -1) {
-		out = append(out, strings.ReplaceAll(m[1], ".", "/")+".py")
-	}
-	for _, m := range rePyModule.FindAllStringSubmatch(text, -1) {
+	paths := lo.Filter(reCodePath.FindAllString(text, -1), func(p string, _ int) bool { return !strings.Contains(p, "migrat") })
+	apps := lo.Map(reASGIApp.FindAllStringSubmatch(text, -1), func(m []string, _ int) string { return strings.ReplaceAll(m[1], ".", "/") + ".py" })
+	modules := lo.FlatMap(rePyModule.FindAllStringSubmatch(text, -1), func(m []string, _ int) []string {
 		mod := strings.ReplaceAll(m[1], ".", "/")
-		out = append(out, mod+".py", mod+"/__main__.py")
-	}
-	return out
+		return []string{mod + ".py", mod + "/__main__.py"}
+	})
+	return slices.Concat(paths, apps, modules)
 }
 
 func sourceCandidates(p string) []string {
-	p = strings.TrimPrefix(p, "./")
-	for _, prefix := range []string{"/app/", "/srv/", "/usr/src/app/", "/"} {
-		p = strings.TrimPrefix(p, prefix)
+	rel := lo.Reduce([]string{"/app/", "/srv/", "/usr/src/app/", "/"}, func(rest, prefix string, _ int) string {
+		return strings.TrimPrefix(rest, prefix)
+	}, strings.TrimPrefix(p, "./"))
+	ext := path.Ext(rel)
+	if !buildOutDir.MatchString(rel) || (ext != ".js" && ext != ".mjs" && ext != ".cjs") {
+		return []string{rel}
 	}
-	out := []string{p}
-	ext := path.Ext(p)
-	if buildOutDir.MatchString(p) && (ext == ".js" || ext == ".mjs" || ext == ".cjs") {
-		base := strings.TrimSuffix(buildOutDir.ReplaceAllString(p, ""), ext)
-		for _, dir := range []string{"src/", ""} {
-			for _, e := range []string{".ts", ".mts", ".js", ".mjs"} {
-				out = append(out, dir+base+e)
-			}
-		}
-	}
-	return out
+	base := strings.TrimSuffix(buildOutDir.ReplaceAllString(rel, ""), ext)
+	sources := lo.FlatMap([]string{"src/", ""}, func(dir string, _ int) []string {
+		return lo.Map([]string{".ts", ".mts", ".js", ".mjs"}, func(e string, _ int) string { return dir + base + e })
+	})
+	return slices.Concat([]string{rel}, sources)
 }
 
 var heavyJS = map[string]bool{
@@ -302,48 +270,62 @@ var (
 	rePyFrom       = regexp.MustCompile(`(?m)^from\s+([\w.]+)\s+import\b`)
 )
 
+type importAt struct {
+	pkg string
+	at  int
+}
+
 func heavyImport(f File) (hit, bool) {
 	src := blankComments(stack.LangOf(f.Path), f.Content)
-	best := hit{Line: -1}
-	offset := -1
-	consider := func(pkg string, at int) {
-		if offset < 0 || at < offset {
-			offset = at
-			best = hit{Name: pkg, File: f.Path, Line: lineAt(src, at)}
-		}
+	found := heavyImports(stack.LangOf(f.Path), src)
+	if len(found) == 0 {
+		return hit{Line: -1}, false
 	}
-	switch stack.LangOf(f.Path) {
+	first := lo.MinBy(found, func(a, b importAt) bool { return a.at < b.at })
+	return hit{Name: first.pkg, File: f.Path, Line: lineAt(src, first.at)}, true
+}
+
+func heavyImports(lang stack.Lang, src []byte) []importAt {
+	switch lang {
 	case stack.JS:
-		for _, m := range reJSImportFrom.FindAllSubmatchIndex(src, -1) {
-			clause, pkg := string(src[m[2]:m[3]]), string(src[m[4]:m[5]])
-			if heavyJS[pkg] && clause != "type" && !strings.HasPrefix(clause, "type ") && !strings.HasPrefix(clause, "type{") {
-				consider(pkg, m[0])
-			}
-		}
-		for _, re := range []*regexp.Regexp{reJSImportBare, reJSRequire} {
-			for _, m := range re.FindAllSubmatchIndex(src, -1) {
-				if pkg := string(src[m[2]:m[3]]); heavyJS[pkg] {
-					consider(pkg, m[0])
-				}
-			}
-		}
+		return heavyJSImports(src)
 	case stack.PY:
-		for _, m := range rePyImport.FindAllSubmatchIndex(src, -1) {
-			for _, part := range strings.Split(string(src[m[2]:m[3]]), ",") {
-				mod := strings.Fields(strings.TrimSpace(part))
-				if len(mod) > 0 && heavyPython[strings.SplitN(mod[0], ".", 2)[0]] {
-					consider(strings.SplitN(mod[0], ".", 2)[0], m[0])
-				}
-			}
-		}
-		for _, m := range rePyFrom.FindAllSubmatchIndex(src, -1) {
-			if top := strings.SplitN(string(src[m[2]:m[3]]), ".", 2)[0]; heavyPython[top] {
-				consider(top, m[0])
-			}
-		}
+		return heavyPyImports(src)
 	case stack.GO:
 	}
-	return best, offset >= 0
+	return nil
+}
+
+func heavyJSImports(src []byte) []importAt {
+	named := lo.FilterMap(reJSImportFrom.FindAllSubmatchIndex(src, -1), func(m []int, _ int) (importAt, bool) {
+		clause, pkg := string(src[m[2]:m[3]]), string(src[m[4]:m[5]])
+		return importAt{pkg, m[0]}, heavyJS[pkg] && clause != "type" && !strings.HasPrefix(clause, "type ") && !strings.HasPrefix(clause, "type{")
+	})
+	plain := lo.FlatMap([]*regexp.Regexp{reJSImportBare, reJSRequire}, func(re *regexp.Regexp, _ int) []importAt {
+		return lo.FilterMap(re.FindAllSubmatchIndex(src, -1), func(m []int, _ int) (importAt, bool) {
+			pkg := string(src[m[2]:m[3]])
+			return importAt{pkg, m[0]}, heavyJS[pkg]
+		})
+	})
+	return slices.Concat(named, plain)
+}
+
+func heavyPyImports(src []byte) []importAt {
+	imported := lo.FlatMap(rePyImport.FindAllSubmatchIndex(src, -1), func(m []int, _ int) []importAt {
+		return lo.FilterMap(strings.Split(string(src[m[2]:m[3]]), ","), func(part string, _ int) (importAt, bool) {
+			mod := strings.Fields(strings.TrimSpace(part))
+			if len(mod) == 0 {
+				return importAt{}, false
+			}
+			top := strings.SplitN(mod[0], ".", 2)[0]
+			return importAt{top, m[0]}, heavyPython[top]
+		})
+	})
+	from := lo.FilterMap(rePyFrom.FindAllSubmatchIndex(src, -1), func(m []int, _ int) (importAt, bool) {
+		top := strings.SplitN(string(src[m[2]:m[3]]), ".", 2)[0]
+		return importAt{top, m[0]}, heavyPython[top]
+	})
+	return slices.Concat(imported, from)
 }
 
 func w100(r Repo, c Context) outcome {
@@ -359,95 +341,129 @@ func w100(r Repo, c Context) outcome {
 	if s.TypicalMS <= SlowStartMS {
 		return outcome{}
 	}
-	of := fmt.Sprintf("typical of the last %d starts", s.Count)
-	if s.Count == 1 {
-		of = "the one start recorded"
+	return one("W100", "", 0, fmt.Sprintf("%s takes %s to start (%s). %s", r.Binding.App, output.Seconds(s.TypicalMS), startsMeasured(s.Count), whoWaits(r)))
+}
+
+func startsMeasured(count int) string {
+	if count == 1 {
+		return "the one start recorded"
 	}
-	wait := "Visitors wait that long after it sleeps."
+	return fmt.Sprintf("typical of the last %d starts", count)
+}
+
+func whoWaits(r Repo) string {
 	if r.ManifestErr == nil && r.Manifest.AlwaysOn {
-		wait = "Every deploy and restart waits that long."
+		return "Every deploy and restart waits that long."
 	}
-	return one("W100", "", 0, fmt.Sprintf("%s takes %s to start (%s). %s", r.Binding.App, output.Seconds(s.TypicalMS), of, wait))
+	return "Visitors wait that long after it sleeps."
 }
 
 func w101(r Repo, _ Context) outcome {
-	cmds := startCommands(r)
+	return compiledAtStart(r.parsed.start)
+}
+
+func compiledAtStart(cmds []startCommand) outcome {
 	if len(cmds) == 0 {
 		return skip("W101", "no start command was found (a Dockerfile CMD or ENTRYPOINT, or package.json's start script)")
 	}
-	var out outcome
-	reported := map[string]bool{}
-	for _, c := range cmds {
-		m := tsAtStart.FindStringSubmatch(c.Text)
-		if m == nil || reported[c.File] {
-			continue
-		}
-		reported[c.File] = true
-		out = out.add("W101", c.File, c.Line, fmt.Sprintf("The app starts with %s, which compiles TypeScript every time it starts.", m[1]))
-	}
-	return out
+	compiling := lo.Filter(cmds, func(c startCommand, _ int) bool { return tsAtStart.MatchString(c.Text) })
+	return outcome{findings: lo.Map(lo.UniqBy(compiling, commandFile), func(c startCommand, _ int) Finding {
+		return rules.NewFinding("W101", c.File, c.Line, fmt.Sprintf("The app starts with %s, which compiles TypeScript every time it starts.", tsAtStart.FindStringSubmatch(c.Text)[1]))
+	})}
 }
 
+func commandFile(c startCommand) string { return c.File }
+
 func w102(r Repo, _ Context) outcome {
-	cmds := startCommands(r)
-	entries := entryFiles(r, cmds)
+	cmds := r.parsed.start
+	return migratesAtStart(r, cmds, entryFiles(r, cmds))
+}
+
+type migration struct {
+	file string
+	line int
+	text string
+}
+
+func migratesAtStart(r Repo, cmds []startCommand, entries []File) outcome {
 	if len(cmds) == 0 && len(entries) == 0 {
 		return skip("W102", "no start command or entry file was found")
 	}
-	where := "whisk.yaml migrate runs them once per deploy instead"
-	if r.ManifestErr == nil && r.Manifest.Migrate != "" {
-		where = "whisk.yaml migrate already runs them once per deploy"
-	}
+	where := migrationsBelong(r)
+	inCommands := lo.UniqBy(lo.FilterMap(cmds, commandMigration), func(m migration) string { return m.file })
+	reported := lo.Keyify(lo.Map(inCommands, func(m migration, _ int) string { return m.file }))
+	return outcome{findings: slices.Concat(
+		lo.Map(inCommands, func(m migration, _ int) Finding {
+			return rules.NewFinding("W102", m.file, m.line, fmt.Sprintf("The start command runs migrations (%s) every time the app starts; %s.", m.text, where))
+		}),
+		lo.FilterMap(entries, func(f File, _ int) (Finding, bool) {
+			if _, ok := reported[f.Path]; ok {
+				return Finding{}, false
+			}
+			line, ok := entryMigration(f)
+			if !ok {
+				return Finding{}, false
+			}
+			return rules.NewFinding("W102", f.Path, line, fmt.Sprintf("%s runs migrations when the app starts; %s.", f.Path, where)), true
+		}),
+	)}
+}
+
+func migrationsBelong(r Repo) string {
+	where := migrationsAlready(r)
 	if r.ManifestErr == nil && r.Manifest.Restricted() {
-		where += ", and with database_role: restricted the app's login cannot run them, so the app fails to start"
+		return where + ", and with database_role: restricted the app's login cannot run them, so the app fails to start"
 	}
-	var out outcome
-	reported := map[string]bool{}
-	for _, c := range cmds {
-		if reported[c.File] {
-			continue
-		}
-		for _, re := range migrateCommands {
-			if m := re.FindString(c.Text); m != "" {
-				reported[c.File] = true
-				out = out.add("W102", c.File, c.Line, fmt.Sprintf("The start command runs migrations (%s) every time the app starts; %s.", strings.Trim(strings.TrimSpace(m), `"'`), where))
-				break
-			}
-		}
+	return where
+}
+
+func migrationsAlready(r Repo) string {
+	if r.ManifestErr == nil && r.Manifest.Migrate != "" {
+		return "whisk.yaml migrate already runs them once per deploy"
 	}
-	for _, f := range entries {
-		if reported[f.Path] {
-			continue
-		}
-		lang := stack.LangOf(f.Path)
-		src := blankComments(lang, f.Content)
-		pats := append(append([]*regexp.Regexp{}, migrateCode[lang]...), migrateCommands...)
-		first := -1
-		for _, re := range pats {
-			if loc := re.FindIndex(src); loc != nil && (first < 0 || loc[0] < first) {
-				first = loc[0]
-			}
-		}
-		if first >= 0 {
-			reported[f.Path] = true
-			out = out.add("W102", f.Path, lineAt(src, first), fmt.Sprintf("%s runs migrations when the app starts; %s.", f.Path, where))
+	return "whisk.yaml migrate runs them once per deploy instead"
+}
+
+func commandMigration(c startCommand, _ int) (migration, bool) {
+	for _, re := range migrateCommands {
+		if m := re.FindString(c.Text); m != "" {
+			return migration{file: c.File, line: c.Line, text: strings.Trim(strings.TrimSpace(m), `"'`)}, true
 		}
 	}
-	return out
+	return migration{}, false
+}
+
+func entryMigration(f File) (int, bool) {
+	lang := stack.LangOf(f.Path)
+	src := blankComments(lang, f.Content)
+	found := lo.FilterMap(slices.Concat(migrateCode[lang], migrateCommands), func(re *regexp.Regexp, _ int) (int, bool) {
+		loc := re.FindIndex(src)
+		if loc == nil {
+			return 0, false
+		}
+		return loc[0], true
+	})
+	if len(found) == 0 {
+		return 0, false
+	}
+	return lineAt(src, slices.Min(found)), true
 }
 
 func w103(r Repo, _ Context) outcome {
-	entries := entryFiles(r, startCommands(r))
+	return heavyAtStart(entryFiles(r, r.parsed.start))
+}
+
+func heavyAtStart(entries []File) outcome {
 	if len(entries) == 0 {
 		return skip("W103", "no entry file was found (the file the start command runs, package.json main, or src/index.ts, main.py and the like)")
 	}
-	var out outcome
-	for _, f := range entries {
-		if h, ok := heavyImport(f); ok {
-			out = out.add("W103", h.File, h.Line, fmt.Sprintf("%s loads %s when the app starts; it is a large library and slows every start.", h.File, h.Name))
+	return outcome{findings: lo.FilterMap(entries, func(f File, _ int) (Finding, bool) {
+		h, ok := heavyImport(f)
+		if !ok {
+			return Finding{}, false
 		}
-	}
-	return out
+		return rules.NewFinding("W103", h.File, h.Line, fmt.Sprintf("%s loads %s when the app starts; it is a large library and slows every start.", h.File, h.Name)), true
+	})}
 }
 
 var reNodeFile = regexp.MustCompile(`(?:^|[\s"'/])node\s+(?:-[\w-]+(?:=\S+)?\s+)*[\w@./-]+\.(?:m?js|cjs)\b`)
@@ -474,11 +490,9 @@ func bundles(r Repo) bool {
 			}
 		}
 	}
-	for _, name := range dockerfiles(r) {
-		for _, in := range instructionLines(r.Read(name)) {
-			if in.Keyword == "RUN" && reBundler.MatchString(in.Text) {
-				return true
-			}
+	for _, in := range r.parsed.dockerfile {
+		if in.Keyword == "RUN" && reBundler.MatchString(in.Text) {
+			return true
 		}
 	}
 	for _, f := range r.Files {
@@ -498,7 +512,7 @@ func shipsNodeModules(r Repo) bool {
 		src := r.Read("package.json")
 		return src != nil && json.Unmarshal(src, &pkg) == nil && len(pkg.Dependencies) > 0
 	}
-	for _, in := range finalStage(instructionLines(r.Read(names[0]))) {
+	for _, in := range finalStage(r.parsed.dockerfile) {
 		switch in.Keyword {
 		case "COPY", "ADD":
 			if strings.Contains(in.Text, "node_modules") {
@@ -517,20 +531,16 @@ func w104(r Repo, _ Context) outcome {
 	if r.Read("package.json") == nil {
 		return outcome{}
 	}
-	var at *startCommand
-	for _, c := range startCommands(r) {
-		if reNodeFile.MatchString(c.Text) {
-			c := c
-			at = &c
-			break
-		}
-	}
-	if at == nil || !shipsNodeModules(r) || bundles(r) {
+	at, ok := lo.Find(r.parsed.start, func(c startCommand) bool { return reNodeFile.MatchString(c.Text) })
+	if !ok || !shipsNodeModules(r) || bundles(r) {
 		return outcome{}
 	}
-	name := "The app"
+	return one("W104", at.File, at.Line, appName(r)+" loads its libraries file by file at start, which is slow inside Whisk's sandbox.")
+}
+
+func appName(r Repo) string {
 	if r.ManifestErr == nil && r.Manifest.Name != "" {
-		name = r.Manifest.Name
+		return r.Manifest.Name
 	}
-	return one("W104", at.File, at.Line, name+" loads its libraries file by file at start, which is slow inside Whisk's sandbox.")
+	return "The app"
 }

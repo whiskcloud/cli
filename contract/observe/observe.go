@@ -2,7 +2,10 @@ package observe
 
 import (
 	"path"
+	"slices"
 	"strings"
+
+	"github.com/whisk-run/contract/over"
 )
 
 const ErrorsPattern = `SENTRY_DSN|(Sentry|sentry_sdk|sentry)\.(init|Init)\(`
@@ -45,16 +48,11 @@ func Read(p string) bool {
 }
 
 func Pathspecs() []string {
-	out := []string{}
-	for _, e := range codeExts {
-		out = append(out, "*"+e)
-	}
-	for _, f := range startFiles {
-		out = append(out, f, "*/"+f)
-	}
-	out = append(out, "*.Dockerfile")
-	for _, d := range skipDirs {
-		out = append(out, ":(exclude,glob)**/"+d+"/**")
-	}
-	return append(out, ":(exclude)*_test.go", ":(exclude)*.test.*", ":(exclude)*.spec.*", ":(exclude,glob)**/test_*")
+	return slices.Concat(
+		over.Map(codeExts, func(e string) string { return "*" + e }),
+		over.Flat(startFiles, func(f string) []string { return []string{f, "*/" + f} }),
+		[]string{"*.Dockerfile"},
+		over.Map(skipDirs, func(d string) string { return ":(exclude,glob)**/" + d + "/**" }),
+		[]string{":(exclude)*_test.go", ":(exclude)*.test.*", ":(exclude)*.spec.*", ":(exclude,glob)**/test_*"},
+	)
 }

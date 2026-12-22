@@ -9,6 +9,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/whisk-run/contract/over"
 )
 
 type Release struct {
@@ -77,21 +79,17 @@ func SettleOn(current string, releases []Release, cutoff time.Time) string {
 	if !ok {
 		return ""
 	}
-	fits := func(r Release) (version, bool) {
+	older := over.Flat(releases, func(r Release) []version {
 		v, ok := parseVersion(r.Version)
-		return v, ok && !r.Yanked && !r.Published.After(cutoff) && v.series() == now.series() &&
-			(v.pre == "" || now.pre != "") && v.compare(now) < 0
-	}
-	best, found := version{}, false
-	for _, r := range releases {
-		if v, ok := fits(r); ok && (!found || v.compare(best) > 0) {
-			best, found = v, true
+		if ok && !r.Yanked && !r.Published.After(cutoff) && v.series() == now.series() && (v.pre == "" || now.pre != "") && v.compare(now) < 0 {
+			return []version{v}
 		}
-	}
-	if !found {
+		return nil
+	})
+	if len(older) == 0 {
 		return ""
 	}
-	return best.text
+	return slices.MaxFunc(older, version.compare).text
 }
 
 type version struct {

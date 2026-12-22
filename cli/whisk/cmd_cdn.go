@@ -10,7 +10,6 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/whisk-run/cli/internal/api"
-	"github.com/whisk-run/contract/endpoints"
 )
 
 func cdnStatusText(status string) string {
@@ -42,33 +41,18 @@ func cdnReasonText(reason string) string {
 }
 
 func cdnBareText(hostnames []api.CDNHostname, address string) string {
-	var bare []string
-	for _, h := range hostnames {
-		if !h.ThroughCDN && h.Reason == "bare" {
-			bare = append(bare, h.Hostname)
-		}
-	}
+	bare := lo.FilterMap(hostnames, func(h api.CDNHostname, _ int) (string, bool) {
+		return h.Hostname, !h.ThroughCDN && h.Reason == "bare"
+	})
 	if len(bare) == 0 {
 		return ""
 	}
-	target := "the app's address"
-	if address != "" {
-		target = address
-	}
+	target := lo.Ternary(address != "", address, "the app's address")
 	return strings.Join(bare, ", ") + " can't use the CDN while A records point straight at Whisk. To fix it, point each at " + target +
 		" with an ALIAS or ANAME record, or a CNAME your DNS company flattens (Cloudflare does). If your DNS company can't do that, make the www address the main one."
 }
 
-func cdnAddress(s *session, client *api.Client, org, app string, c api.CDN) string {
-	if cdnBareText(c.Hostnames, "") == "" {
-		return ""
-	}
-	a, err := api.Call(s.ctx, client, endpoints.GetApp, org, app)
-	if err != nil {
-		return ""
-	}
-	return a.Hostname
-}
+func cdnNeedsAddress(c api.CDN) bool { return cdnBareText(c.Hostnames, "") != "" }
 
 func cdnHostnameText(h api.CDNHostname) string {
 	if h.ThroughCDN {
@@ -84,12 +68,9 @@ func cdnTrafficText(c api.CDN) string {
 	if c.AllowanceBytes <= 0 {
 		return fmt.Sprintf("Traffic this month: %s for this app, %s for the business.", billingSize(c.TrafficBytes), billingSize(c.OrgTrafficBytes))
 	}
-	line := fmt.Sprintf("Traffic this month: %s for this app; the business has used %s of %s included.",
-		billingSize(c.TrafficBytes), billingSize(c.OrgTrafficBytes), billingSize(c.AllowanceBytes))
-	if c.OrgTrafficBytes > c.AllowanceBytes {
-		line += " Traffic past the allowance is charged per started gigabyte on the next invoice."
-	}
-	return line
+	return fmt.Sprintf("Traffic this month: %s for this app; the business has used %s of %s included.",
+		billingSize(c.TrafficBytes), billingSize(c.OrgTrafficBytes), billingSize(c.AllowanceBytes)) +
+		lo.Ternary(c.OrgTrafficBytes > c.AllowanceBytes, " Traffic past the allowance is charged per started gigabyte on the next invoice.", "")
 }
 
 func cdnNotice(c api.CDN) string {

@@ -12,30 +12,19 @@ import (
 
 	"github.com/whisk-run/cli/internal/api"
 	"github.com/whisk-run/cli/internal/config"
+	"github.com/whisk-run/contract/apitypes"
 	"github.com/whisk-run/contract/endpoints"
 )
 
 func feedbackCmd(s *session) *cobra.Command {
-	root := &cobra.Command{
-		Use:   `feedback "<what happened>" [--kind bug|difficulty|idea|praise] [--code CODE] [--command "whisk deploy"]`,
-		Short: "Tell the Whisk team what got in your way; every piece is read",
-		Long:  feedbackLong,
-		Args:  cobra.ArbitraryArgs,
-		RunE: func(cmd *cobra.Command, args []string) error {
-			return sendFeedback(s, feedbackFlagsOf(cmd.Flags()), args)
-		},
-	}
+	root := feedbackCommand(func(cmd *cobra.Command, args []string) error {
+		return sendFeedback(s, feedbackFlagsOf(cmd.Flags()), args)
+	})
 	bindFeedbackFlags(root)
 
-	send := &cobra.Command{
-		Use:   `send "<what happened>" [--kind bug|difficulty|idea|praise] [--code CODE] [--command "whisk deploy"]`,
-		Short: "Tell the Whisk team what got in your way; every piece is read",
-		Long:  feedbackLong,
-		Args:  cobra.ArbitraryArgs,
-		RunE: func(cmd *cobra.Command, args []string) error {
-			return sendFeedback(s, feedbackFlagsOf(cmd.Flags()), args)
-		},
-	}
+	send := feedbackSendCommand(func(cmd *cobra.Command, args []string) error {
+		return sendFeedback(s, feedbackFlagsOf(cmd.Flags()), args)
+	})
 	bindFeedbackFlags(send)
 
 	q := newFeedbackQuery()
@@ -72,15 +61,7 @@ func listFeedback(s *session, q api.FeedbackQuery) error {
 }
 
 func showFeedback(s *session, id string) error {
-	client, _, err := s.client()
-	if err != nil {
-		client = s.anonymousClient()
-	}
-	f, err := api.Call(s.ctx, client, endpoints.ShowFeedback, id)
-	retry := retryAnonymously(client.Token != "", err)
-	if retry {
-		f, err = api.Call(s.ctx, s.anonymousClient(), endpoints.ShowFeedback, id)
-	}
+	f, err := s.shownFeedback(id)
 	if err != nil {
 		return wrap(err)
 	}
@@ -134,15 +115,7 @@ func sendFeedback(s *session, f feedbackFlags, args []string) error {
 	}
 	b, bound, _ := config.LoadBinding(s.env.Dir)
 	in := buildFeedbackInput(msg, f, b, bound, s.orgFlag, s.appFlag, s.env.Getenv("WHISK_AGENT"), Version, runtime.GOOS, runtime.GOARCH)
-	client, _, err := s.client()
-	if err != nil {
-		client = s.anonymousClient()
-	}
-	receipt, err := client.SendFeedback(s.ctx, in)
-	retry := retryAnonymously(client.Token != "", err)
-	if retry {
-		receipt, err = s.anonymousClient().SendFeedback(s.ctx, in)
-	}
+	receipt, err := s.deliverFeedback(in)
 	if err != nil {
 		return wrap(err)
 	}
@@ -152,4 +125,24 @@ func sendFeedback(s *session, f feedbackFlags, args []string) error {
 		_, _ = io.WriteString(w, strings.Join(lines, "\n")+"\n")
 	})
 	return nil
+}
+
+func (s *session) shownFeedback(id string) (apitypes.OwnFeedback, error) {
+	client := s.clientOrAnonymous()
+	f, err := api.Call(s.ctx, client, endpoints.ShowFeedback, id)
+	retry := retryAnonymously(client.Token != "", err)
+	if retry {
+		return api.Call(s.ctx, s.anonymousClient(), endpoints.ShowFeedback, id)
+	}
+	return f, err
+}
+
+func (s *session) deliverFeedback(in api.FeedbackInput) (api.FeedbackReceipt, error) {
+	client := s.clientOrAnonymous()
+	receipt, err := client.SendFeedback(s.ctx, in)
+	retry := retryAnonymously(client.Token != "", err)
+	if retry {
+		return s.anonymousClient().SendFeedback(s.ctx, in)
+	}
+	return receipt, err
 }

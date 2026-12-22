@@ -3,7 +3,9 @@ package whisk
 import (
 	"errors"
 	"fmt"
+	"slices"
 
+	"github.com/samber/lo"
 	"github.com/spf13/cobra"
 
 	"github.com/whisk-run/cli/internal/output"
@@ -36,11 +38,7 @@ func listsEverywhere(all bool, orgErr error) bool {
 }
 
 func orgSlugs(orgs []apitypes.Org) []string {
-	out := make([]string, 0, len(orgs))
-	for _, o := range orgs {
-		out = append(out, o.Slug)
-	}
-	return out
+	return lo.Map(orgs, func(o apitypes.Org, _ int) string { return o.Slug })
 }
 
 func businessOf(org string, apps []apitypes.App, err error) businessApps {
@@ -55,41 +53,38 @@ func businessOf(org string, apps []apitypes.App, err error) businessApps {
 }
 
 func everywhereRows(businesses []businessApps) [][]string {
-	rows := [][]string{}
-	for _, b := range businesses {
-		for _, a := range b.Apps {
-			rows = append(rows, []string{b.Org, a.Slug, appStatusText(a), "https://" + a.Hostname})
+	return lo.FlatMap(businesses, func(b businessApps, _ int) [][]string {
+		rows := lo.Map(b.Apps, func(a apitypes.App, _ int) []string {
+			return []string{b.Org, a.Slug, appStatusText(a), "https://" + a.Hostname}
+		})
+		if b.Error == nil {
+			return rows
 		}
-		if b.Error != nil {
-			rows = append(rows, []string{b.Org, "-", b.Error.Message, ""})
-		}
-	}
-	return rows
+		return slices.Concat(rows, [][]string{{b.Org, "-", b.Error.Message, ""}})
+	})
+}
+
+type ownedApp struct {
+	org string
+	app apitypes.App
 }
 
 func foundApps(name string, businesses []businessApps) []foundApp {
-	byKey := map[string]apitypes.App{}
-	candidates := []appmatch.App{}
-	for _, b := range businesses {
-		for _, a := range b.Apps {
-			byKey[b.Org+"/"+a.Slug] = a
-			candidates = append(candidates, appmatch.App{Org: b.Org, Slug: a.Slug, Name: a.Name})
-		}
-	}
-	out := []foundApp{}
-	for _, m := range appmatch.Find(name, candidates) {
+	owned := lo.FlatMap(businesses, func(b businessApps, _ int) []ownedApp {
+		return lo.Map(b.Apps, func(a apitypes.App, _ int) ownedApp { return ownedApp{org: b.Org, app: a} })
+	})
+	byKey := lo.SliceToMap(owned, func(o ownedApp) (string, apitypes.App) { return o.org + "/" + o.app.Slug, o.app })
+	candidates := lo.Map(owned, func(o ownedApp, _ int) appmatch.App {
+		return appmatch.App{Org: o.org, Slug: o.app.Slug, Name: o.app.Name}
+	})
+	return lo.Map(appmatch.Find(name, candidates), func(m appmatch.Match, _ int) foundApp {
 		ref := m.App.Org + "/" + m.App.Slug
-		out = append(out, foundApp{Org: m.App.Org, App: m.App.Slug, Name: m.App.Name, URL: "https://" + byKey[ref].Hostname, Code: "whisk clone " + ref, Logs: "whisk logs --org " + m.App.Org + " --app " + m.App.Slug})
-	}
-	return out
+		return foundApp{Org: m.App.Org, App: m.App.Slug, Name: m.App.Name, URL: "https://" + byKey[ref].Hostname, Code: "whisk clone " + ref, Logs: "whisk logs --org " + m.App.Org + " --app " + m.App.Slug}
+	})
 }
 
 func foundRows(found []foundApp) [][]string {
-	rows := make([][]string, 0, len(found))
-	for _, f := range found {
-		rows = append(rows, []string{f.Org + "/" + f.App, f.URL, f.Code})
-	}
-	return rows
+	return lo.Map(found, func(f foundApp, _ int) []string { return []string{f.Org + "/" + f.App, f.URL, f.Code} })
 }
 
 func noneFound(name string, found []foundApp, businesses int) error {

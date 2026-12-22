@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/whisk-run/contract/names"
+	"github.com/whisk-run/contract/over"
 
 	"github.com/whisk-run/contract/apitypes"
 	werrors "github.com/whisk-run/contract/errors"
@@ -108,15 +109,11 @@ func replacedDomain(list []apitypes.Domain, next apitypes.Domain, found bool) []
 	if !found {
 		return list
 	}
-	return slices.Collect(func(yield func(apitypes.Domain) bool) {
-		for _, d := range list {
-			if d.ID == next.ID {
-				d = next
-			}
-			if !yield(d) {
-				return
-			}
+	return over.Map(list, func(d apitypes.Domain) apitypes.Domain {
+		if d.ID == next.ID {
+			return next
 		}
+		return d
 	})
 }
 

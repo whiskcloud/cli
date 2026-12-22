@@ -2,16 +2,19 @@ package whisk
 
 import (
 	"fmt"
-	"io"
+	"slices"
 	"strconv"
 	"strings"
 
+	"github.com/samber/lo"
 	"github.com/spf13/cobra"
 
 	"github.com/whisk-run/cli/internal/api"
 )
 
-var trafficFilters = []struct{ flag, param, usage string }{
+type trafficFilter struct{ flag, param, usage string }
+
+var trafficFilters = []trafficFilter{
 	{"path", "path", "only requests for this page, such as /pricing"},
 	{"query", "query", "only requests with exactly this query, without its ?, such as page=2"},
 	{"method", "method", "only requests with this method, such as POST"},
@@ -28,11 +31,8 @@ var trafficFilters = []struct{ flag, param, usage string }{
 	{"edge-cache", "edge_cache", "hit for what the edge's own cache answered, miss for what it was asked and passed on"},
 }
 
-func trafficCmd(s *session) *cobra.Command {
-	var q api.TrafficQuery
-	var list bool
-	filters := make([]string, len(trafficFilters))
-	c := &cobra.Command{
+func trafficCommand(run func(*cobra.Command, []string) error) *cobra.Command {
+	return &cobra.Command{
 		Use:   "traffic",
 		Short: "Every request to the app: pages, answers, the CDN's copy, who asked and from where",
 		Long: `Prints every request Whisk's edge or the app's CDN answered for the app over a period (--period
@@ -75,78 +75,41 @@ days, and the newest come in a few minutes late.`,
   whisk analytics traffic --by country,network --kind unknown
   whisk analytics traffic --list --path /pricing --json`,
 		Args: cobra.NoArgs,
-		RunE: func(cmd *cobra.Command, args []string) error {
-			client, org, app, err := s.appClient()
-			if err != nil {
-				return err
-			}
-			q.Filters = map[string]string{}
-			for i, f := range trafficFilters {
-				if filters[i] != "" {
-					q.Filters[f.param] = filters[i]
-				}
-			}
-			if list {
-				t, err := client.TrafficRequests(s.ctx, org, app, q)
-				if err != nil {
-					return wrap(err)
-				}
-				if t.Requests == nil {
-					t.Requests = []api.TrafficRequest{}
-				}
-				s.printer.Result(map[string]any{"org": org, "app": app, "traffic": t}, func(w io.Writer) { printTrafficRequests(s, w, t) })
-				return nil
-			}
-			t, err := client.Traffic(s.ctx, org, app, q)
-			if err != nil {
-				return wrap(err)
-			}
-			if t.Rows == nil {
-				t.Rows = []api.TrafficRow{}
-			}
-			s.printer.Result(map[string]any{"org": org, "app": app, "traffic": t}, func(w io.Writer) { printTraffic(s, w, t) })
-			return nil
-		},
+		RunE: run,
 	}
-	readingFlags(c, &q.Reading)
-	c.Flags().StringVar(&q.By, "by", "day", "group by any of day, hour, path, query, status, cached, edge_cache, source, method, host, agent, kind, user_agent, referer, user_id, address, country and network, as a comma list in order")
-	c.Flags().BoolVar(&list, "list", false, "list the latest requests one by one instead of counting them")
-	for i, f := range trafficFilters {
-		c.Flags().StringVar(&filters[i], f.flag, "", f.usage)
-	}
-	c.Flags().IntVar(&q.Status, "status", 0, "only requests answered with this status, such as 404")
-	c.Flags().StringVar(&q.Cached, "cached", "", "true for only what the CDN answered from its copy, false for the rest")
-	c.Flags().IntVar(&q.Limit, "limit", 0, "how many rows or requests to list (default 100, at most 1000)")
-	return c
 }
 
-func printTraffic(s *session, w io.Writer, t api.AppTraffic) {
+func trafficBlocks(t api.AppTraffic) []reportBlock {
 	if t.Requests == 0 {
-		fmt.Fprintln(w, "No requests in that period match.")
-		return
+		return []reportBlock{{Text: "No requests in that period match."}}
 	}
-	if len(t.By) > 0 {
-		head, rows := trafficTable(t.By, t.Rows)
-		s.printer.Table(w, head, rows)
+	total := reportBlock{Text: fmt.Sprintf("%d requests in all, from %d addresses.", t.Requests, t.Addresses)}
+	if len(t.By) == 0 {
+		return []reportBlock{total}
 	}
-	fmt.Fprintf(w, "%d requests in all, from %d addresses.\n", t.Requests, t.Addresses)
+	head, rows := trafficTable(t.By, t.Rows)
+	return []reportBlock{{Header: head, Rows: rows}, total}
 }
 
 func trafficTable(by []string, rows []api.TrafficRow) ([]string, [][]string) {
-	head := make([]string, 0, len(by)+2)
-	for _, b := range by {
-		head = append(head, strings.ToUpper(strings.ReplaceAll(b, "_", " ")))
-	}
-	head = append(head, "REQUESTS", "ADDRESSES")
-	out := make([][]string, len(rows))
-	for i, r := range rows {
-		row := make([]string, 0, len(head))
-		for _, b := range by {
-			row = append(row, trafficValue(b, r.Group[b]))
-		}
-		out[i] = append(row, strconv.Itoa(r.Requests), strconv.Itoa(r.Addresses))
-	}
-	return head, out
+	head := slices.Concat(lo.Map(by, func(b string, _ int) string { return strings.ToUpper(strings.ReplaceAll(b, "_", " ")) }), []string{"REQUESTS", "ADDRESSES"})
+	return head, lo.Map(rows, func(r api.TrafficRow, _ int) []string {
+		return slices.Concat(lo.Map(by, func(b string, _ int) string { return trafficValue(b, r.Group[b]) }), []string{strconv.Itoa(r.Requests), strconv.Itoa(r.Addresses)})
+	})
+}
+
+func shownTraffic(t api.AppTraffic) api.AppTraffic {
+	return api.AppTraffic{Period: t.Period, From: t.From, To: t.To, By: t.By, Filters: t.Filters, Requests: t.Requests, Addresses: t.Addresses, Rows: orEmpty(t.Rows), KeptDays: t.KeptDays}
+}
+
+func shownTrafficRequests(t api.AppTrafficRequests) api.AppTrafficRequests {
+	return api.AppTrafficRequests{From: t.From, To: t.To, Filters: t.Filters, Requests: orEmpty(t.Requests)}
+}
+
+func trafficFilterValues(values []string) map[string]string {
+	return lo.SliceToMap(lo.Filter(lo.Range(len(values)), func(i, _ int) bool { return values[i] != "" }), func(i int) (string, string) {
+		return trafficFilters[i].param, values[i]
+	})
 }
 
 func trafficValue(by, v string) string {
@@ -163,32 +126,35 @@ func trafficValue(by, v string) string {
 	return v
 }
 
-func printTrafficRequests(s *session, w io.Writer, t api.AppTrafficRequests) {
+func trafficRequestBlocks(t api.AppTrafficRequests) []reportBlock {
 	if len(t.Requests) == 0 {
-		fmt.Fprintln(w, "No requests in that period match.")
-		return
+		return []reportBlock{{Text: "No requests in that period match."}}
 	}
-	s.printer.Table(w, []string{"AT (UTC)", "METHOD", "PATH", "STATUS", "MS", "FROM", "AGENT", "ADDRESS", "COUNTRY", "NETWORK"}, requestRows(t.Requests))
+	return []reportBlock{{Header: []string{"AT (UTC)", "METHOD", "PATH", "STATUS", "MS", "FROM", "AGENT", "ADDRESS", "COUNTRY", "NETWORK"}, Rows: requestRows(t.Requests)}}
 }
 
 func requestRows(reqs []api.TrafficRequest) [][]string {
-	out := make([][]string, len(reqs))
-	for i, r := range reqs {
-		from := "app"
-		switch {
-		case r.Cached:
-			from = "CDN copy"
-		case r.EdgeCache == "hit":
-			from = "edge cache"
-		case r.WakeMillis != nil:
-			from = "app, woken"
-		}
-		page := r.Path
-		if r.Query != "" {
-			page += "?" + r.Query
-		}
-		out[i] = []string{r.At.UTC().Format("2006-01-02 15:04:05"), r.Method, page, strconv.Itoa(r.Status), strconv.Itoa(r.Millis), from,
+	return lo.Map(reqs, func(r api.TrafficRequest, _ int) []string {
+		return []string{r.At.UTC().Format("2006-01-02 15:04:05"), r.Method, requestPage(r), strconv.Itoa(r.Status), strconv.Itoa(r.Millis), requestServedBy(r),
 			r.Agent, r.Address, trafficValue("country", r.Country), trafficValue("network", r.Network)}
+	})
+}
+
+func requestServedBy(r api.TrafficRequest) string {
+	switch {
+	case r.Cached:
+		return "CDN copy"
+	case r.EdgeCache == "hit":
+		return "edge cache"
+	case r.WakeMillis != nil:
+		return "app, woken"
 	}
-	return out
+	return "app"
+}
+
+func requestPage(r api.TrafficRequest) string {
+	if r.Query != "" {
+		return r.Path + "?" + r.Query
+	}
+	return r.Path
 }

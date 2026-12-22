@@ -2,60 +2,58 @@ package manifest
 
 import (
 	"bytes"
+	"cmp"
 	"errors"
+	"slices"
+	"strconv"
 	"strings"
 
 	"gopkg.in/yaml.v3"
+
+	"github.com/whisk-run/contract/over"
 )
 
-func SetAlwaysOn(src []byte, on bool) ([]byte, error) {
-	if _, err := Parse(src); err != nil {
-		return nil, err
-	}
-	var doc yaml.Node
-	if err := yaml.Unmarshal(src, &doc); err != nil {
-		return nil, err
-	}
-	if len(doc.Content) != 1 || doc.Content[0].Kind != yaml.MappingNode || doc.Content[0].Style&yaml.FlowStyle != 0 {
-		return nil, errors.New("whisk.yaml's top level is not a block mapping, so always_on cannot be changed in place")
-	}
-	word := map[bool]string{true: "true", false: "false"}[on]
-	top := doc.Content[0].Content
-	var out []byte
-	for i := 0; i+1 < len(top); i += 2 {
-		key, val := top[i], top[i+1]
-		if key.Value != "always_on" {
-			continue
-		}
-		if val.Kind != yaml.ScalarNode || val.Line != key.Line {
-			return nil, errors.New("whisk.yaml's always_on is not a value on its own line, so it cannot be changed in place")
-		}
-		lines := strings.SplitAfter(string(src), "\n")
-		line := lines[key.Line-1]
-		end := strings.TrimRight(line, "\r\n")
-		rest := line[len(end):]
-		comment := ""
-		if val.LineComment != "" {
-			comment = " " + val.LineComment
-		} else if key.LineComment != "" {
-			comment = " " + key.LineComment
-		}
-		lines[key.Line-1] = end[:key.Column-1] + "always_on: " + word + comment + rest
-		out = []byte(strings.Join(lines, ""))
-		break
-	}
-	if out == nil {
-		if !on {
-			return src, nil
-		}
-		out = append(bytes.Clone(src), []byte(map[bool]string{true: "", false: "\n"}[len(src) == 0 || bytes.HasSuffix(src, []byte("\n"))]+"always_on: true\n")...)
-	}
-	m, err := Parse(out)
-	if err != nil {
-		return nil, err
-	}
-	if m.AlwaysOn != on {
+func keptAlwaysOn(out []byte, got, asked bool) ([]byte, error) {
+	if got != asked {
 		return nil, errors.New("whisk.yaml's always_on could not be changed in place")
 	}
 	return out, nil
+}
+
+func alwaysOnEdit(src []byte, doc yaml.Node, on bool) ([]byte, error) {
+	if len(doc.Content) != 1 || doc.Content[0].Kind != yaml.MappingNode || doc.Content[0].Style&yaml.FlowStyle != 0 {
+		return nil, errors.New("whisk.yaml's top level is not a block mapping, so always_on cannot be changed in place")
+	}
+	top := doc.Content[0].Content
+	pairs := len(top) / 2
+	switch at := over.First(0, pairs, func(i int) bool { return top[2*i].Value == "always_on" }); {
+	case at < pairs:
+		return rewrittenAlwaysOn(src, top[2*at], top[2*at+1], on)
+	case on:
+		return appendedAlwaysOn(src), nil
+	}
+	return nil, nil
+}
+
+func rewrittenAlwaysOn(src []byte, key, val *yaml.Node, on bool) ([]byte, error) {
+	if val.Kind != yaml.ScalarNode || val.Line != key.Line {
+		return nil, errors.New("whisk.yaml's always_on is not a value on its own line, so it cannot be changed in place")
+	}
+	lines := strings.SplitAfter(string(src), "\n")
+	line := lines[key.Line-1]
+	end := strings.TrimRight(line, "\r\n")
+	fresh := end[:key.Column-1] + "always_on: " + strconv.FormatBool(on) + trailingComment(key, val) + line[len(end):]
+	return []byte(strings.Join(slices.Concat(lines[:key.Line-1], []string{fresh}, lines[key.Line:]), "")), nil
+}
+
+func trailingComment(key, val *yaml.Node) string {
+	if comment := cmp.Or(val.LineComment, key.LineComment); comment != "" {
+		return " " + comment
+	}
+	return ""
+}
+
+func appendedAlwaysOn(src []byte) []byte {
+	gap := map[bool]string{true: "", false: "\n"}[len(src) == 0 || bytes.HasSuffix(src, []byte("\n"))]
+	return slices.Concat(src, []byte(gap+"always_on: true\n"))
 }

@@ -4,6 +4,8 @@ import (
 	"strings"
 
 	"mvdan.cc/sh/v3/syntax"
+
+	"github.com/whisk-run/contract/over"
 )
 
 type shellCommand struct {
@@ -19,85 +21,103 @@ func shellCommands(text string, env map[string]string) []shellCommand {
 	return shellCommandsAt(text, env, 0, 0)
 }
 
-func shellCommandsAt(text string, env map[string]string, offset, depth int) []shellCommand {
-	file, err := syntax.NewParser(syntax.Variant(syntax.LangBash)).Parse(strings.NewReader(text), "")
-	if err != nil {
-		if t := strings.Join(strings.Fields(text), " "); t != "" {
-			return []shellCommand{{Text: t, Line: offset + 1}}
-		}
-		return nil
-	}
-	var out []shellCommand
-	syntax.Walk(file, func(n syntax.Node) bool {
-		call, ok := n.(*syntax.CallExpr)
-		if !ok || len(call.Args) == 0 {
-			return true
-		}
-		words := make([]string, 0, len(call.Args))
-		for _, w := range call.Args {
-			words = append(words, wordText(w, env))
-		}
-		line := offset + int(call.Args[0].Pos().Line())
-		name := words[0][strings.LastIndex(words[0], "/")+1:]
-		switch {
-		case printers[name]:
-			return false
-		case shells[name] && depth < 3:
-			for i := 1; i+1 < len(words); i++ {
-				if words[i] == "-c" || (strings.HasPrefix(words[i], "-") && strings.HasSuffix(words[i], "c") && !strings.HasPrefix(words[i], "--")) {
-					out = append(out, shellCommandsAt(words[i+1], env, line-1, depth+1)...)
-					return false
-				}
-			}
-		}
-		out = append(out, shellCommand{Text: strings.Join(words, " "), Line: line})
-		return true
-	})
-	return out
+type callKind int
+
+const (
+	runsItself callKind = iota
+	printsOnly
+	runsScript
+)
+
+type callStep struct {
+	kind    callKind
+	command shellCommand
+	script  string
+	offset  int
+	depth   int
 }
 
-func wordText(w *syntax.Word, env map[string]string) string {
-	var b strings.Builder
-	var parts func(ps []syntax.WordPart)
-	parts = func(ps []syntax.WordPart) {
-		for _, p := range ps {
-			switch x := p.(type) {
-			case *syntax.Lit:
-				b.WriteString(unescaped(x.Value))
-			case *syntax.SglQuoted:
-				b.WriteString(x.Value)
-			case *syntax.DblQuoted:
-				parts(x.Parts)
-			case *syntax.ParamExp:
-				if v, ok := env[x.Param.Value]; ok && x.Exp == nil && x.Repl == nil && x.Slice == nil && !x.Length && !x.Excl {
-					b.WriteString(v)
-				} else {
-					b.WriteString(printed(p))
-				}
-			default:
-				b.WriteString(printed(p))
-			}
-		}
+func commandCall(n syntax.Node) (*syntax.CallExpr, bool) {
+	call, ok := n.(*syntax.CallExpr)
+	if !ok || len(call.Args) == 0 {
+		return nil, false
 	}
-	parts(w.Parts)
-	return b.String()
+	return call, true
+}
+
+func stepOfCall(words []string, at, offset, depth int) callStep {
+	line := offset + at
+	name := words[0][strings.LastIndex(words[0], "/")+1:]
+	if printers[name] {
+		return callStep{kind: printsOnly}
+	}
+	if script, nested := scriptOf(name, words); nested && depth < 3 {
+		return callStep{kind: runsScript, script: script, offset: line - 1, depth: depth + 1}
+	}
+	return callStep{kind: runsItself, command: shellCommand{Text: strings.Join(words, " "), Line: line}}
+}
+
+func plainText(p syntax.WordPart, env map[string]string) (string, bool) {
+	switch x := p.(type) {
+	case *syntax.Lit:
+		return unescaped(x.Value), true
+	case *syntax.SglQuoted:
+		return x.Value, true
+	case *syntax.ParamExp:
+		return plainValue(x, env)
+	}
+	return "", false
+}
+
+func plainValue(x *syntax.ParamExp, env map[string]string) (string, bool) {
+	v, ok := env[x.Param.Value]
+	return v, ok && x.Exp == nil && x.Repl == nil && x.Slice == nil && !x.Length && !x.Excl
+}
+
+func wholeCommand(text string, offset int) []shellCommand {
+	if t := strings.Join(strings.Fields(text), " "); t != "" {
+		return []shellCommand{{Text: t, Line: offset + 1}}
+	}
+	return nil
+}
+
+func scriptOf(name string, words []string) (string, bool) {
+	if !shells[name] {
+		return "", false
+	}
+	i := over.First(1, len(words)-1, func(i int) bool { return takesScript(words[i]) })
+	if i >= len(words)-1 {
+		return "", false
+	}
+	return words[i+1], true
+}
+
+func takesScript(word string) bool {
+	return word == "-c" || (strings.HasPrefix(word, "-") && strings.HasSuffix(word, "c") && !strings.HasPrefix(word, "--"))
 }
 
 func unescaped(s string) string {
 	if !strings.Contains(s, `\`) {
 		return s
 	}
-	var b strings.Builder
-	for i := 0; i < len(s); i++ {
-		if s[i] == '\\' && i+1 < len(s) {
-			i++
-			if s[i] == '\n' {
-				continue
-			}
+	return strings.Join(over.Unfold(0, func(i int) (string, int, bool) {
+		if i >= len(s) {
+			return "", i, false
 		}
-		b.WriteByte(s[i])
+		piece, end := unescapedAt(s, i)
+		return piece, end, true
+	}), "")
+}
+
+func unescapedAt(s string, i int) (string, int) {
+	if s[i] != '\\' || i+1 >= len(s) {
+		end := over.First(i+1, len(s), func(j int) bool { return s[j] == '\\' })
+		return s[i:end], end
 	}
-	return b.String()
+	if s[i+1] == '\n' {
+		return "", i + 2
+	}
+	return s[i+1 : i+2], i + 2
 }
 
 func printed(n syntax.Node) string {

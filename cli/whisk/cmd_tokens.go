@@ -2,69 +2,24 @@ package whisk
 
 import (
 	"fmt"
-	"io"
 	"strings"
+	"time"
 
-	"github.com/whisk-run/cli/internal/api"
-	"github.com/whisk-run/contract/endpoints"
-
+	"github.com/samber/lo"
 	"github.com/spf13/cobra"
 
+	"github.com/whisk-run/cli/internal/api"
 	"github.com/whisk-run/cli/internal/output"
 )
 
-func tokensCmd(s *session) *cobra.Command {
-	tokens := &cobra.Command{Use: "tokens", Short: "The org's agent and deploy tokens"}
-
-	list := &cobra.Command{
-		Use:   "list",
-		Short: "List live tokens: kind, label, scopes, last use, expiry (never their values)",
-		Args:  cobra.NoArgs,
-		RunE: func(cmd *cobra.Command, args []string) error {
-			client, org, err := s.orgClient()
-			if err != nil {
-				return err
-			}
-			all, err := api.All(s.ctx, client, endpoints.ListTokens, org)
-			if err != nil {
-				return wrap(err)
-			}
-			s.printer.Result(map[string]any{"org": org, "tokens": all}, func(w io.Writer) {
-				if len(all) == 0 {
-					fmt.Fprintln(w, "No live tokens. whisk login mints one; whisk agent-token create mints one for CI.")
-					return
-				}
-				rows := make([][]string, len(all))
-				for i, t := range all {
-					rows[i] = []string{t.ID, t.Kind, orDash(t.Label), strings.Join(t.Scopes, ","), when(t.LastUsedAt), when(t.ExpiresAt)}
-				}
-				s.printer.Table(w, []string{"ID", "KIND", "LABEL", "SCOPES", "LAST USED", "EXPIRES"}, rows)
-			})
-			return nil
-		},
+func tokensView(loc *time.Location, all []api.Token) tabledText {
+	if len(all) == 0 {
+		return tabledText{Before: "No live tokens. whisk login mints one; whisk agent-token create mints one for CI.\n"}
 	}
-
-	revoke := &cobra.Command{
-		Use:   "revoke <id>",
-		Short: "Revoke a token; every call with it fails from now on",
-		Args:  cobra.ExactArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			client, org, err := s.orgClient()
-			if err != nil {
-				return err
-			}
-			if err := api.Exec(s.ctx, client, endpoints.RevokeToken, org, args[0]); err != nil {
-				return wrap(err)
-			}
-			s.printer.Result(map[string]any{"org": org, "id": args[0], "revoked": true}, func(w io.Writer) {
-				fmt.Fprintf(w, "Revoked %s.\n", args[0])
-			})
-			return nil
-		},
-	}
-
-	tokens.AddCommand(list, revoke)
-	return tokens
+	rows := lo.Map(all, func(t api.Token, _ int) []string {
+		return []string{t.ID, t.Kind, orDash(t.Label), strings.Join(t.Scopes, ","), inZone(loc, t.LastUsedAt), inZone(loc, t.ExpiresAt)}
+	})
+	return tabledText{Header: []string{"ID", "KIND", "LABEL", "SCOPES", "LAST USED", "EXPIRES"}, Rows: rows}
 }
 
 func tokenLabelProblem(label string) *output.Error {
@@ -78,5 +33,31 @@ func agentTokenLines(id, label, value string, scopes []string) []string {
 	return []string{
 		fmt.Sprintf("Agent token %s (%s), shown once:\n%s", id, label, value),
 		fmt.Sprintf("Scopes: %s. Set it as WHISK_TOKEN where the agent runs; revoke it with whisk tokens revoke %s.", strings.Join(scopes, ", "), id),
+	}
+}
+
+func agentTokenRootCommand() *cobra.Command {
+	return &cobra.Command{Use: "agent-token", Short: "Agent tokens for CI or a second agent"}
+}
+
+func agentTokenCreateCommand(run func(*cobra.Command, []string) error) *cobra.Command {
+	return &cobra.Command{
+		Use:   "create --label \"claude on laptop\" [--scopes deploy,logs:read,secrets:declare]",
+		Short: "Mint an agent token acting for you; its value is shown once",
+		Args:  cobra.NoArgs,
+		RunE:  run,
+	}
+}
+
+func tokensCommand() *cobra.Command {
+	return &cobra.Command{Use: "tokens", Short: "The org's agent and deploy tokens"}
+}
+
+func tokensListCommand(run func(*cobra.Command, []string) error) *cobra.Command {
+	return &cobra.Command{
+		Use:   "list",
+		Short: "List live tokens: kind, label, scopes, last use, expiry (never their values)",
+		Args:  cobra.NoArgs,
+		RunE:  run,
 	}
 }

@@ -3,6 +3,8 @@ package whisk
 import (
 	"strings"
 
+	"github.com/samber/lo"
+
 	"github.com/spf13/cobra"
 
 	"github.com/whisk-run/contract/apitypes"
@@ -44,11 +46,9 @@ func inboxAddressesText(list []apitypes.InboxAddress) string {
 	if len(list) == 0 {
 		return "No named addresses. Create one with whisk inbox addresses add <name> --label <what it is for>.\n"
 	}
-	lines := []string{}
-	for _, a := range list {
-		lines = append(lines, a.Name+"  "+a.Label+"  ("+a.ID+")\n  "+strings.Join(a.Addresses, "\n  "))
-	}
-	return strings.Join(lines, "\n") + "\n"
+	return strings.Join(lo.Map(list, func(a apitypes.InboxAddress, _ int) string {
+		return a.Name + "  " + a.Label + "  (" + a.ID + ")\n  " + strings.Join(a.Addresses, "\n  ")
+	}), "\n") + "\n"
 }
 
 func nextAddressesText(next string) string {

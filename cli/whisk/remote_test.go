@@ -625,12 +625,12 @@ func TestCronTextKeepsTheZone(t *testing.T) {
 		{api.Trigger{Cron: "*/5 * * * *", RunsAs: "0,10,20,30,40,50 * * * *", NextRun: &next}, "*/5 * * * * UTC (runs as 0,10,20,30,40,50 * * * * on this plan) (next 2026-09-29 17:00 UTC)"},
 	}
 	for _, c := range cases {
-		if got := cronText(c.trigger); got != c.want {
+		if got := cronText(c.trigger, triggerZones([]api.Trigger{c.trigger})); got != c.want {
 			t.Errorf("cronText = %q, want %q", got, c.want)
 		}
 	}
 	daily := api.Trigger{Cron: "0 6 * * *", TZ: "Pacific/Auckland", NextRun: &next}
-	if got := triggerText([]api.Trigger{{Event: "po.created"}, daily}); got != "on po.created, 0 6 * * * Pacific/Auckland (next 2026-09-30 06:00 NZDT)" {
+	if got := triggerText([]api.Trigger{{Event: "po.created"}, daily}, triggerZones([]api.Trigger{daily})); got != "on po.created, 0 6 * * * Pacific/Auckland (next 2026-09-30 06:00 NZDT)" {
 		t.Errorf("triggerText = %q", got)
 	}
 }

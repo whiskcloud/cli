@@ -12,6 +12,8 @@ import (
 	"unicode/utf8"
 
 	"gopkg.in/yaml.v3"
+
+	"github.com/whisk-run/contract/over"
 )
 
 const ChangesDir = "custom/changes"
@@ -55,58 +57,48 @@ func WhiskSQL(p string) bool {
 	return strings.HasSuffix(strings.ToLower(p), ".sql") && !strings.HasPrefix(p, "custom/")
 }
 
-func ParseChange(name string, src []byte) (Change, []Problem) {
-	c := Change{Name: name}
-	switch {
-	case len(src) > RecordMax:
-		return c, []Problem{{Message: fmt.Sprintf("is over %d KiB, and a record says what was asked in a few sentences", RecordMax>>10)}}
-	case !utf8.Valid(src) || slices.Contains(src, 0):
-		return c, []Problem{{Message: "is not UTF-8 text"}}
-	}
-	var doc yaml.Node
-	if err := yaml.Unmarshal(src, &doc); err != nil {
-		line, text := yamlError(err)
-		return c, []Problem{{Line: line, Message: "does not parse as YAML: " + text}}
-	}
-	if len(doc.Content) == 0 {
-		return c, []Problem{{Message: "is empty: write what was asked in asked, the files in touches and the tests in checks"}}
-	}
-	root := doc.Content[0]
-	if root.Kind != yaml.MappingNode {
-		return c, []Problem{{Line: root.Line, Message: "is not a mapping of asked, touches and checks"}}
-	}
-	var out []Problem
-	seen := map[string]bool{}
-	for i := 0; i+1 < len(root.Content); i += 2 {
-		k, v := root.Content[i], root.Content[i+1]
-		if seen[k.Value] {
-			out = append(out, Problem{k.Line, k.Value + " is there twice"})
-			continue
+type changeField struct {
+	asked, key      string
+	touches, checks []string
+	problems        []Problem
+}
+
+func changeFrom(name string, pairs []yamlPair) (Change, []Problem) {
+	first := firstKeys(pairs)
+	fields := over.MapAt(pairs, func(i int, p yamlPair) changeField {
+		if first[p.key.Value] != i {
+			return changeField{key: p.key.Value, problems: []Problem{{p.key.Line, p.key.Value + " is there twice"}}}
 		}
-		seen[k.Value] = true
-		var ps []Problem
-		switch k.Value {
-		case "asked":
-			c.Asked, ps = asked(k, v)
-		case "touches":
-			c.Touches, ps = paths("touches", k, v, true)
-		case "checks":
-			c.Checks, ps = paths("checks", k, v, false)
-		default:
-			ps = []Problem{{k.Line, fmt.Sprintf("has %s, which a record does not take: it takes asked, touches and checks", k.Value)}}
-		}
-		out = append(out, ps...)
-	}
-	for _, missing := range []struct{ key, why string }{
+		return changeFieldFrom(p.key, p.value)
+	})
+	named := over.Table(slices.Sorted(maps.Values(first)), func(i int) (string, changeField) { return fields[i].key, fields[i] })
+	c := Change{Name: name, Asked: named["asked"].asked, Touches: named["touches"].touches, Checks: named["checks"].checks}
+	missing := over.Flat([]struct{ key, why string }{
 		{"asked", "says nothing in asked: write what the business asked for, in its own plain words"},
 		{"touches", "names nothing in touches: name each file the change adds, changes or deletes"},
 		{"checks", "names nothing in checks: name the tests that prove the change works"},
-	} {
-		if !seen[missing.key] {
-			out = append(out, Problem{Message: missing.why})
+	}, func(m struct{ key, why string }) []Problem {
+		if _, seen := first[m.key]; seen {
+			return nil
 		}
+		return []Problem{{Message: m.why}}
+	})
+	return c, slices.Concat(over.Flat(fields, func(f changeField) []Problem { return f.problems }), missing)
+}
+
+func changeFieldFrom(k, v *yaml.Node) changeField {
+	switch k.Value {
+	case "asked":
+		text, ps := asked(k, v)
+		return changeField{key: k.Value, asked: text, problems: ps}
+	case "touches":
+		touches, ps := paths("touches", k, v, true)
+		return changeField{key: k.Value, touches: touches, problems: ps}
+	case "checks":
+		checks, ps := paths("checks", k, v, false)
+		return changeField{key: k.Value, checks: checks, problems: ps}
 	}
-	return c, out
+	return changeField{key: k.Value, problems: []Problem{{k.Line, fmt.Sprintf("has %s, which a record does not take: it takes asked, touches and checks", k.Value)}}}
 }
 
 func asked(k, v *yaml.Node) (string, []Problem) {
@@ -136,21 +128,25 @@ func paths(key string, k, v *yaml.Node, folder bool) ([]string, []Problem) {
 	if len(v.Content) > ListMax {
 		return nil, []Problem{{k.Line, fmt.Sprintf("%s names over %d paths: name a folder ending / for everything in it", key, ListMax)}}
 	}
-	var out []string
-	var ps []Problem
-	for _, item := range v.Content {
-		if item.Kind != yaml.ScalarNode {
-			ps = append(ps, Problem{item.Line, key + " has an entry that is not a path"})
-			continue
-		}
-		p := strings.TrimSpace(item.Value)
-		if why := PathProblem(p, folder); why != "" {
-			ps = append(ps, Problem{item.Line, fmt.Sprintf("%s has %s, which %s", key, strconv.Quote(p), why)})
-			continue
-		}
-		out = append(out, p)
+	entries := over.Map(v.Content, func(item *yaml.Node) pathEntry { return pathEntryFrom(key, item, folder) })
+	out := over.Flat(entries, func(e pathEntry) []string { return e.paths })
+	return out, over.Flat(entries, func(e pathEntry) []Problem { return e.problems })
+}
+
+type pathEntry struct {
+	paths    []string
+	problems []Problem
+}
+
+func pathEntryFrom(key string, item *yaml.Node, folder bool) pathEntry {
+	if item.Kind != yaml.ScalarNode {
+		return pathEntry{problems: []Problem{{item.Line, key + " has an entry that is not a path"}}}
 	}
-	return out, ps
+	p := strings.TrimSpace(item.Value)
+	if why := PathProblem(p, folder); why != "" {
+		return pathEntry{problems: []Problem{{item.Line, fmt.Sprintf("%s has %s, which %s", key, strconv.Quote(p), why)}}}
+	}
+	return pathEntry{paths: []string{p}}
 }
 
 func emptyList(key string) string {
@@ -212,27 +208,31 @@ func names(c Change, p string) bool {
 	return slices.ContainsFunc(c.Touches, func(t string) bool { return Covers(t, p) })
 }
 
-func Records(files map[string][]byte) ([]Change, map[string][]Problem) {
-	var out []Change
-	problems := map[string][]Problem{}
-	for p, src := range files {
-		name, ok := RecordName(p)
-		if !ok {
-			problems[p] = []Problem{{Message: "is not a record: custom/changes holds one file a change, named for it in lower-case letters, digits and dashes and ending .yaml"}}
-			continue
+func sortRecords(records []record) ([]Change, map[string][]Problem) {
+	problems := over.Table(over.Keep(records, record.bad), func(r record) (string, []Problem) { return r.path, r.problems })
+	good := over.Flat(records, func(r record) []Change {
+		if r.bad() {
+			return nil
 		}
-		c, ps := ParseChange(name, src)
-		if len(ps) > 0 {
-			problems[p] = ps
-			continue
-		}
-		out = append(out, c)
-	}
-	slices.SortFunc(out, func(a, b Change) int { return strings.Compare(a.Name, b.Name) })
-	return out, problems
+		return []Change{r.change}
+	})
+	return slices.SortedFunc(slices.Values(good), func(a, b Change) int { return strings.Compare(a.Name, b.Name) }), problems
 }
 
+type record struct {
+	path     string
+	change   Change
+	problems []Problem
+}
+
+func (r record) bad() bool { return len(r.problems) > 0 }
+
 var yamlLine = regexp.MustCompile(`^yaml: line (\d+): `)
+
+func yamlProblems(err error) []Problem {
+	line, text := yamlError(err)
+	return []Problem{{Line: line, Message: "does not parse as YAML: " + text}}
+}
 
 func yamlError(err error) (int, string) {
 	text := err.Error()

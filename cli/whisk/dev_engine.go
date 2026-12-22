@@ -92,3 +92,10 @@ func engineLocation(cfgDir string, k devEngineKind, goos string) (string, string
 	dir := filepath.Join(cfgDir, k.dir)
 	return dir, filepath.Join(dir, engineFile(k.file, goos))
 }
+
+func keptNotes(step engineStep, what string) []string {
+	if step != engineOffline {
+		return nil
+	}
+	return []string{"the platform could not be reached; running the " + what + " kept from before"}
+}

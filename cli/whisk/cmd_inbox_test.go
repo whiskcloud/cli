@@ -85,13 +85,13 @@ func TestStubDown(t *testing.T) {
 func TestPrintInboxNotOnPlan(t *testing.T) {
 	in := api.Inbox{Declared: true, Available: true, Address: "crm.acme@in.whisk.run", Handler: "/inbound/email"}
 	var b strings.Builder
-	printInbox(output.Printer{}, &b, in)
+	(&session{}).printBlocks(&b, inboxBlocks(in, time.Local))
 	if !strings.Contains(b.String(), "does not include an inbox") || !strings.Contains(b.String(), "Team and above") {
 		t.Errorf("not on the plan:\n%s", b.String())
 	}
 	b.Reset()
 	in.Included = true
-	printInbox(output.Printer{}, &b, in)
+	(&session{}).printBlocks(&b, inboxBlocks(in, time.Local))
 	if strings.Contains(b.String(), "does not include") {
 		t.Errorf("on the plan:\n%s", b.String())
 	}

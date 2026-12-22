@@ -2,14 +2,24 @@ package whisk
 
 import (
 	"fmt"
-	"io"
+	"strings"
 
+	"github.com/samber/lo"
 	"github.com/spf13/cobra"
 )
 
-func mcpCmd(s *session) *cobra.Command {
-	var list, all bool
-	c := &cobra.Command{
+func mcpListing(tools []mcpTool, resources []mcpResource) (map[string]any, string) {
+	names := lo.Map(tools, func(t mcpTool, _ int) string { return t.Name })
+	uris := lo.Map(resources, func(r mcpResource, _ int) string { return r.URI })
+	lines := func(label string, items []string) string {
+		return strings.Join(lo.Map(items, func(item string, _ int) string { return label + item + "\n" }), "")
+	}
+	text := fmt.Sprintf("MCP %s: %d tools, %d resources\n", mcpProtocolVersion, len(names), len(uris)) + lines("  tool     ", names) + lines("  resource ", uris)
+	return map[string]any{"protocol": mcpProtocolVersion, "tools": names, "resources": uris}, text
+}
+
+func mcpCommand(run func(*cobra.Command, []string) error) *cobra.Command {
+	return &cobra.Command{
 		Use:   "mcp [--list] [--all]",
 		Short: "Serve the contract as MCP resources and the app commands as MCP tools, over stdio",
 		Long: `Runs an MCP server on stdin and stdout (JSON-RPC 2.0, one message per line, protocol
@@ -19,32 +29,6 @@ are resources, and the commands that build, deploy and mend an app are tools tha
 and the shell has the rest. Point a client at "whisk mcp" as a stdio server. Nothing else is
 written to stdout while it runs.`,
 		Args: cobra.NoArgs,
-		RunE: func(cmd *cobra.Command, args []string) error {
-			server := newMCPServer(s.env, all)
-			if list {
-				names := make([]string, len(server.tools))
-				for i, t := range server.tools {
-					names[i] = t.Name
-				}
-				uris := make([]string, len(server.resources))
-				for i, r := range server.resources {
-					uris[i] = r.URI
-				}
-				s.printer.Result(map[string]any{"protocol": mcpProtocolVersion, "tools": names, "resources": uris}, func(w io.Writer) {
-					fmt.Fprintf(w, "MCP %s: %d tools, %d resources\n", mcpProtocolVersion, len(names), len(uris))
-					for _, n := range names {
-						fmt.Fprintln(w, "  tool     "+n)
-					}
-					for _, u := range uris {
-						fmt.Fprintln(w, "  resource "+u)
-					}
-				})
-				return nil
-			}
-			return server.serve(s.ctx, s.env.Stdin, s.env.Stdout)
-		},
+		RunE: run,
 	}
-	c.Flags().BoolVar(&list, "list", false, "print the tools and resources instead of serving")
-	c.Flags().BoolVar(&all, "all", false, "offer every command as a tool, not only the app commands")
-	return c
 }

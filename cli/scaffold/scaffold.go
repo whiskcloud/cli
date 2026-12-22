@@ -1,14 +1,16 @@
 package scaffold
 
 import (
+	"cmp"
 	"fmt"
 	"maps"
 	"os"
-	"path/filepath"
 	"regexp"
 	"slices"
 	"strconv"
 	"strings"
+
+	"github.com/samber/lo"
 
 	"gopkg.in/yaml.v3"
 
@@ -53,107 +55,105 @@ func ManifestName(slug string) string {
 	return strconv.Quote(slug)
 }
 
-func Manifest(slug string, s stack.Stack, h hostfiles.Found) string {
-	var b strings.Builder
-	w := func(lines ...string) {
-		for _, l := range lines {
-			b.WriteString(l + "\n")
-		}
+func origin(h hostfiles.Found) []string {
+	if h.Empty() {
+		return nil
 	}
-	w("# whisk.yaml, conventions version 1. `whisk schema` documents every field;",
-		"# `whisk doctor` checks this file and the code against the conventions.")
-	if !h.Empty() {
-		w("#", "# Written from "+strings.Join(h.Files, ", ")+".")
-		if len(h.Notes) > 0 {
-			w("# Still to do by hand:")
-			for _, n := range h.Notes {
-				w(comment("- "+n, "  ")...)
-			}
-		}
+	written := []string{"#", "# Written from " + strings.Join(h.Files, ", ") + "."}
+	if len(h.Notes) == 0 {
+		return written
 	}
-	health := "/health"
-	if strings.HasPrefix(h.Health, "/") {
-		health = h.Health
-	}
-	public := `["/", "/health"]`
+	notes := lo.FlatMap(h.Notes, func(n string, _ int) []string { return comment("- "+n, "  ") })
+	return slices.Concat(written, []string{"# Still to do by hand:"}, notes)
+}
+
+func routesAndHealth(name string, h hostfiles.Found) []string {
+	health := lo.Ternary(strings.HasPrefix(h.Health, "/"), h.Health, "/health")
 	if health != "/health" {
-		public = fmt.Sprintf(`["/", %q]`, health)
+		return routeLines(name, health, fmt.Sprintf(`["/", %q]`, health))
 	}
-	w("whisk: 1",
-		"name: "+ManifestName(slug),
+	return routeLines(name, health, `["/", "/health"]`)
+}
+
+func routeLines(name, health, public string) []string {
+	return []string{"whisk: 1",
+		"name: " + name,
 		"",
 		"routes:",
 		"  # Anyone can reach these paths; every other path needs a signed-in member of the org.",
 		"  # `*` matches within a path segment, `**` across segments.",
-		"  public: "+public,
+		"  public: " + public,
 		"",
 		"health:",
-		"  path: "+health+"   # must answer 200 once the app can serve",
+		"  path: " + health + "   # must answer 200 once the app can serve",
 		"  timeout: 90",
 		"",
-		"database: app   # app (its own database), shared:<name>, or none")
-	switch {
-	case h.Migrate != "":
-		w(fmt.Sprintf("migrate: %q   # runs before each deploy with DATABASE_URL set", h.Migrate))
-	case s.Migrate != "":
-		w(fmt.Sprintf("migrate: %q   # runs before each deploy with DATABASE_URL set", s.Migrate))
-	default:
-		w("# migrate: \"<command>\"   # runs before each deploy with DATABASE_URL set, for example", "#   node dist/migrate.js, alembic upgrade head, ./server migrate")
-	}
-	if d := strings.TrimPrefix(h.Dockerfile, "./"); d != "" && d != "Dockerfile" {
-		w("", "build:", fmt.Sprintf("  dockerfile: %q", d))
-	}
-	w("", "# Names of values a human sets in the dashboard; read them from the environment.")
-	if len(h.Secrets) == 0 {
-		w("secrets: []")
-	} else {
-		w("secrets:")
-		for _, n := range h.Secrets {
-			w("  - " + n)
-		}
-	}
-	w("", "# Plain configuration the app reads from the environment.")
-	if len(h.Env) == 0 {
-		w("# env:", "#   LOG_LEVEL: info")
-	} else {
-		w("env:")
-		for _, k := range sortedKeys(h.Env) {
-			w(fmt.Sprintf("  %s: %q", k, h.Env[k]))
-		}
-	}
-	if h.KV {
-		w("", "kv: true   # a Redis-protocol store of the app's own, as WHISK_KV_URL")
-	}
-	if len(h.Workers) > 0 {
-		w("",
-			"# Workers run beside the web process, one copy each, and only in a Promoted app:",
-			"# production waits for an owner to promote it. database: direct gives a worker a",
-			"# session connection, for queues that LISTEN or take advisory locks.",
-			"workers:")
-		for _, wk := range h.Workers {
-			w("  - name: "+wk.Name,
-				fmt.Sprintf("    command: %q", wk.Command),
-				"    database: "+wk.Database)
-		}
-	}
-	w("",
-		"# Scheduled and event-driven functions, each with a declared graph.",
-		"# functions:",
-		"#   - name: nightly-summary",
-		`#     cron: "0 6 * * *"`,
-		"#     graph: workflows/nightly-summary.graph.yaml",
-		"#   - name: on-order",
-		"#     event: order.created",
-		"#     graph: workflows/on-order.graph.yaml",
-		"",
-		"# Inbound webhooks: the platform verifies the signature and delivers to the handler.",
-		"# webhooks:",
-		"#   - name: stripe",
-		"#     preset: stripe",
-		"#     secret: STRIPE_WEBHOOK_SECRET",
-		"#     handler: /hooks/stripe")
-	return b.String()
+		"database: app   # app (its own database), shared:<name>, or none"}
 }
+
+func migrateLines(s stack.Stack, h hostfiles.Found) []string {
+	command := cmp.Or(h.Migrate, s.Migrate)
+	if command == "" {
+		return []string{"# migrate: \"<command>\"   # runs before each deploy with DATABASE_URL set, for example", "#   node dist/migrate.js, alembic upgrade head, ./server migrate"}
+	}
+	return []string{fmt.Sprintf("migrate: %q   # runs before each deploy with DATABASE_URL set", command)}
+}
+
+func buildLines(h hostfiles.Found) []string {
+	d := strings.TrimPrefix(h.Dockerfile, "./")
+	if d == "" || d == "Dockerfile" {
+		return nil
+	}
+	return []string{"", "build:", fmt.Sprintf("  dockerfile: %q", d)}
+}
+
+func secretLines(h hostfiles.Found) []string {
+	head := []string{"", "# Names of values a human sets in the dashboard; read them from the environment."}
+	if len(h.Secrets) == 0 {
+		return slices.Concat(head, []string{"secrets: []"})
+	}
+	return slices.Concat(head, []string{"secrets:"}, lo.Map(h.Secrets, func(n string, _ int) string { return "  - " + n }))
+}
+
+func envLines(h hostfiles.Found) []string {
+	head := []string{"", "# Plain configuration the app reads from the environment."}
+	if len(h.Env) == 0 {
+		return slices.Concat(head, []string{"# env:", "#   LOG_LEVEL: info"})
+	}
+	return slices.Concat(head, []string{"env:"}, lo.Map(sortedKeys(h.Env), func(k string, _ int) string { return fmt.Sprintf("  %s: %q", k, h.Env[k]) }))
+}
+
+func storeAndWorkers(h hostfiles.Found) []string {
+	kv := lo.Ternary(h.KV, []string{"", "kv: true   # a Redis-protocol store of the app's own, as WHISK_KV_URL"}, nil)
+	if len(h.Workers) == 0 {
+		return kv
+	}
+	return slices.Concat(kv, []string{"",
+		"# Workers run beside the web process, one copy each, and only in a Promoted app:",
+		"# production waits for an owner to promote it. database: direct gives a worker a",
+		"# session connection, for queues that LISTEN or take advisory locks.",
+		"workers:"},
+		lo.FlatMap(h.Workers, func(w hostfiles.Worker, _ int) []string {
+			return []string{"  - name: " + w.Name, fmt.Sprintf("    command: %q", w.Command), "    database: " + w.Database}
+		}))
+}
+
+var trailingExamples = []string{"",
+	"# Scheduled and event-driven functions, each with a declared graph.",
+	"# functions:",
+	"#   - name: nightly-summary",
+	`#     cron: "0 6 * * *"`,
+	"#     graph: workflows/nightly-summary.graph.yaml",
+	"#   - name: on-order",
+	"#     event: order.created",
+	"#     graph: workflows/on-order.graph.yaml",
+	"",
+	"# Inbound webhooks: the platform verifies the signature and delivers to the handler.",
+	"# webhooks:",
+	"#   - name: stripe",
+	"#     preset: stripe",
+	"#     secret: STRIPE_WEBHOOK_SECRET",
+	"#     handler: /hooks/stripe"}
 
 func comment(text, indent string) []string {
 	return wrap(strings.Fields(hostfiles.Clean(text)), "#", "# "+indent[1:])
@@ -206,31 +206,6 @@ var agentFiles = map[string]bool{"CLAUDE.md": true, "AGENTS.md": true, "GEMINI.m
 
 func Ignorable(name string) bool { return strings.HasPrefix(name, ".") || agentFiles[name] }
 
-func ListFiles(dir string) []string {
-	var out []string
-	_ = filepath.WalkDir(dir, func(p string, d os.DirEntry, err error) error {
-		if err != nil {
-			return nil
-		}
-		rel, _ := filepath.Rel(dir, p)
-		if rel == "." {
-			return nil
-		}
-		if d.IsDir() {
-			if stack.IsVendored(filepath.ToSlash(rel)+"/x") || strings.HasPrefix(d.Name(), ".") {
-				return filepath.SkipDir
-			}
-			if strings.Count(filepath.ToSlash(rel), "/") >= 1 {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-		out = append(out, filepath.ToSlash(rel))
-		return nil
-	})
-	return out
-}
-
 func kept[T any](xs []T, keep func(T) bool) []T {
 	return slices.Collect(func(yield func(T) bool) {
 		for _, x := range xs {
@@ -249,4 +224,24 @@ func entryNames(entries []os.DirEntry) []string {
 			}
 		}
 	})
+}
+
+type walk int
+
+const (
+	walkOn walk = iota
+	walkPrune
+	walkTake
+)
+
+func listStep(rel, name string, dir bool) walk {
+	switch {
+	case rel == ".":
+		return walkOn
+	case !dir:
+		return walkTake
+	case stack.IsVendored(rel+"/x") || strings.HasPrefix(name, ".") || strings.Count(rel, "/") >= 1:
+		return walkPrune
+	}
+	return walkOn
 }

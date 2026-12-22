@@ -2,7 +2,9 @@ package whisk
 
 import (
 	"fmt"
+	"strings"
 
+	"github.com/samber/lo"
 	"github.com/spf13/cobra"
 
 	"github.com/whisk-run/cli/internal/api"
@@ -16,11 +18,8 @@ func cdnPurgeText(app string, p api.CDNPurge) string {
 	case p.All:
 		return "Dropped everything the CDN held for " + app + ". The next visit to each page fetches it from the app."
 	}
-	out := fmt.Sprintf("Dropped %d address(es) from the CDN for %s:\n", len(p.Urls), app)
-	for _, u := range p.Urls {
-		out += "  " + u + "\n"
-	}
-	return out
+	lines := lo.Map(p.Urls, func(u string, _ int) string { return "  " + u + "\n" })
+	return fmt.Sprintf("Dropped %d address(es) from the CDN for %s:\n", len(p.Urls), app) + strings.Join(lines, "")
 }
 
 func cdnPurgeCommand(run func(*cobra.Command, []string) error) *cobra.Command {

@@ -246,7 +246,7 @@ def report():
 		"Dockerfile": "FROM python:3.13-slim\nUSER app\nCMD [\"sh\", \"-c\", \"exec uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-8080}\"]\n",
 	}
 	r := memRepo(py)
-	if got := entryFiles(r, startCommands(r)); len(got) != 1 || got[0].Path != "app/main.py" {
+	if got := entryFiles(r, r.parsed.start); len(got) != 1 || got[0].Path != "app/main.py" {
 		t.Fatalf("entry files = %v", got)
 	}
 	heavy := w103(r, Context{})
@@ -322,7 +322,7 @@ func TestEntryFiles(t *testing.T) {
 	for _, tc := range cases {
 		r := memRepo(tc.files)
 		var got []string
-		for _, f := range entryFiles(r, startCommands(r)) {
+		for _, f := range entryFiles(r, r.parsed.start) {
 			got = append(got, f.Path)
 		}
 		if strings.Join(got, ",") != tc.want {
@@ -338,7 +338,7 @@ func TestStartCommandsFollowScripts(t *testing.T) {
 		"package.json": "{\"scripts\": {\n\"start\": \"npm run serve\",\n\"serve\": \"npm run start\",\n\"build\": \"tsx build.ts\"\n}}\n",
 	})
 	var got []string
-	for _, c := range startCommands(r) {
+	for _, c := range r.parsed.start {
 		got = append(got, c.File+":"+strconv.Itoa(c.Line))
 	}
 	if want := "Dockerfile:4,entry.sh:2,Dockerfile:5,package.json:2,package.json:3"; strings.Join(got, ",") != want {

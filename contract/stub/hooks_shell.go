@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/whisk-run/contract/manifest"
+	"github.com/whisk-run/contract/run"
 	"github.com/whisk-run/contract/run/runhttp"
 	"github.com/whisk-run/contract/webhook"
 )
@@ -18,46 +19,46 @@ import (
 func (h *hooks) receive(w http.ResponseWriter, r *http.Request, rest string) {
 	s := h.stub
 	parts := strings.Split(rest, "/")
-	named := hookNamesApp(parts, s.orgID, s.appID)
-	if !named {
-		writeError(w, r, 404, hookAppUnknownBody())
-		return
-	}
-	src, found := s.manifest.WebhookByName(parts[2])
-	if !found {
-		writeError(w, r, 404, hookSourceUnknownBody(parts[2], s.manifest.Name))
+	src, missing := hookTarget(parts, s.orgID, s.appID, s.manifest)
+	if missing != nil {
+		writeError(w, r, 404, *missing)
 		return
 	}
 	step, text := hookStep(src, r.Method, r.URL.Query(), parts[3:], s.urlTokens[src.Name])
 	switch step {
-	case stepRefused:
-		writeError(w, r, 401, handshakeRefusedBody(src.Name))
-		return
+	case stepDeliver:
+		h.accept(w, r, src, parts[3:])
 	case stepEcho:
-		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-		w.Header().Set("X-Content-Type-Options", "nosniff")
-		w.WriteHeader(http.StatusOK)
-		_, _ = io.WriteString(w, text)
-		return
-	case stepNotPost:
-		writeError(w, r, 405, hookNotPostBody())
-		return
+		echoHandshake(w, text)
+	default:
+		status, body := hookRefusal(step, src.Name)
+		writeError(w, r, status, body)
 	}
+}
+
+func echoHandshake(w http.ResponseWriter, text string) {
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.WriteHeader(http.StatusOK)
+	_, _ = io.WriteString(w, text)
+}
+
+func (h *hooks) accept(w http.ResponseWriter, r *http.Request, src manifest.Webhook, tokenParts []string) {
+	s := h.stub
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 5<<20))
 	if err != nil {
 		writeError(w, r, 413, hookTooLargeBody())
 		return
 	}
-	verdict := verifyHook(src, parts[3:], s.urlTokens[src.Name], s.secrets[src.Secret],
+	verdict := verifyHook(src, tokenParts, s.urlTokens[src.Name], s.secrets[src.Secret],
 		webhook.Request{Method: r.Method, URL: s.apiURL + r.URL.RequestURI(), Header: r.Header, Body: body}, time.Now())
 	evt := newHookEvent(newULID(), src.Name, time.Now().UTC(), r.Header, body, verdict)
 	s.store.putEvent(&evt)
+	s.logf("%s", receivedLine(evt, src.Handler))
 	if !verdict.Verified {
-		s.logf("webhook %s: stored %s unverified (%s)", src.Name, evt.ID, verdict.Reason)
 		writeError(w, r, 401, hookUnverifiedBody(src.Name, verdict.Reason, evt.ID))
 		return
 	}
-	s.logf("webhook %s: stored %s verified; delivering to %s", src.Name, evt.ID, src.Handler)
 	h.deliverLater(r.Context(), evt.ID)
 	writeJSON(w, 200, map[string]any{"id": evt.ID, "verified": true})
 }
@@ -163,4 +164,11 @@ func (s *store) recordAttempt(id string, status int, delivery string) {
 	}
 	next := attempted(*current, status, delivery)
 	s.events[id] = &next
+}
+
+func (h *hooks) deliverLater(ctx context.Context, id string) {
+	run.Detach(ctx, "webhook delivery", deliveryTimeout, func(ctx context.Context) error {
+		h.deliver(ctx, id)
+		return nil
+	})
 }

@@ -1,7 +1,6 @@
 package egress
 
 import (
-	"context"
 	"errors"
 	"net"
 	"net/http"
@@ -10,7 +9,7 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/whisk-run/contract/run/runhttp"
+	"github.com/whisk-run/contract/over"
 )
 
 type Policy struct {
@@ -57,58 +56,6 @@ func (p Policy) Dialer() *net.Dialer {
 	return &net.Dialer{Timeout: 5 * time.Second, KeepAlive: 30 * time.Second, Control: p.control}
 }
 
-func (p Policy) Transport(responseHeader time.Duration) *http.Transport {
-	return &http.Transport{
-		Proxy:                 nil,
-		DialContext:           p.DialContext,
-		ForceAttemptHTTP2:     true,
-		TLSHandshakeTimeout:   5 * time.Second,
-		ResponseHeaderTimeout: responseHeader,
-		MaxIdleConns:          16,
-		MaxIdleConnsPerHost:   4,
-		IdleConnTimeout:       30 * time.Second,
-		ExpectContinueTimeout: time.Second,
-	}
-}
-
-func (p Policy) Client(timeout time.Duration) *http.Client {
-	c := runhttp.ClientWith(timeout, p.Transport(timeout))
-	c.CheckRedirect = NoRedirects
-	return c
-}
-
-func Resolve(ctx context.Context, r *net.Resolver, entries ...string) ([]netip.AddrPort, error) {
-	var out []netip.AddrPort
-	var errs []error
-	for _, e := range entries {
-		host, port, err := net.SplitHostPort(e)
-		if err != nil {
-			errs = append(errs, err)
-			continue
-		}
-		pn, err := strconv.ParseUint(port, 10, 16)
-		if err != nil || pn == 0 {
-			errs = append(errs, errors.New("egress: "+e+" has no port"))
-			continue
-		}
-		if a, err := netip.ParseAddr(host); err == nil {
-			out = append(out, netip.AddrPortFrom(a.Unmap(), uint16(pn)))
-			continue
-		}
-		addrs, err := r.LookupNetIP(ctx, "ip", host)
-		if err != nil {
-			errs = append(errs, err)
-			continue
-		}
-		for _, a := range addrs {
-			out = append(out, netip.AddrPortFrom(a.Unmap(), uint16(pn)))
-		}
-	}
-	return out, errors.Join(errs...)
-}
-
-func Client(timeout time.Duration) *http.Client { return Policy{}.Client(timeout) }
-
 func NoRedirects(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 
 var notPublic = prefixes(
@@ -121,24 +68,32 @@ var notPublic = prefixes(
 
 var globalUnicast = netip.MustParsePrefix("2000::/3")
 
-func prefixes(ss ...string) []netip.Prefix {
-	out := make([]netip.Prefix, len(ss))
-	for i, s := range ss {
-		out[i] = netip.MustParsePrefix(s)
+func splitEntry(entry string) (string, uint16, error) {
+	host, port, err := net.SplitHostPort(entry)
+	if err != nil {
+		return "", 0, err
 	}
-	return out
+	pn, err := strconv.ParseUint(port, 10, 16)
+	if err != nil || pn == 0 {
+		return "", 0, errors.New("egress: " + entry + " has no port")
+	}
+	return host, uint16(pn), nil
+}
+
+func prefixes(ss ...string) []netip.Prefix {
+	return over.Map(ss, netip.MustParsePrefix)
 }
 
 func Public(a netip.Addr) bool {
 	if !a.IsValid() || a.Zone() != "" {
 		return false
 	}
-	a = a.Unmap()
-	if a.Is6() && !globalUnicast.Contains(a) {
+	unmapped := a.Unmap()
+	if unmapped.Is6() && !globalUnicast.Contains(unmapped) {
 		return false
 	}
 	for _, p := range notPublic {
-		if p.Contains(a) {
+		if p.Contains(unmapped) {
 			return false
 		}
 	}

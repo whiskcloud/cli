@@ -16,6 +16,7 @@ import (
 	"github.com/whisk-run/cli/internal/api"
 	"github.com/whisk-run/cli/internal/config"
 	"github.com/whisk-run/cli/internal/safefile"
+	"github.com/whisk-run/cli/scaffold"
 )
 
 func renameCmd(s *session) *cobra.Command {
@@ -87,4 +88,8 @@ func (s *session) rebind(renamed bool, org, oldSlug, id, slug string) (bool, boo
 		return true, false, nil
 	}
 	return true, true, safefile.Write(s.env.Dir, manifestPath, out, 0o644)
+}
+
+func renameManifest(src []byte, slug, next string) ([]byte, bool) {
+	return renamedManifest(src, slug, scaffold.ManifestName(next))
 }

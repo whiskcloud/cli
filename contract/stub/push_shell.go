@@ -16,11 +16,7 @@ import (
 
 func newPushStore() *pushStore {
 	k, err := ecdh.P256().GenerateKey(rand.Reader)
-	key := ""
-	if err == nil {
-		key = base64.RawURLEncoding.EncodeToString(k.PublicKey().Bytes())
-	}
-	return &pushStore{key: key, devices: []keptDevice{}}
+	return &pushStore{key: publicKey(k, err), devices: []keptDevice{}}
 }
 
 func (a *api) push(w http.ResponseWriter, r *http.Request, rest string) {
@@ -32,20 +28,34 @@ func (a *api) push(w http.ResponseWriter, r *http.Request, rest string) {
 	ps := a.stub.push
 	action, arg := pushAction(rest, r.Method)
 	switch action {
+	case "add", "list", "remove":
+		ps.devicesRoute(w, r, action)
+	case "send", "sent", "status":
+		ps.sendsRoute(w, r, action, arg)
+	default:
+		writeError(w, r, 404, pushUnknownRouteBody())
+	}
+}
+
+func (ps *pushStore) devicesRoute(w http.ResponseWriter, r *http.Request, action string) {
+	switch action {
 	case "add":
 		ps.addDevice(w, r)
 	case "list":
 		writeJSON(w, 200, apitypes.List[apitypes.PushDevice]{Items: ps.list(r.URL.Query().Get("user"))})
-	case "remove":
+	default:
 		ps.removeDevices(w, r)
+	}
+}
+
+func (ps *pushStore) sendsRoute(w http.ResponseWriter, r *http.Request, action, id string) {
+	switch action {
 	case "send":
 		ps.send(w, r)
 	case "sent":
 		writeJSON(w, 200, map[string]any{"notifications": ps.sent()})
-	case "status":
-		ps.status(w, r, arg)
 	default:
-		writeError(w, r, 404, pushUnknownRouteBody())
+		ps.status(w, r, id)
 	}
 }
 
@@ -86,9 +96,9 @@ func (ps *pushStore) list(user string) []apitypes.PushDevice {
 
 func (ps *pushStore) removeDevices(w http.ResponseWriter, r *http.Request) {
 	user, endpoint := r.URL.Query().Get("user"), r.URL.Query().Get("endpoint")
-	named := user != "" || endpoint != ""
-	if !named {
-		writeError(w, r, 400, removeTargetBody())
+	unnamed := removeProblem(user, endpoint)
+	if unnamed != nil {
+		writeError(w, r, 400, *unnamed)
 		return
 	}
 	ps.mu.Lock()
@@ -133,4 +143,26 @@ func (ps *pushStore) status(w http.ResponseWriter, r *http.Request, id string) {
 		return
 	}
 	writeJSON(w, 200, answer)
+}
+
+func (e *edge) servePush(w http.ResponseWriter, r *http.Request) {
+	path := r.URL.Path
+	keyed := asksForKey(path)
+	if keyed {
+		writeJSON(w, 200, map[string]string{"key": e.stub.push.key})
+		return
+	}
+	file := pushFileAt(path, e.stub.manifest)
+	for _, kv := range file.headers {
+		w.Header().Set(kv[0], kv[1])
+	}
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(file.body)
+}
+
+func publicKey(k *ecdh.PrivateKey, err error) string {
+	if err != nil {
+		return ""
+	}
+	return base64.RawURLEncoding.EncodeToString(k.PublicKey().Bytes())
 }

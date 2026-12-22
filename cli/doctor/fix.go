@@ -4,13 +4,13 @@ import (
 	"fmt"
 	"path/filepath"
 	"regexp"
-	"sort"
+	"slices"
 	"strings"
 
-	"gopkg.in/yaml.v3"
+	"github.com/samber/lo"
 
-	"github.com/whisk-run/cli/internal/safefile"
 	"github.com/whisk-run/cli/scaffold"
+	"github.com/whisk-run/contract/manifest"
 )
 
 type Edit struct {
@@ -19,65 +19,71 @@ type Edit struct {
 	Note    string
 }
 
-func planFixes(r Repo, findings []Finding) (edits []Edit, notes []string) {
-	manifestSrc := r.ManifestSrc
-	manifestChanged := false
-	for _, f := range findings {
-		switch f.Rule {
-		case "W011":
-			switch {
-			case localDevFile(f.File):
-				if r.IsGit {
-					notes = appendNew(notes, []string{"run: git rm -r --cached .whisk/dev"})
-				}
-			case strings.HasPrefix(filepath.Base(f.File), ".env"):
-				notes = append(notes, "run: git rm --cached "+f.File)
-			}
-		case "W051":
-			name := firstWord(f.Message)
-			if name == "" || manifestSrc == nil {
-				continue
-			}
-			next, err := manifestAddSecret(manifestSrc, name)
-			if err == nil && string(next) != string(manifestSrc) {
-				manifestSrc, manifestChanged = next, true
-				notes = append(notes, "whisk.yaml: added "+name+" to secrets")
-			}
-		case "W052":
-			entry := publicEntry(f.Message)
-			if entry == "" || manifestSrc == nil || strings.ContainsAny(entry, "*") {
-				continue
-			}
-			next, err := manifestRemovePublic(manifestSrc, []string{entry})
-			if err == nil && string(next) != string(manifestSrc) {
-				manifestSrc, manifestChanged = next, true
-				notes = append(notes, "whisk.yaml: removed "+entry+" from routes.public")
-			}
-		case "W022":
-			if found, _ := routeFound(r, "/health", "GET"); found && r.Manifest.Health.Path != "/health" && manifestSrc != nil {
-				next, err := manifestSetHealthPath(manifestSrc, "/health")
-				if err == nil {
-					manifestSrc, manifestChanged = next, true
-					notes = append(notes, "whisk.yaml: health.path set to /health, the route that exists in code")
-				}
-			}
-		case "W040":
-			if e, ok := scaffoldGraph(r, f); ok {
-				edits = append(edits, e)
-				notes = append(notes, e.Note)
-			}
+type fixPlan struct {
+	manifest []byte
+	changed  bool
+	edits    []Edit
+	notes    []string
+}
+
+func untrack(r Repo, p fixPlan, f Finding) fixPlan {
+	switch {
+	case localDevFile(f.File):
+		if !r.IsGit {
+			return p
 		}
+		return fixPlan{manifest: p.manifest, changed: p.changed, edits: p.edits, notes: appendNew(p.notes, []string{"run: git rm -r --cached .whisk/dev"})}
+	case strings.HasPrefix(filepath.Base(f.File), ".env"):
+		return p.noting("run: git rm --cached " + f.File)
 	}
-	if hasRule(findings, "W011") {
-		if e, ok := gitignoreEdit(r); ok {
-			edits = append(edits, e)
-			notes = append(notes, e.Note)
-		}
+	return p
+}
+
+func (p fixPlan) takes(name string) bool { return name != "" && p.manifest != nil }
+
+func (p fixPlan) drops(entry string) bool { return p.takes(entry) && !strings.ContainsAny(entry, "*") }
+
+func (p fixPlan) changedBy(next []byte, err error, note string) fixPlan {
+	if err != nil || string(next) == string(p.manifest) {
+		return p
 	}
-	if manifestChanged {
-		edits = append(edits, Edit{Path: manifestFile, Content: manifestSrc, Note: "whisk.yaml rewritten"})
+	return p.rewriting(next, note)
+}
+
+func wantsHealthPath(r Repo, p fixPlan) bool {
+	found, _ := routeFound(r, "/health", "GET")
+	return found && r.Manifest.Health.Path != "/health" && p.manifest != nil
+}
+
+func (p fixPlan) noting(note string) fixPlan {
+	return fixPlan{manifest: p.manifest, changed: p.changed, edits: p.edits, notes: slices.Concat(p.notes, []string{note})}
+}
+
+func (p fixPlan) rewriting(manifest []byte, note string) fixPlan {
+	return fixPlan{manifest: manifest, changed: true, edits: p.edits, notes: slices.Concat(p.notes, []string{note})}
+}
+
+func (p fixPlan) editing(e Edit) fixPlan {
+	return fixPlan{manifest: p.manifest, changed: p.changed, edits: slices.Concat(p.edits, []Edit{e}), notes: slices.Concat(p.notes, []string{e.Note})}
+}
+
+func finished(r Repo, findings []Finding, p fixPlan) ([]Edit, []string) {
+	ignored := withGitignore(r, findings, p)
+	if !ignored.changed {
+		return ignored.edits, ignored.notes
 	}
-	return edits, notes
+	return slices.Concat(ignored.edits, []Edit{{Path: manifestFile, Content: ignored.manifest, Note: "whisk.yaml rewritten"}}), ignored.notes
+}
+
+func withGitignore(r Repo, findings []Finding, p fixPlan) fixPlan {
+	if !hasRule(findings, "W011") {
+		return p
+	}
+	e, ok := gitignoreEdit(r)
+	if !ok {
+		return p
+	}
+	return p.editing(e)
 }
 
 func hasRule(findings []Finding, id string) bool {
@@ -109,108 +115,72 @@ func publicEntry(msg string) string {
 
 func gitignoreEdit(r Repo) (Edit, bool) {
 	existing := string(r.Read(".gitignore"))
-	lines := strings.Split(existing, "\n")
-	have := map[string]bool{}
-	for _, l := range lines {
-		have[strings.TrimSpace(l)] = true
-	}
-	var add []string
-	for _, want := range scaffold.GitignoreLines {
-		if !have[want] {
-			add = append(add, want)
-		}
-	}
+	have := lo.Keyify(lo.Map(strings.Split(existing, "\n"), func(l string, _ int) string { return strings.TrimSpace(l) }))
+	add := lo.Filter(scaffold.GitignoreLines, func(want string, _ int) bool {
+		_, ok := have[want]
+		return !ok
+	})
 	if len(add) == 0 {
 		return Edit{}, false
 	}
-	out := existing
-	if out != "" && !strings.HasSuffix(out, "\n") {
-		out += "\n"
+	return Edit{Path: ".gitignore", Content: []byte(endingInNewline(existing) + strings.Join(add, "\n") + "\n"), Note: ".gitignore: added " + strings.Join(add, ", ")}, true
+}
+
+func endingInNewline(s string) string {
+	if s != "" && !strings.HasSuffix(s, "\n") {
+		return s + "\n"
 	}
-	out += strings.Join(add, "\n") + "\n"
-	return Edit{Path: ".gitignore", Content: []byte(out), Note: ".gitignore: added " + strings.Join(add, ", ")}, true
+	return s
 }
 
 var reGraphMissing = regexp.MustCompile(`^Function (\S+) names graph (\S+), which does not exist\.$`)
 
-func scaffoldGraph(r Repo, f Finding) (Edit, bool) {
-	var name, file string
+type graphStep struct {
+	ID    string `yaml:"id"`
+	Label string `yaml:"label,omitempty"`
+	Next  string `yaml:"next,omitempty"`
+}
+
+type graphDoc struct {
+	Steps []graphStep `yaml:"steps"`
+}
+
+func scaffoldSteps(r Repo, name, file string) []string {
+	if name == "" || file == "" {
+		return nil
+	}
+	return stepsForFunction(r, name)
+}
+
+func graphEdit(name, file string, steps []string, out []byte) Edit {
+	header := fmt.Sprintf("# Declared graph for %s, scaffolded by whisk doctor --fix from the step names in code.\n# Add labels, decisions (id ending in ?) and branches as the function grows.\n", name)
+	return Edit{Path: file, Content: []byte(header + string(out)), Note: file + ": scaffolded from " + strings.Join(steps, ", ")}
+}
+
+func missingGraph(r Repo, f Finding) (name, file string) {
 	switch m := reGraphMissing.FindStringSubmatch(f.Message); {
 	case m != nil:
-		name, file = m[1], m[2]
+		return m[1], m[2]
 	case strings.Contains(f.Message, "the file is empty") && f.File != "":
-		file = f.File
-		for _, fn := range r.Manifest.Functions {
-			if fn.Graph == file {
-				name = fn.Name
-			}
-		}
+		fn, _, _ := lo.FindLastIndexOf(r.Manifest.Functions, func(fn manifest.Function) bool { return fn.Graph == f.File })
+		return fn.Name, f.File
 	}
-	if name == "" || file == "" {
-		return Edit{}, false
-	}
-	steps := stepsForFunction(r, name)
-	if len(steps) == 0 {
-		return Edit{}, false
-	}
-	type step struct {
-		ID    string `yaml:"id"`
-		Label string `yaml:"label,omitempty"`
-		Next  string `yaml:"next,omitempty"`
-	}
-	var doc struct {
-		Steps []step `yaml:"steps"`
-	}
-	for i, s := range steps {
-		st := step{ID: s}
+	return "", ""
+}
+
+func chained(steps []string) graphDoc {
+	return graphDoc{Steps: lo.Map(steps, func(id string, i int) graphStep {
 		if i+1 < len(steps) {
-			st.Next = steps[i+1]
+			return graphStep{ID: id, Next: steps[i+1]}
 		}
-		doc.Steps = append(doc.Steps, st)
-	}
-	out, err := yaml.Marshal(doc)
-	if err != nil {
-		return Edit{}, false
-	}
-	header := fmt.Sprintf("# Declared graph for %s, scaffolded by whisk doctor --fix from the step names in code.\n# Add labels, decisions (id ending in ?) and branches as the function grows.\n", name)
-	return Edit{Path: file, Content: append([]byte(header), out...), Note: file + ": scaffolded from " + strings.Join(steps, ", ")}, true
+		return graphStep{ID: id}
+	})}
 }
 
 func stepsForFunction(r Repo, name string) []string {
 	needle := regexp.MustCompile(`["'` + "`" + `]` + regexp.QuoteMeta(name) + `["'` + "`" + `]`)
-	var files []File
-	for _, f := range r.AllCode() {
-		if needle.Match(f.Content) {
-			files = append(files, f)
-		}
-	}
-	if len(files) == 0 {
-		return nil
-	}
-	seen := map[string]bool{}
-	var out []string
-	for _, f := range files {
-		for _, h := range stepCalls(f) {
-			if !seen[h.Name] {
-				seen[h.Name] = true
-				out = append(out, h.Name)
-			}
-		}
-	}
-	return out
-}
-
-func applyEdits(dir string, edits []Edit) error {
-	sort.SliceStable(edits, func(i, j int) bool { return edits[i].Path < edits[j].Path })
-	for _, e := range edits {
-		if _, err := safefile.Inside(dir, e.Path); err != nil {
-			return err
-		}
-	}
-	for _, e := range edits {
-		if err := safefile.Write(dir, e.Path, e.Content, 0o644); err != nil {
-			return err
-		}
-	}
-	return nil
+	naming := lo.Filter(r.AllCode(), func(f File, _ int) bool { return needle.Match(f.Content) })
+	return lo.Uniq(lo.FlatMap(naming, func(f File, _ int) []string {
+		return lo.Map(stepCalls(f), func(h hit, _ int) string { return h.Name })
+	}))
 }

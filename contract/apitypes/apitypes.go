@@ -401,9 +401,9 @@ type Manifest struct {
 }
 
 func NewValidation() Validation {
-	var v Validation
-	v.Limits.RepoBytes = 1 << 50
-	return v
+	return Validation{Limits: struct {
+		RepoBytes int64 `json:"repo_bytes"`
+	}{RepoBytes: 1 << 50}}
 }
 
 type Validation struct {

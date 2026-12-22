@@ -39,7 +39,7 @@ func TestDeployedCrons(t *testing.T) {
 
 func TestCronRows(t *testing.T) {
 	next := time.Date(2026, 10, 10, 19, 0, 0, 0, time.UTC)
-	rows := cronRows([]cronEntry{
+	rows := cronRows(time.Local, []cronEntry{
 		{Name: "reminders", Cron: "0 8 * * *", TZ: "Pacific/Auckland", Next: []string{next.Format(time.RFC3339)}},
 		{Name: "demo-reset", Cron: "0 * * * *", TZ: "UTC", RunsAs: "7 * * * *", Next: []string{}},
 		{Name: "same", Cron: "0 * * * *", TZ: "UTC", RunsAs: "0 * * * *", Next: []string{}},

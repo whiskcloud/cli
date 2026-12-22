@@ -26,7 +26,7 @@ func TestAuditQueryOf(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			since, err := parseSince(c.o.Since, now)
+			since, err := parseSince(time.Local, c.o.Since, now)
 			q, e := auditQueryOf(c.o, since, err)
 			if c.ok != (e == nil) || e != nil && e.Code != "INVALID_REQUEST" {
 				t.Fatalf("auditQueryOf = %+v, %+v", q, e)
@@ -36,7 +36,7 @@ func TestAuditQueryOf(t *testing.T) {
 			}
 		})
 	}
-	since, err := parseSince("2026-11-19T00:00:00Z", now)
+	since, err := parseSince(time.Local, "2026-11-19T00:00:00Z", now)
 	q, _ := auditQueryOf(auditOptions{Actor: "u1", Action: "deploy.created", Cursor: "c1", Limit: 5, Since: "2026-11-19T00:00:00Z"}, since, err)
 	if q.Actor != "u1" || q.Action != "deploy.created" || q.Cursor != "c1" {
 		t.Errorf("filters dropped: %+v", q)

@@ -1,6 +1,10 @@
 package status
 
-import "slices"
+import (
+	"slices"
+
+	"github.com/whisk-run/contract/over"
+)
 
 //whisk:enum
 type Deploy string
@@ -77,7 +81,7 @@ func (d Deploy) Running() bool {
 func (d Deploy) Abandoned() bool { return d == DeployCancelled || d == DeploySuperseded }
 
 func Filter(keep func(Deploy) bool) []Deploy {
-	return slices.DeleteFunc(Deploys(), func(d Deploy) bool { return !keep(d) })
+	return over.Keep(Deploys(), keep)
 }
 
 var deployMoves = map[Deploy][]Deploy{

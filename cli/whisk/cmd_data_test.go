@@ -166,7 +166,8 @@ func TestRestoreText(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			got, err := restoreTo(c.atFlag, c.before, at)
+			parsed, parseErr := parseSince(time.Local, c.atFlag, at)
+			got, err := restoreTo(c.atFlag, c.before, parsed, parseErr)
 			var e *output.Error
 			if c.wantErr != (err != nil) || err != nil && (!errors.As(err, &e) || e.Code != "INVALID_REQUEST") || !got.Equal(c.want) {
 				t.Errorf("restoreTo = %v, %v", got, err)
@@ -197,7 +198,7 @@ func TestRestoreText(t *testing.T) {
 	for _, c := range lines {
 		t.Run(c.name, func(t *testing.T) {
 			var b strings.Builder
-			printRestore(&b, c.r)
+			b.WriteString(restoreText(c.r) + "\n")
 			if restoreSource(c.r) != c.src || b.String() != c.text {
 				t.Errorf("source %q, text %q", restoreSource(c.r), b.String())
 			}

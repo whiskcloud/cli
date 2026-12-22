@@ -32,6 +32,14 @@ type gitFacts struct {
 }
 
 func Load(ctx context.Context, dir string) (Repo, error) {
+	r, err := read(ctx, dir)
+	if err != nil {
+		return r, err
+	}
+	return Derive(r), nil
+}
+
+func read(ctx context.Context, dir string) (Repo, error) {
 	abs, err := filepath.Abs(dir)
 	if err != nil {
 		return Repo{}, err
@@ -46,25 +54,29 @@ func Load(ctx context.Context, dir string) (Repo, error) {
 	}
 	b, bound, bindErr := config.LoadBinding(abs)
 	facts := readGit(ctx, abs, useGit)
-	return Derive(Repo{
+	return Repo{
 		Dir: abs, IsGit: isGit, GitOK: gitOK, Files: readFiles(abs, l),
 		Binding:     lo.Ternary(bindErr == nil && bound, &b, nil),
 		WhiskRemote: facts.Remote, Fork: facts.Fork, ForkErr: facts.ForkErr, Packed: facts.Packed,
-	}), nil
+	}, nil
 }
 
 func Derive(r Repo) Repo {
+	return withSecrets(withParsed(derive(r)))
+}
+
+func derive(r Repo) Repo {
 	files := sortedFiles(r.Files)
 	src := contentOf(files, "whisk.yaml")
 	m, mErr, node := parseManifest(src)
-	out := Repo{
+	derived := Repo{
 		Dir: r.Dir, Files: files, IsGit: r.IsGit, GitOK: r.GitOK,
 		Stack:       stack.Detect(pathsOf(files), func(p string) []byte { return contentOf(files, p) }),
 		ManifestSrc: src, ManifestNode: node, Manifest: m, ManifestErr: mErr, HasManifest: src != nil,
 		Binding: r.Binding, WhiskRemote: r.WhiskRemote, Fork: r.Fork, ForkErr: r.ForkErr, Packed: r.Packed,
 	}
-	out.Undeployed = undeployedFolders(out)
-	return out
+	built := derived.with(nil, parsedRepo{dockerfile: readBuild(derived)}, secretScan{})
+	return built.with(undeployedFolders(built), built.parsed, secretScan{})
 }
 
 func parseManifest(src []byte) (manifest.Manifest, error, *yaml.Node) {

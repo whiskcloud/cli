@@ -104,8 +104,7 @@ func (s *session) open(args []string, noBrowser bool) error {
 		return err
 	}
 	url := openURL(target, appURL, appPage(s.dashboard(), org, app, page))
-	launch := !noBrowser && s.env.IsTerminal
-	if launch {
+	if !noBrowser && s.env.IsTerminal {
 		openBrowser(url)
 	}
 	s.printer.Result(map[string]any{"org": org, "app": app, "target": target, "url": url}, func(w io.Writer) {

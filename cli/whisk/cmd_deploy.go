@@ -1,12 +1,9 @@
 package whisk
 
 import (
-	"context"
 	"errors"
 	"fmt"
-	"io"
 	"net/url"
-	"os"
 	"runtime"
 	"slices"
 	"strings"
@@ -20,8 +17,8 @@ import (
 	"github.com/whisk-run/cli/internal/gitcmd"
 	"github.com/whisk-run/cli/internal/output"
 	"github.com/whisk-run/contract/apitypes"
-	"github.com/whisk-run/contract/endpoints"
 	werrors "github.com/whisk-run/contract/errors"
+	"github.com/whisk-run/contract/manifest"
 	"github.com/whisk-run/contract/note"
 	"github.com/whisk-run/contract/status"
 )
@@ -67,164 +64,33 @@ func deployRunner(opts deployOptions) func(*session, deployOptions) error {
 	return runFirstDeploy
 }
 
-func runDeployBuild(s *session, opts deployOptions) error {
-	client, org, app, err := s.appClient()
-	if err != nil {
-		return err
-	}
-	d, err := api.Send(s.ctx, client, endpoints.CreateDeploy, api.CreateDeployRequest{Environment: opts.Env, BuildID: opts.Build}, org, app)
-	if err != nil {
-		return wrap(err)
-	}
-	s.printer.Progress("Deploying build %s (%s) as deploy %s.", opts.Build, short(d.CommitSHA), d.ID)
-	if opts.NoWait {
-		s.printer.Result(map[string]any{"deploy_id": d.ID, "status": d.Status, "commit_sha": d.CommitSHA, "environment": d.Environment}, func(w io.Writer) {
-			fmt.Fprintf(w, "Deploy %s queued. Follow it with: whisk deploys info %s\n", d.ID, d.ID)
-		})
-		return nil
-	}
-	return s.waitForDeploy(client, org, app, d)
-}
-
-func runDeploy(s *session, opts deployOptions) error {
-	org, app, err := s.target()
-	if err != nil {
-		return err
-	}
-	client, cred, err := s.client()
-	if err != nil {
-		return err
-	}
-	if !opts.Force {
-		if err := s.doctorGate(org, app, client); err != nil {
-			return err
-		}
-	}
-	a, err := api.Call(s.ctx, client, endpoints.GetApp, org, app)
-	if err != nil {
-		return wrap(err)
-	}
-	if a.GitURL == "" {
-		return output.New("PLATFORM_UNAVAILABLE", fmt.Sprintf("The platform returned no repository URL for %s/%s.", org, app), "The app's repository is not ready yet; retry in a moment. whisk apps info shows git_url once it exists.", nil)
-	}
-	if err := s.checkBoundRemote(org, app, a.GitURL); err != nil {
-		return err
-	}
-	repo, err := s.prepareRepo(opts)
-	if err != nil {
-		return err
-	}
-	plan, err := planPush(opts.Env, opts.Branch, repo.Branch)
-	if err != nil {
-		return err
-	}
-	sha := repo.SHA
-	if plan.Src != "HEAD" && plan.Src != repo.Branch {
-		res, err := s.gitRun(nil, "rev-parse", "--verify", "--quiet", "refs/heads/"+plan.Src)
-		if err != nil {
-			return err
-		}
-		if !res.OK() {
-			return output.New("INVALID_REQUEST", fmt.Sprintf("There is no local branch named %s.", plan.Src), "Pass --branch with a branch that exists (git branch lists them).", map[string]any{"branch": plan.Src})
-		}
-		sha = res.Out()
-	}
-	if err := s.ensureRemote(a.GitURL); err != nil {
-		return err
-	}
-	s.setupGitHelper(a.GitURL)
-	s.printer.Progress("Pushing %s (%s) to %s/%s as %s.", plan.Src, short(sha), org, app, plan.Environment)
-	if note := previewNote(plan.Environment); note != "" {
-		s.printer.Progress("%s", note)
-	}
-	secret, err := s.gitSecret(client, cred)
-	if err != nil {
-		return err
-	}
-	sb, outcome, err := s.push(secret, plan, a.GitURL)
-	if refused := isBehind(err); refused != nil {
-		if sha, err = s.catchUp(secret, a.GitURL, plan, repo.Branch, refused); err != nil {
-			return err
-		}
-		if !opts.Force {
-			if err := s.doctorGate(org, app, client); err != nil {
-				return err
-			}
-		}
-		s.printer.Progress("Pushing %s (%s) to %s/%s as %s.", plan.Src, short(sha), org, app, plan.Environment)
-		sb, outcome, err = s.push(secret, plan, a.GitURL)
-	}
-	if err != nil {
-		return s.pushFailed(client, org, app, plan.Environment, err)
-	}
-	var d api.Deploy
-	if strings.HasPrefix(plan.Environment, "preview:") {
-		started, err := api.Send(s.ctx, client, endpoints.StartPreview, apitypes.StartPreviewRequest{Branch: plan.Dst}, org, app)
-		if err != nil {
-			return wrap(err)
-		}
-		d = started.Deploy
-	} else if d, err = s.locateDeploy(client, org, app, sb, outcome, sha, plan.Environment); err != nil {
-		return err
-	}
-	if opts.NoWait {
-		result := map[string]any{"deploy_id": d.ID, "status": d.Status, "commit_sha": sha, "branch": plan.Src, "environment": plan.Environment}
-		note := previewNote(plan.Environment)
-		if note != "" {
-			result["note"] = note
-		}
-		if s.caughtUp != nil {
-			result["caught_up"] = s.caughtUp
-		}
-		s.printer.Result(result, func(w io.Writer) {
-			fmt.Fprintf(w, "Deploy %s queued for %s (%s). Follow it with: whisk deploys info %s\n", d.ID, plan.Environment, short(sha), d.ID)
-			if note != "" {
-				fmt.Fprintln(w, note)
-			}
-		})
-		return nil
-	}
-	return s.waitForDeploy(client, org, app, d)
-}
-
 func observeLine(findings []doctor.Finding) string {
-	var missing []string
-	for _, f := range findings {
-		switch f.Rule {
-		case "W140":
-			missing = append(missing, "errors")
-		case "W141":
-			missing = append(missing, "traces")
-		}
-	}
+	missing := lo.FilterMap(findings, func(f doctor.Finding, _ int) (string, bool) {
+		what := unsentBy(f.Rule)
+		return what, what != ""
+	})
 	if len(missing) == 0 {
 		return ""
 	}
 	return fmt.Sprintf("Not set up: %s. The app does not send them yet; SKILL.md §3 \"Errors and traces\" shows how for this stack.", strings.Join(missing, " and "))
 }
 
-func staffLine(findings []doctor.Finding) string {
-	var where []string
-	for _, f := range findings {
-		if f.Rule == "W180" {
-			where = append(where, f.File)
-		}
+func unsentBy(rule string) string {
+	switch rule {
+	case "W140":
+		return "errors"
+	case "W141":
+		return "traces"
 	}
+	return ""
+}
+
+func staffLine(findings []doctor.Finding) string {
+	where := lo.FilterMap(findings, func(f doctor.Finding, _ int) (string, bool) { return f.File, f.Rule == "W180" })
 	if len(where) == 0 {
 		return ""
 	}
 	return fmt.Sprintf("Open to signed-in customers: routes named for staff in %s never check who the caller is (W180). whisk doctor says how to close them.", strings.Join(where, ", "))
-}
-
-func (s *session) gitRun(env []string, args ...string) (gitcmd.Result, error) {
-	res, err := s.git.Run(s.ctx, s.env.Dir, env, args...)
-	if errors.Is(err, gitcmd.ErrNotInstalled) {
-		return res, output.New("INVALID_REQUEST", "git is not installed or not on PATH.", "Install git (https://git-scm.com) and run whisk deploy again.", nil)
-	}
-	if err != nil {
-		return res, fmt.Errorf("git %s: %v", strings.Join(args, " "), err)
-	}
-	return res, nil
 }
 
 func (s *session) goos() string {
@@ -234,18 +100,8 @@ func (s *session) goos() string {
 	return runtime.GOOS
 }
 
-func (s *session) now() time.Time {
-	if s.env.Now != nil {
-		return s.env.Now()
-	}
-	return time.Now()
-}
-
 func gitFailed(what string, res gitcmd.Result) error {
-	msg := strings.TrimSpace(res.Stderr)
-	if msg == "" {
-		msg = strings.TrimSpace(res.Stdout)
-	}
+	msg := lo.CoalesceOrEmpty(strings.TrimSpace(res.Stderr), strings.TrimSpace(res.Stdout))
 	return fmt.Errorf("%s failed (exit %d): %s", what, res.ExitCode, msg)
 }
 
@@ -259,24 +115,15 @@ type repoState struct {
 var stagePathspec = []string{"--", ":(top)", ":(top,exclude,glob)**/.whisk/dev/**"}
 
 func splitLocal(paths []string) (commit, local []string) {
-	for _, p := range paths {
-		if localOnly(p) {
-			local = append(local, p)
-		} else {
-			commit = append(commit, p)
-		}
-	}
-	return commit, local
+	held := lo.Filter(paths, func(p string, _ int) bool { return localOnly(p) })
+	rest := lo.Reject(paths, func(p string, _ int) bool { return localOnly(p) })
+	return slices.Concat(rest), slices.Concat(held)
 }
 
 func localOnly(p string) bool {
-	for _, part := range strings.Split(p, " -> ") {
-		part = "/" + strings.Trim(strings.TrimSpace(part), `"`)
-		if strings.Contains(part, "/.whisk/dev/") {
-			return true
-		}
-	}
-	return false
+	return slices.ContainsFunc(strings.Split(p, " -> "), func(part string) bool {
+		return strings.Contains("/"+strings.Trim(strings.TrimSpace(part), `"`), "/.whisk/dev/")
+	})
 }
 
 func commitMessage(given string) string {
@@ -311,41 +158,35 @@ type pushPlan struct {
 }
 
 func planPush(envFlag, branchFlag, current string) (pushPlan, error) {
-	branch := branchFlag
-	if branch == "" {
-		branch = current
-	}
+	branch := lo.CoalesceOrEmpty(branchFlag, current)
 	if branch != "" && !branchOK(branch) {
 		return pushPlan{}, output.New("INVALID_REQUEST", fmt.Sprintf("%q is not a branch name git accepts.", branch), "Pass --branch with a branch that exists (git branch lists them).", map[string]any{"branch": branch})
 	}
 	mainline := branch == "" || branch == "main" || branch == "master"
-	env := envFlag
-	if env == "" {
-		env = "preview"
-		if mainline {
-			env = "production"
-		}
-	}
-	switch env {
+	switch lo.CoalesceOrEmpty(envFlag, lo.Ternary(mainline, "production", "preview")) {
 	case "production":
-		if !mainline {
-			return pushPlan{}, output.New("PRODUCTION_NEEDS_MAIN", fmt.Sprintf("Only main goes live; %s is a branch.", branch), fmt.Sprintf("Merge %s into main, then run whisk deploy from main. To show it without putting it live, run whisk deploy from %s for a preview.", branch, branch), map[string]any{"branch": branch})
-		}
-		src := branch
-		if src == "" {
-			src = "HEAD"
-		}
-		return pushPlan{Src: src, Dst: "main", Environment: "production"}, nil
+		return productionPlan(branch, mainline)
 	case "preview":
-		if branch == "" {
-			return pushPlan{}, output.New("INVALID_REQUEST", "A preview needs a branch and HEAD is detached.", "Check out a branch or pass --branch <name>.", nil)
-		}
-		if mainline {
-			return pushPlan{}, output.New("INVALID_REQUEST", fmt.Sprintf("A preview cannot be made from %s; that branch is production.", branch), "Pass --branch <name> with a feature branch, or drop --env preview to deploy production.", map[string]any{"branch": branch})
-		}
-		return pushPlan{Src: branch, Dst: branch, Environment: "preview:" + branch}, nil
+		return previewPlan(branch, mainline)
 	}
 	return pushPlan{}, output.New("INVALID_REQUEST", fmt.Sprintf("--env %q is not an environment.", envFlag), "Pass --env production or --env preview.", nil)
+}
+
+func productionPlan(branch string, mainline bool) (pushPlan, error) {
+	if !mainline {
+		return pushPlan{}, output.New("PRODUCTION_NEEDS_MAIN", fmt.Sprintf("Only main goes live; %s is a branch.", branch), fmt.Sprintf("Merge %s into main, then run whisk deploy from main. To show it without putting it live, run whisk deploy from %s for a preview.", branch, branch), map[string]any{"branch": branch})
+	}
+	return pushPlan{Src: lo.CoalesceOrEmpty(branch, "HEAD"), Dst: "main", Environment: "production"}, nil
+}
+
+func previewPlan(branch string, mainline bool) (pushPlan, error) {
+	if branch == "" {
+		return pushPlan{}, output.New("INVALID_REQUEST", "A preview needs a branch and HEAD is detached.", "Check out a branch or pass --branch <name>.", nil)
+	}
+	if mainline {
+		return pushPlan{}, output.New("INVALID_REQUEST", fmt.Sprintf("A preview cannot be made from %s; that branch is production.", branch), "Pass --branch <name> with a feature branch, or drop --env preview to deploy production.", map[string]any{"branch": branch})
+	}
+	return pushPlan{Src: branch, Dst: branch, Environment: "preview:" + branch}, nil
 }
 
 func branchOK(b string) bool {
@@ -356,12 +197,7 @@ func branchOK(b string) bool {
 		strings.ContainsFunc(b, func(r rune) bool { return r < 0x20 || r == 0x7f }):
 		return false
 	}
-	for _, seg := range strings.Split(b, "/") {
-		if strings.HasPrefix(seg, ".") {
-			return false
-		}
-	}
-	return true
+	return !slices.ContainsFunc(strings.Split(b, "/"), func(seg string) bool { return strings.HasPrefix(seg, ".") })
 }
 
 func previewNote(environment string) string {
@@ -382,76 +218,10 @@ func bindingVerdict(flagsGiven bool, remoteURL, shownRemote string, remoteOK boo
 		map[string]any{"reason": "binding_mismatch", "bound": ref, "remote": shownRemote, "git_url": gitURL})
 }
 
-func (s *session) push(token string, plan pushPlan, gitURL string) (gitcmd.Sideband, gitcmd.PushOutcome, error) {
-	env, cargs, err := gitcmd.Credential(token, gitURL)
-	if err != nil {
-		return gitcmd.Sideband{}, gitcmd.PushUnknown, output.New("PLATFORM_UNAVAILABLE", err.Error()+".", "Check WHISK_API points at the Whisk platform you meant, then retry.", map[string]any{"git_url": gitURL})
-	}
-	args := gitcmd.Networked(cargs, "push", "--porcelain", "whisk", plan.Src+":refs/heads/"+plan.Dst)
-	trace, done := pushTrace()
-	defer done()
-	if trace != "" {
-		env = append(env, gitcmd.TraceEnv(trace)...)
-	}
-	started := s.now()
-	res, err := s.gitRun(env, args...)
-	if err != nil {
-		return gitcmd.Sideband{}, gitcmd.PushUnknown, err
-	}
-	for attempt := 1; !res.OK(); attempt++ {
-		outcome, _ := gitcmd.ParsePush(res.Stdout)
-		wait, again := pushRetry(res.Stderr, outcome, s.now().Sub(started), attempt)
-		if !again {
-			break
-		}
-		s.printer.Progress("git push could not reach the platform (%s); trying again in %s.", lastLine(gitcmd.LastLines(res.Stderr, 1)), wait)
-		if s.env.RetryWait != nil {
-			s.env.RetryWait(wait)
-		} else if err := s.sleep(wait); err != nil {
-			return gitcmd.Sideband{}, gitcmd.PushUnknown, err
-		}
-		started = s.now()
-		if res, err = s.gitRun(env, args...); err != nil {
-			return gitcmd.Sideband{}, gitcmd.PushUnknown, err
-		}
-	}
-	retried := false
-	if !res.OK() && s.goos() == "windows" && gitcmd.Failure(res.Stderr, gitcmd.PushUnknown) == "tls" {
-		s.printer.Progress("git's OpenSSL does not trust %s; retrying with the Windows certificate store.", gitHost(gitURL))
-		res, err = s.gitRun(env, append(append([]string{}, gitcmd.SchannelArgs...), args...)...)
-		if err != nil {
-			return gitcmd.Sideband{}, gitcmd.PushUnknown, err
-		}
-		retried = true
-		if res.OK() {
-			s.printer.Progress("Pushed through the Windows certificate store. Run git config http.sslBackend schannel in this repository to make git do that itself.")
-		}
-	}
-	sb := gitcmd.ParseSideband(res.Stderr)
-	outcome, summary := gitcmd.ParsePush(res.Stdout)
-	for _, line := range sb.Lines {
-		if !strings.HasPrefix(line, "deploy ") && !strings.HasPrefix(line, "{") {
-			s.printer.Progress("whisk: %s", line)
-		}
-	}
-	if res.OK() && outcome != gitcmd.PushRejected {
-		return sb, outcome, nil
-	}
-	if sb.Error != nil {
-		return sb, outcome, hookError(sb.Error)
-	}
-	tail := gitcmd.LastLines(res.Stderr, 10)
-	if outcome == gitcmd.PushRejected && gitcmd.Behind(summary) {
-		return sb, outcome, pushBehind(behind{Branch: plan.Dst, Src: plan.Src, Reason: "raced", Git: tail})
-	}
-	details := map[string]any{"git": tail, "summary": summary}
-	return sb, outcome, withRequestID(pushFailed(res, outcome, summary, tail, details, gitURL, s.goos(), retried, s.now().Sub(started)), readTrace(trace))
-}
-
-func pushFailed(res gitcmd.Result, outcome gitcmd.PushOutcome, summary string, tail []string, details map[string]any, gitURL, goos string, retried bool, took time.Duration) error {
+func pushFailed(res gitcmd.Result, outcome gitcmd.PushOutcome, summary string, tail []string, details map[string]any, host, goos string, retried bool, took time.Duration) error {
 	switch gitcmd.Failure(res.Stderr, outcome) {
 	case "tls":
-		return tlsUntrusted(gitHost(gitURL), goos, retried, details)
+		return tlsUntrusted(host, goos, retried, details)
 	case "network":
 		return pushUnreachable(lastLine(tail), took, details)
 	case "auth":
@@ -482,27 +252,6 @@ func endedSentence(message string) string {
 	return msg + "."
 }
 
-func pushTrace() (string, func()) {
-	f, err := os.CreateTemp("", "whisk-push-*.trace")
-	if err != nil {
-		return "", func() {}
-	}
-	path := f.Name()
-	f.Close()
-	return path, func() { os.Remove(path) }
-}
-
-func readTrace(path string) string {
-	if path == "" {
-		return ""
-	}
-	b, err := os.ReadFile(path)
-	if err != nil {
-		return ""
-	}
-	return gitcmd.RequestID(string(b))
-}
-
 var pushRetries = []time.Duration{2 * time.Second, 5 * time.Second}
 
 func pushRetry(stderr string, outcome gitcmd.PushOutcome, took time.Duration, attempt int) (time.Duration, bool) {
@@ -518,29 +267,30 @@ func pushUnreachable(line string, took time.Duration, details map[string]any) *o
 	if took < slowPush {
 		return output.New("PLATFORM_UNAVAILABLE", "git push could not reach the platform: "+line, "Retry with backoff. Check WHISK_API if you meant another endpoint.", details)
 	}
-	details["push_seconds"] = int(took.Seconds())
 	return output.New("PLATFORM_UNAVAILABLE", "git push lost its connection after "+spanWords(took)+" of uploading: "+line,
-		"An upload this long is a large repository on a slow link, and a dropped connection or a platform release ends it part-way. Run whisk deploy again, from a faster connection if you have one, and keep large files such as video out of git (whisk uploads add stores them) so the push is small.", details)
+		"An upload this long is a large repository on a slow link, and a dropped connection or a platform release ends it part-way. Run whisk deploy again, from a faster connection if you have one, and keep large files such as video out of git (whisk uploads add stores them) so the push is small.",
+		lo.Assign(details, map[string]any{"push_seconds": int(took.Seconds())}))
 }
 
 func tlsUntrusted(host, goos string, triedSchannel bool, details map[string]any) *output.Error {
-	details["host"] = host
-	msg := "git does not trust the certificate of " + host + "."
-	var fix string
-	switch {
-	case goos == "windows" && !triedSchannel:
-		fix = "Run git config --global http.sslBackend schannel so git verifies with the Windows certificate store, then run whisk deploy again."
-	case goos == "windows":
-		msg = "Neither git's OpenSSL nor the Windows certificate store trusts the certificate of " + host + "."
-		fix = "Something on this machine or network (an HTTPS-inspecting proxy or antivirus) is presenting its own certificate. Add its root certificate to the Windows store or point git's http.sslCAInfo at it, then run whisk deploy again."
-	default:
-		fix = "Update the system CA certificates. If an HTTPS-inspecting proxy or antivirus is in the path, point git's http.sslCAInfo at a bundle that includes its root certificate, then run whisk deploy again."
-	}
-	return output.New("GIT_TLS_UNTRUSTED", msg, fix, details)
+	msg, fix := tlsWords(host, goos, triedSchannel)
+	return output.New("GIT_TLS_UNTRUSTED", msg, fix, lo.Assign(details, map[string]any{"host": host}))
 }
 
-func gitHost(raw string) string {
-	if u, err := url.Parse(raw); err == nil && u.Host != "" {
+func tlsWords(host, goos string, triedSchannel bool) (string, string) {
+	msg := "git does not trust the certificate of " + host + "."
+	switch {
+	case goos == "windows" && !triedSchannel:
+		return msg, "Run git config --global http.sslBackend schannel so git verifies with the Windows certificate store, then run whisk deploy again."
+	case goos == "windows":
+		return "Neither git's OpenSSL nor the Windows certificate store trusts the certificate of " + host + ".",
+			"Something on this machine or network (an HTTPS-inspecting proxy or antivirus) is presenting its own certificate. Add its root certificate to the Windows store or point git's http.sslCAInfo at it, then run whisk deploy again."
+	}
+	return msg, "Update the system CA certificates. If an HTTPS-inspecting proxy or antivirus is in the path, point git's http.sslCAInfo at a bundle that includes its root certificate, then run whisk deploy again."
+}
+
+func hostOf(raw string, u *url.URL, err error) string {
+	if err == nil && u.Host != "" {
 		return u.Host
 	}
 	return raw
@@ -554,126 +304,21 @@ func lastLine(lines []string) string {
 }
 
 func hookError(d *werrors.Detail) *output.Error {
-	e := &output.Error{Code: d.Code, Message: d.Message, Fix: d.Fix, Docs: d.Docs, Details: d.Details}
-	if e.Docs == "" {
-		e.Docs = werrors.DocsBase + d.Code
+	plain := hookAs(d, 0)
+	if output.ExitCode(plain) != output.ExitError {
+		return plain
 	}
-	if output.ExitCode(e) == output.ExitError {
-		e.Exit = output.ExitValidation
-	}
-	return e
+	return hookAs(d, output.ExitValidation)
+}
+
+func hookAs(d *werrors.Detail, exit int) *output.Error {
+	return &output.Error{Code: d.Code, Message: d.Message, Fix: d.Fix, Docs: lo.CoalesceOrEmpty(d.Docs, werrors.DocsBase+d.Code), Details: d.Details, Exit: exit}
 }
 
 func latestForCommit(deploys []api.Deploy, sha, environment string) (api.Deploy, bool) {
-	for _, d := range deploys {
-		if d.CommitSHA == sha && (environment == "" || d.Environment == environment) {
-			return d, true
-		}
-	}
-	return api.Deploy{}, false
-}
-
-func (s *session) sleep(d time.Duration) error {
-	select {
-	case <-s.ctx.Done():
-		return s.ctx.Err()
-	case <-time.After(d):
-		return nil
-	}
-}
-
-func (s *session) waitForDeploy(client *api.Client, org, app string, d api.Deploy) error {
-	if api.Terminal(d.Status) {
-		ev, err := s.eventFromDeploy(client, org, app, d)
-		if err != nil {
-			return err
-		}
-		printEvent(s, ev)
-		return s.finishDeploy(client, org, app, ev, d.Environment)
-	}
-	ev, err := s.followDeploy(client, org, app, d.ID)
-	if err != nil {
-		return err
-	}
-	return s.finishDeploy(client, org, app, ev, d.Environment)
-}
-
-func (s *session) followDeploy(client *api.Client, org, app, id string) (api.DeployEvent, error) {
-	seen := map[string]bool{}
-	var last api.DeployEvent
-	unavailable := 0
-	for {
-		got := false
-		done, err := client.DeployEvents(s.ctx, org, app, id, func(ev api.DeployEvent) error {
-			last, got = ev, true
-			key := ev.Phase.Phase + "|" + ev.Phase.At.UTC().Format(time.RFC3339Nano)
-			if !seen[key] {
-				seen[key] = true
-				printEvent(s, ev)
-			}
-			return nil
-		})
-		if done {
-			return last, nil
-		}
-		if err != nil {
-			var u *api.Unavailable
-			if !errors.As(err, &u) {
-				return last, wrap(err)
-			}
-			if got {
-				unavailable = 0
-			}
-			unavailable++
-			if unavailable >= 5 {
-				return last, wrap(err)
-			}
-		}
-		d, derr := api.Call(s.ctx, client, endpoints.GetDeploy, org, app, id)
-		if derr == nil && api.Terminal(d.Status) {
-			ev, err := s.eventFromDeploy(client, org, app, d)
-			if err != nil {
-				return last, err
-			}
-			key := ev.Phase.Phase + "|" + ev.Phase.At.UTC().Format(time.RFC3339Nano)
-			if !seen[key] {
-				printEvent(s, ev)
-			}
-			return ev, nil
-		}
-		if err := s.sleep(time.Second); err != nil {
-			return last, err
-		}
-	}
-}
-
-func (s *session) eventFromDeploy(client *api.Client, org, app string, d api.Deploy) (api.DeployEvent, error) {
-	ev := api.DeployEvent{DeployID: d.ID, Status: d.Status, Error: d.Error, Done: true, Phase: api.Phase{Phase: string(d.Status), At: time.Now()}}
-	if n := len(d.Phases); n > 0 {
-		ev.Phase = d.Phases[n-1]
-	}
-	if d.Status != status.DeployLive {
-		return ev, nil
-	}
-	a, err := api.Call(s.ctx, client, endpoints.GetApp, org, app)
-	if err != nil {
-		return ev, wrap(err)
-	}
-	ev.URL = a.URL
-	ev.Unset = a.UnsetSecrets
-	ev.StartMS = d.StartMS
-	if d.Environment != "" && d.Environment != "production" {
-		envs, err := api.All(s.ctx, client, endpoints.ListEnvironments, org, app)
-		if err != nil {
-			return ev, wrap(err)
-		}
-		for _, e := range envs {
-			if e.Name == d.Environment && e.URL != "" {
-				ev.URL = e.URL
-			}
-		}
-	}
-	return ev, nil
+	return lo.Find(deploys, func(d api.Deploy) bool {
+		return d.CommitSHA == sha && (environment == "" || d.Environment == environment)
+	})
 }
 
 func phaseLine(p api.Phase, at time.Time) (string, bool) {
@@ -690,40 +335,22 @@ func detailSuffix(detail string) string {
 	return "  " + detail
 }
 
-func (s *session) finishDeploy(client *api.Client, org, app string, ev api.DeployEvent, environment string) error {
-	switch ev.Status {
-	case status.DeployLive:
-		return s.deployLive(client, org, app, ev, environment)
-	case status.DeploySuperseded:
-		return s.deploySuperseded(ev, environment)
-	case status.DeployBlocked:
-		return s.deployBlocked(client, org, app, ev)
-	case status.DeployFailed, status.DeployRolledBack, status.DeployCancelled,
-		status.DeployQueued, status.DeployBuilding, status.DeployRehearsing, status.DeployRestoring, status.DeploySnapshotting, status.DeployMigrating,
-		status.DeployStarting, status.DeployHealthChecking, status.DeploySwitching, status.DeployDraining:
-	}
-	return s.deployFailure(client, org, app, ev)
-}
-
-func rehearsalLines(r *apitypes.Rehearsal) []string {
+func rehearsalLines(loc *time.Location, r *apitypes.Rehearsal) []string {
 	if r == nil {
 		return nil
 	}
-	head := fmt.Sprintf("rehearsal %s: release %d", r.Status, r.Release)
-	if r.FromRelease > 0 {
-		head += fmt.Sprintf(" from %d", r.FromRelease)
+	from := lo.Ternary(r.FromRelease > 0, fmt.Sprintf(" from %d", r.FromRelease), "")
+	size := lo.Ternary(r.Tables > 0, fmt.Sprintf(", a copy of %d tables and %d rows", r.Tables, r.Rows), "")
+	head := fmt.Sprintf("rehearsal %s: release %d", r.Status, r.Release) + from + size
+	changes := lo.Map(r.Changes, func(c string, _ int) string { return "  " + c })
+	return slices.Concat([]string{head}, changes, rehearsalCopyLines(loc, r))
+}
+
+func rehearsalCopyLines(loc *time.Location, r *apitypes.Rehearsal) []string {
+	if r.Copy == "" {
+		return nil
 	}
-	if r.Tables > 0 {
-		head += fmt.Sprintf(", a copy of %d tables and %d rows", r.Tables, r.Rows)
-	}
-	out := []string{head}
-	for _, c := range r.Changes {
-		out = append(out, "  "+c)
-	}
-	if r.Copy != "" {
-		out = append(out, fmt.Sprintf("  read the copy with whisk db query --database %s until %s", r.Copy, when(r.KeptUntil)))
-	}
-	return out
+	return []string{fmt.Sprintf("  read the copy with whisk db query --database %s until %s", r.Copy, when(loc, r.KeptUntil))}
 }
 
 func deployWhy(e *werrors.Detail) string {
@@ -733,182 +360,6 @@ func deployWhy(e *werrors.Detail) string {
 	return e.Code
 }
 
-func (s *session) webhookURLs(client *api.Client, org, app string) []map[string]string {
-	m, err := loadManifest(s.env.Dir)
-	if err != nil || (len(m.Webhooks) == 0 && m.Inbox == nil) {
-		return nil
-	}
-	ctx, cancel := context.WithTimeout(s.ctx, 15*time.Second)
-	defer cancel()
-	sources, err := client.ListWebhooks(ctx, org, app)
-	if err != nil {
-		return nil
-	}
-	out := make([]map[string]string, 0, len(sources))
-	for _, src := range sources {
-		out = append(out, map[string]string{"name": src.Name, "url": src.URL})
-	}
-	return out
-}
-
-func deploysCmd(s *session) *cobra.Command {
-	deploys := &cobra.Command{Use: "deploys", Aliases: []string{"builds"}, Short: "Deploys of the app, each with its build",
-		Long: `Deploys of the app, each with its build. With no subcommand, whisk deploys lists them as
-whisk deploys list does, and takes its flags (--limit, --env).`}
-	list := deploysListCmd(s)
-	deploys.Args, deploys.RunE = groupArgs, list.RunE
-	deploys.Flags().AddFlagSet(list.Flags())
-
-	info := &cobra.Command{
-		Use:   "info <id>",
-		Short: "Show one deploy with its phases",
-		Args:  cobra.ExactArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			client, org, app, err := s.appClient()
-			if err != nil {
-				return err
-			}
-			d, err := api.Call(s.ctx, client, endpoints.GetDeploy, org, app, args[0])
-			if err != nil {
-				return wrap(err)
-			}
-			s.printer.Result(map[string]any{"org": org, "app": app, "deploy": d}, func(w io.Writer) { printDeploy(s.printer, w, d) })
-			return nil
-		},
-	}
-
-	cancel := &cobra.Command{
-		Use:   "cancel <id>",
-		Short: "Cancel a deploy that has not finished",
-		Args:  cobra.ExactArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			client, org, app, err := s.appClient()
-			if err != nil {
-				return err
-			}
-			d, err := api.Call(s.ctx, client, endpoints.CancelDeploy, org, app, args[0])
-			if err != nil {
-				return wrap(err)
-			}
-			s.printer.Result(map[string]any{"org": org, "app": app, "deploy": d}, func(w io.Writer) {
-				fmt.Fprintf(w, "Deploy %s is %s.\n", d.ID, d.Status)
-			})
-			return nil
-		},
-	}
-	logCmd := &cobra.Command{
-		Use:   "log [<id>]",
-		Short: "Print a deploy's whole build log, or the app's last lines when it failed to start",
-		Long: `Prints the build log of the deploy's build, in full: the app's latest deploy when no id is
-given. For a deploy whose app failed to start (HEALTH_CHECK_FAILED, CONTAINER_CRASHED) or to
-migrate, it also prints the lines the deploy's error carries. --json gives {"deploy_id",
-"build_id", "build_log", "app_log"}.`,
-		Args: cobra.MaximumNArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			client, org, app, err := s.appClient()
-			if err != nil {
-				return err
-			}
-			d, err := deployToLog(s.ctx, client, org, app, args)
-			if err != nil {
-				return err
-			}
-			appLog := []string{}
-			if d.Error != nil {
-				appLog = errorLines(d.Error.Details)
-			}
-			if !s.json {
-				out := &logTail{w: s.printer.Out}
-				if d.BuildID != "" {
-					if err := client.StreamBuildLog(s.ctx, org, app, d.BuildID, out); err != nil && !api.IsCode(err, "NOT_FOUND") {
-						return wrap(err)
-					}
-				}
-				out.finish()
-				if len(appLog) > 0 {
-					fmt.Fprintf(s.printer.Out, "--- the app's last %d line(s) ---\n%s\n", len(appLog), strings.Join(appLog, "\n"))
-				}
-				return nil
-			}
-			buildLog := ""
-			if d.BuildID != "" {
-				if buildLog, err = client.BuildLog(s.ctx, org, app, d.BuildID); err != nil && !api.IsCode(err, "NOT_FOUND") {
-					return wrap(err)
-				}
-			}
-			s.printer.Result(map[string]any{"deploy_id": d.ID, "build_id": d.BuildID, "build_log": buildLog, "app_log": appLog}, nil)
-			return nil
-		},
-	}
-	deploys.AddCommand(list, info, cancel, logCmd, deploysRebuildCmd(s))
-	return deploys
-}
-
-func deploysListCmd(s *session) *cobra.Command {
-	var limit int
-	var envName string
-	list := &cobra.Command{
-		Use:   "list [--env production|preview:<branch>]",
-		Short: "List recent deploys, newest first",
-		Args:  cobra.NoArgs,
-		RunE: func(cmd *cobra.Command, args []string) error {
-			client, org, app, err := s.appClient()
-			if err != nil {
-				return err
-			}
-			all, err := client.ListEnvDeploys(s.ctx, org, app, envName, limit)
-			if err != nil {
-				return wrap(err)
-			}
-			s.printer.Result(map[string]any{"org": org, "app": app, "deploys": all}, func(w io.Writer) {
-				if len(all) == 0 && envName != "" {
-					fmt.Fprintf(w, "No deploys to %s yet.\n", envName)
-					return
-				}
-				if len(all) == 0 {
-					fmt.Fprintln(w, "No deploys yet. Run whisk deploy.")
-					return
-				}
-				rows := make([][]string, len(all))
-				for i, d := range all {
-					rows[i] = []string{d.ID, string(d.Status), d.Environment, short(d.CommitSHA), orDash(d.Branch), orDash(clip(d.Message, 50)), orDash(d.TriggeredByLabel), at(d.CreatedAt), deployWhy(d.Error)}
-				}
-				s.printer.Table(w, []string{"DEPLOY", "STATUS", "ENV", "COMMIT", "BRANCH", "CHANGE", "BY", "WHEN", "WHY"}, rows)
-			})
-			return nil
-		},
-	}
-	list.Flags().IntVar(&limit, "limit", 20, "how many to show")
-	list.Flags().StringVar(&envName, "env", "", "only this environment's deploys: production or preview:<branch> (default all)")
-	return list
-}
-
-func printDeploy(p output.Printer, w io.Writer, d api.Deploy) {
-	fmt.Fprintf(w, "%s  %s  %s\n  commit %s%s  by %s  created %s\n", p.Bold(d.ID), d.Status, d.Environment, short(d.CommitSHA), branchSuffix(d.Branch), orDash(d.TriggeredByLabel), at(d.CreatedAt))
-	if d.Message != "" {
-		fmt.Fprintf(w, "  %s\n", d.Message)
-	}
-	for _, ph := range d.Phases {
-		detail := ""
-		if ph.Detail != "" {
-			detail = "  " + ph.Detail
-		}
-		fmt.Fprintf(w, "  %s  %s%s\n", ph.At.Local().Format("15:04:05"), ph.Phase, detail)
-	}
-	for _, line := range rehearsalLines(d.Rehearsal) {
-		fmt.Fprintf(w, "  %s\n", line)
-	}
-	for _, line := range dataLines(d.Data) {
-		fmt.Fprintf(w, "  %s\n", line)
-	}
-	for _, line := range holdLines(d.Hold) {
-		fmt.Fprintf(w, "  %s\n", line)
-	}
-	if d.Error != nil {
-		fmt.Fprintf(w, "  %s: %s\n    %s\n", p.Bad(d.Error.Code), d.Error.Message, p.Dim("fix: "+d.Error.Fix))
-	}
-}
-
 func branchSuffix(branch string) string {
 	if branch == "" {
 		return ""
@@ -916,63 +367,37 @@ func branchSuffix(branch string) string {
 	return " (" + branch + ")"
 }
 
-const dataSettleWait = 3 * time.Minute
-
-func (s *session) dataSettled(client *api.Client, org, app string, d api.Deploy) api.Deploy {
-	deadline := time.Now().Add(dataSettleWait)
-	for unsettled(d) && time.Now().Before(deadline) {
-		select {
-		case <-s.ctx.Done():
-			return d
-		case <-time.After(2 * time.Second):
-		}
-		next, err := api.Call(s.ctx, client, endpoints.GetDeploy, org, app, d.ID)
-		if err != nil {
-			return d
-		}
-		d = next
-	}
-	return d
-}
-
 func dataRollbackNamed(id string) error {
 	return &output.Error{Code: "INVALID_REQUEST", Message: "whisk rollback --data goes back to the version before the live one, so it takes no deploy id (" + id + ").",
 		Fix: "Run whisk rollback --data alone, or whisk rollback " + id + " without --data.", Docs: werrors.DocsBase + "INVALID_REQUEST", Exit: output.ExitValidation}
 }
 
-func dataLines(r *api.DataRollback) []string {
+func dataLines(loc *time.Location, r *api.DataRollback) []string {
 	if r == nil {
 		return nil
 	}
-	point := at(r.PointAt) + ", just before deploy " + r.FromDeploy + "'s migration"
-	from := ""
-	if r.Instant {
-		from = ", from the instant copy taken then"
+	head := dataHead(r, at(loc, r.PointAt)+", just before deploy "+r.FromDeploy+"'s migration")
+	if r.Aside == "" {
+		return []string{head}
 	}
-	var head string
+	until := lo.Ternary(r.KeptUntil != nil, " until "+when(loc, r.KeptUntil), "")
+	return []string{head, "  the database it replaced is kept as " + r.Aside + until + ": whisk db query --database " + r.Aside + " reads it"}
+}
+
+func dataHead(r *api.DataRollback, point string) string {
 	switch r.State {
 	case apitypes.DataRollbackWaiting:
-		head = "data: going back to " + point
+		return "data: going back to " + point
 	case apitypes.DataRollbackHeld:
-		head = "data: going back to " + point + "; the app's requests wait meanwhile"
+		return "data: going back to " + point + "; the app's requests wait meanwhile"
 	case apitypes.DataRollbackRestored:
-		head = "data: as it was at " + point + from
+		return "data: as it was at " + point + lo.Ternary(r.Instant, ", from the instant copy taken then", "")
 	case apitypes.DataRollbackGivenBack:
-		head = "data: given back, as the rollback did not go live: the database is the one that was live"
+		return "data: given back, as the rollback did not go live: the database is the one that was live"
 	case apitypes.DataRollbackUnchanged:
-		head = "data: unchanged, as the rollback ended before it put anything back"
-	default:
-		head = "data: " + string(r.State)
+		return "data: unchanged, as the rollback ended before it put anything back"
 	}
-	out := []string{head}
-	if r.Aside != "" {
-		kept := "kept as " + r.Aside
-		if r.KeptUntil != nil {
-			kept += " until " + when(r.KeptUntil)
-		}
-		out = append(out, "  the database it replaced is "+kept+": whisk db query --database "+r.Aside+" reads it")
-	}
-	return out
+	return "data: " + string(r.State)
 }
 
 func clip(s string, n int) string {
@@ -984,61 +409,18 @@ func clip(s string, n int) string {
 }
 
 func errorLines(details map[string]any) []string {
-	raw, ok := details["log"].([]any)
-	if !ok {
-		raw, _ = details["log_tail"].([]any)
-	}
-	out := make([]string, 0, len(raw))
-	for _, l := range raw {
-		if s, ok := l.(string); ok {
-			out = append(out, s)
-		}
-	}
-	return out
+	return lo.FilterMap(logValues(details), func(l any, _ int) (string, bool) {
+		s, ok := l.(string)
+		return s, ok
+	})
 }
 
-type logTail struct {
-	w       io.Writer
-	printed bool
-	open    bool
-}
-
-func (t *logTail) Write(p []byte) (int, error) {
-	if len(p) == 0 {
-		return 0, nil
+func logValues(details map[string]any) []any {
+	if raw, ok := details["log"].([]any); ok {
+		return raw
 	}
-	if !t.printed && strings.TrimSpace(string(p)) == "" {
-		return len(p), nil
-	}
-	t.printed = true
-	t.open = p[len(p)-1] != '\n'
-	return t.w.Write(p)
-}
-
-func (t *logTail) finish() {
-	switch {
-	case !t.printed:
-		fmt.Fprintln(t.w, "No build log is kept for this deploy.")
-	case t.open:
-		fmt.Fprintln(t.w)
-	}
-}
-
-func deployToLog(ctx context.Context, client *api.Client, org, app string, args []string) (api.Deploy, error) {
-	id := ""
-	if len(args) == 1 {
-		id = args[0]
-	} else {
-		recent, err := client.ListDeploys(ctx, org, app, 1)
-		if err != nil {
-			return api.Deploy{}, wrap(err)
-		}
-		if id, err = latestDeployID(recent); err != nil {
-			return api.Deploy{}, err
-		}
-	}
-	d, err := api.Call(ctx, client, endpoints.GetDeploy, org, app, id)
-	return d, wrap(err)
+	raw, _ := details["log_tail"].([]any)
+	return raw
 }
 
 func latestDeployID(recent []api.Deploy) (string, error) {
@@ -1046,34 +428,6 @@ func latestDeployID(recent []api.Deploy) (string, error) {
 		return "", output.New("NOT_FOUND", "This app has no deploys yet, so there is no log to print.", "Deploy it with whisk deploy, then run whisk deploys log.", nil)
 	}
 	return recent[0].ID, nil
-}
-
-func deploysRebuildCmd(s *session) *cobra.Command {
-	var rebuildEnv string
-	rebuild := &cobra.Command{
-		Use:   "rebuild [--env name]",
-		Short: "Build the live version again and deploy it, so it carries what a build gets now",
-		Long: `Builds the environment's live commit again and deploys it, with no push. A build carries the
-platform's engines and its base image as they were when it ran, so this is how a version already
-live picks up an engine fix or a base image's fixes without a change of its own.`,
-		Args: cobra.NoArgs,
-		RunE: func(cmd *cobra.Command, args []string) error {
-			client, org, app, err := s.appClient()
-			if err != nil {
-				return err
-			}
-			d, err := api.Send(s.ctx, client, endpoints.CreateDeploy, api.CreateDeployRequest{Environment: rebuildEnv, Rebuild: true}, org, app)
-			if err != nil {
-				return wrap(err)
-			}
-			s.printer.Result(map[string]any{"org": org, "app": app, "deploy": d}, func(w io.Writer) {
-				fmt.Fprintf(w, "Building %s again as deploy %s. Follow it with: whisk deploys info %s\n", short(d.CommitSHA), d.ID, d.ID)
-			})
-			return nil
-		},
-	}
-	rebuild.Flags().StringVar(&rebuildEnv, "env", "", "production or preview:<branch> (default production)")
-	return rebuild
 }
 
 func promotionBlock(deployID string, d *werrors.Detail) *output.Error {
@@ -1148,4 +502,212 @@ func rehearsedError(e *output.Error, r *apitypes.Rehearsal, loc *time.Location) 
 func grantsBlock(deployID string, grants []api.GrantNeeded, unset []string, page string, rehearsal *apitypes.Rehearsal, loc *time.Location) *output.Error {
 	e := grantsNeededBlock(deployID, grants, slices.Clone(unset), page)
 	return lo.Ternary(hasDataGrant(grants), rehearsedError(e, rehearsal, loc), e)
+}
+
+func needsSchannel(res gitcmd.Result, goos string) bool {
+	return !res.OK() && goos == "windows" && gitcmd.Failure(res.Stderr, gitcmd.PushUnknown) == "tls"
+}
+
+func retryWait(res gitcmd.Result, took time.Duration, attempt int) (time.Duration, bool) {
+	outcome, _ := gitcmd.ParsePush(res.Stdout)
+	return pushRetry(res.Stderr, outcome, took, attempt)
+}
+
+func relayedLines(lines []string) []string {
+	return lo.Reject(lines, func(line string, _ int) bool {
+		return strings.HasPrefix(line, "deploy ") || strings.HasPrefix(line, "{")
+	})
+}
+
+func pushSettled(res gitcmd.Result, sb gitcmd.Sideband, outcome gitcmd.PushOutcome, summary string, plan pushPlan) (error, bool) {
+	if res.OK() && outcome != gitcmd.PushRejected {
+		return nil, true
+	}
+	if sb.Error != nil {
+		return hookError(sb.Error), true
+	}
+	if outcome == gitcmd.PushRejected && gitcmd.Behind(summary) {
+		return pushBehind(behind{Branch: plan.Dst, Src: plan.Src, Reason: "raced", Git: gitcmd.LastLines(res.Stderr, 10)}), true
+	}
+	return nil, false
+}
+
+func credentialRefused(err error, gitURL string) *output.Error {
+	return output.New("PLATFORM_UNAVAILABLE", err.Error()+".", "Check WHISK_API points at the Whisk platform you meant, then retry.", map[string]any{"git_url": gitURL})
+}
+
+func noRepository(gitURL, org, app string) *output.Error {
+	if gitURL != "" {
+		return nil
+	}
+	return output.New("PLATFORM_UNAVAILABLE", fmt.Sprintf("The platform returned no repository URL for %s/%s.", org, app), "The app's repository is not ready yet; retry in a moment. whisk apps info shows git_url once it exists.", nil)
+}
+
+func noLocalBranch(branch string) *output.Error {
+	return output.New("INVALID_REQUEST", fmt.Sprintf("There is no local branch named %s.", branch), "Pass --branch with a branch that exists (git branch lists them).", map[string]any{"branch": branch})
+}
+
+func queuedDeploy(d api.Deploy, sha string, plan pushPlan, caughtUp map[string]any) (map[string]any, string) {
+	note := previewNote(plan.Environment)
+	result := lo.Assign(
+		map[string]any{"deploy_id": d.ID, "status": d.Status, "commit_sha": sha, "branch": plan.Src, "environment": plan.Environment},
+		lo.Ternary(note != "", map[string]any{"note": note}, nil),
+		lo.Ternary(caughtUp != nil, map[string]any{"caught_up": caughtUp}, nil),
+	)
+	text := fmt.Sprintf("Deploy %s queued for %s (%s). Follow it with: whisk deploys info %s\n", d.ID, plan.Environment, short(sha), d.ID)
+	return result, text + lo.Ternary(note != "", note+"\n", "")
+}
+
+func createdDeploy(d api.Deploy) map[string]any {
+	return map[string]any{"deploy_id": d.ID, "status": d.Status, "commit_sha": d.CommitSHA, "environment": d.Environment}
+}
+
+func hooksExpected(m manifest.Manifest, err error) bool {
+	return err == nil && (len(m.Webhooks) > 0 || m.Inbox != nil)
+}
+
+func hookRows(sources []api.Source) []map[string]string {
+	return lo.Map(sources, func(src api.Source, _ int) map[string]string {
+		return map[string]string{"name": src.Name, "url": src.URL}
+	})
+}
+
+func eventOf(d api.Deploy, now time.Time) api.DeployEvent {
+	return api.DeployEvent{DeployID: d.ID, Status: d.Status, Error: d.Error, Done: true, Phase: lastPhase(d, now)}
+}
+
+func lastPhase(d api.Deploy, now time.Time) api.Phase {
+	if n := len(d.Phases); n > 0 {
+		return d.Phases[n-1]
+	}
+	return api.Phase{Phase: string(d.Status), At: now}
+}
+
+func namedEnvironment(environment string) bool {
+	return environment != "" && environment != "production"
+}
+
+func liveEvent(ev api.DeployEvent, a api.App, d api.Deploy, envs []api.Environment) api.DeployEvent {
+	own, _, found := lo.FindLastIndexOf(envs, func(e api.Environment) bool { return e.Name == d.Environment && e.URL != "" })
+	return api.DeployEvent{DeployID: ev.DeployID, Status: ev.Status, Error: ev.Error, Done: ev.Done, Phase: ev.Phase,
+		URL: lo.Ternary(found, own.URL, a.URL), Unset: a.UnsetSecrets, StartMS: d.StartMS}
+}
+
+func phaseKey(ev api.DeployEvent) string {
+	return ev.Phase.Phase + "|" + ev.Phase.At.UTC().Format(time.RFC3339Nano)
+}
+
+type following struct {
+	last        api.DeployEvent
+	unavailable int
+	stopped     bool
+	err         error
+}
+
+func (f following) going() bool { return !f.stopped }
+
+func (f following) seeing(ev api.DeployEvent, got bool) following {
+	if !got {
+		return f
+	}
+	return following{last: ev, unavailable: f.unavailable}
+}
+
+func (f following) stop(err error) following {
+	return following{last: f.last, unavailable: f.unavailable, stopped: true, err: err}
+}
+
+func (f following) ending(ev api.DeployEvent) following {
+	return following{last: ev, unavailable: f.unavailable, stopped: true}
+}
+
+func (f following) dropped(away, got bool, wrapped error) following {
+	if !away {
+		return f.stop(wrapped)
+	}
+	count := lo.Ternary(got, 0, f.unavailable) + 1
+	next := following{last: f.last, unavailable: count}
+	if count >= 5 {
+		return next.stop(wrapped)
+	}
+	return next
+}
+
+func renderDeploy(loc *time.Location, p output.Printer, d api.Deploy) string {
+	head := fmt.Sprintf("%s  %s  %s\n  commit %s%s  by %s  created %s\n", p.Bold(d.ID), d.Status, d.Environment, short(d.CommitSHA), branchSuffix(d.Branch), orDash(d.TriggeredByLabel), at(loc, d.CreatedAt))
+	message := lo.Ternary(d.Message != "", "  "+d.Message+"\n", "")
+	phases := lo.Map(d.Phases, func(ph api.Phase, _ int) string {
+		return fmt.Sprintf("  %s  %s%s\n", ph.At.In(loc).Format("15:04:05"), ph.Phase, detailSuffix(ph.Detail))
+	})
+	notes := lo.Map(slices.Concat(rehearsalLines(loc, d.Rehearsal), dataLines(loc, d.Data), holdLines(loc, d.Hold)), func(line string, _ int) string { return "  " + line + "\n" })
+	return head + message + strings.Join(phases, "") + strings.Join(notes, "") + deployFault(p, d.Error)
+}
+
+func deployFault(p output.Printer, e *werrors.Detail) string {
+	if e == nil {
+		return ""
+	}
+	return fmt.Sprintf("  %s: %s\n    %s\n", p.Bad(e.Code), e.Message, p.Dim("fix: "+e.Fix))
+}
+
+func deployRows(loc *time.Location, all []api.Deploy) [][]string {
+	return lo.Map(all, func(d api.Deploy, _ int) []string {
+		return []string{d.ID, string(d.Status), d.Environment, short(d.CommitSHA), orDash(d.Branch), orDash(clip(d.Message, 50)), orDash(d.TriggeredByLabel), at(loc, d.CreatedAt), deployWhy(d.Error)}
+	})
+}
+
+func noDeploys(environment string) string {
+	if environment != "" {
+		return fmt.Sprintf("No deploys to %s yet.\n", environment)
+	}
+	return "No deploys yet. Run whisk deploy.\n"
+}
+
+func appLogLines(e *werrors.Detail) []string {
+	if e == nil {
+		return []string{}
+	}
+	return errorLines(e.Details)
+}
+
+func appLogBlock(lines []string) string {
+	if len(lines) == 0 {
+		return ""
+	}
+	return fmt.Sprintf("--- the app's last %d line(s) ---\n%s\n", len(lines), strings.Join(lines, "\n"))
+}
+
+func blankStart(printed bool, p []byte) bool {
+	return len(p) == 0 || (!printed && strings.TrimSpace(string(p)) == "")
+}
+
+func logEnd(printed, open bool) string {
+	switch {
+	case !printed:
+		return "No build log is kept for this deploy.\n"
+	case open:
+		return "\n"
+	}
+	return ""
+}
+
+func traceEnv(trace string) []string {
+	if trace == "" {
+		return nil
+	}
+	return gitcmd.TraceEnv(trace)
+}
+
+type pushedDeploy struct {
+	sha     string
+	sb      gitcmd.Sideband
+	outcome gitcmd.PushOutcome
+	err     error
+}
+
+func hookRefusal(kind locateKind, d *werrors.Detail) error {
+	if kind != locateHookError {
+		return nil
+	}
+	return hookError(d)
 }

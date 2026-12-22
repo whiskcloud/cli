@@ -37,7 +37,7 @@ func observeRule(r Repo, id string, marks *regexp.Regexp, message string) outcom
 }
 
 func observeAt(r Repo) (string, int) {
-	for _, c := range startCommands(r) {
+	for _, c := range r.parsed.start {
 		if c.File != "" && c.Line > 0 {
 			return c.File, c.Line
 		}
@@ -53,7 +53,7 @@ func observeSkip(r Repo) string {
 		return "no TypeScript, JavaScript, Python or Go app here"
 	}
 	if names := dockerfiles(r); len(names) > 0 {
-		if image := finalImage(instructions(r.Read(names[0]))); staticServers.MatchString(image) {
+		if image := finalImage(instructions(r)); staticServers.MatchString(image) {
 			return "the image " + image + " only serves files"
 		}
 	}

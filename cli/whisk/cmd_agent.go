@@ -1,113 +1,34 @@
 package whisk
 
 import (
-	stderrors "errors"
+	"cmp"
 	"fmt"
-	"io"
-	"os"
-	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
+	"github.com/samber/lo"
 	"github.com/spf13/cobra"
 
 	"github.com/whisk-run/cli/internal/api"
 	"github.com/whisk-run/cli/internal/output"
 	"github.com/whisk-run/contract"
-	"github.com/whisk-run/contract/endpoints"
-	"github.com/whisk-run/contract/errors"
 	"github.com/whisk-run/contract/manifest"
+	"github.com/whisk-run/contract/over"
 )
 
-func versionCmd(s *session) *cobra.Command {
-	return &cobra.Command{
-		Use:   "version",
-		Short: "Print the CLI, API and conventions versions",
-		Args:  cobra.NoArgs,
-		RunE: func(cmd *cobra.Command, args []string) error {
-			s.printer.Result(map[string]any{"conventions": contract.Version}, func(w io.Writer) {
-				fmt.Fprintf(w, "%s %s (api %s, conventions %d)\n", s.program(), Version, output.APIVersion, contract.Version)
-			})
-			return nil
-		},
+func skillFileName(arg string) string {
+	if strings.HasSuffix(arg, ".md") {
+		return arg
 	}
+	return arg + ".md"
 }
 
-func skillCmd(s *session) *cobra.Command {
-	return &cobra.Command{
-		Use:   "skill [file]",
-		Short: "Print the skill document an agent reads first, or one of its files",
-		Long: "Print SKILL.md, what every app needs. With a file name SKILL.md names, such as\n" +
-			"identity.md, print that file: the rest of a section an app needs only sometimes.",
-		Args: cobra.MaximumNArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			if len(args) == 1 {
-				name := args[0]
-				if !strings.HasSuffix(name, ".md") {
-					name += ".md"
-				}
-				text, ok := contract.SkillFileNamed(name)
-				if !ok {
-					known := []string{}
-					for _, f := range contract.SkillFiles() {
-						known = append(known, f.Name)
-					}
-					return output.New("NOT_FOUND", args[0]+" is not one of the skill's files.", "Run whisk skill with one of the files in the table at the top of SKILL.md.", map[string]any{"known": known})
-				}
-				s.printer.Result(map[string]any{"file": name, "text": text, "conventions": contract.Version}, func(w io.Writer) {
-					fmt.Fprint(w, text)
-				})
-				return nil
-			}
-			s.printer.Result(map[string]any{"skill": contract.Skill, "conventions": contract.Version}, func(w io.Writer) {
-				fmt.Fprint(w, contract.Skill)
-			})
-			return nil
-		},
+func lineEnded(text string) string {
+	if strings.HasSuffix(text, "\n") {
+		return text
 	}
-}
-
-func errorsCmd(s *session) *cobra.Command {
-	return &cobra.Command{
-		Use:   "errors <CODE>",
-		Short: "Explain an error code and its fix",
-		Args:  cobra.ExactArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			code := strings.ToUpper(args[0])
-			entry, ok := errors.Lookup(code)
-			if !ok {
-				return output.New("NOT_FOUND", code+" is not a known error code.", "Run whisk errors with one of the codes from errors.md; codes are upper snake case.", map[string]any{"known": errors.Codes()})
-			}
-			section, _ := errors.Section(code)
-			s.printer.Result(map[string]any{
-				"code": entry.Code, "status": entry.Status, "surfaces": entry.Surfaces,
-				"when": entry.When, "fix": entry.Fix, "docs": errors.DocsBase + code, "example": entry.Example,
-			}, func(w io.Writer) { fmt.Fprint(w, section) })
-			return nil
-		},
-	}
-}
-
-func schemaCmd(s *session) *cobra.Command {
-	var graph bool
-	c := &cobra.Command{
-		Use:   "schema",
-		Short: "Print the whisk.yaml JSON schema (or the graph schema with --graph)",
-		Args:  cobra.NoArgs,
-		RunE: func(cmd *cobra.Command, args []string) error {
-			src := contract.ManifestSchema
-			if graph {
-				src = contract.GraphSchema
-			}
-			fmt.Fprint(s.env.Stdout, string(src))
-			if !strings.HasSuffix(string(src), "\n") {
-				fmt.Fprintln(s.env.Stdout)
-			}
-			return nil
-		},
-	}
-	c.Flags().BoolVar(&graph, "graph", false, "print graph.schema.json instead")
-	return c
+	return text + "\n"
 }
 
 type cronEntry struct {
@@ -119,134 +40,83 @@ type cronEntry struct {
 }
 
 func deployedCrons(fns []api.Function) []cronEntry {
-	var out []cronEntry
-	for _, f := range fns {
-		for _, t := range f.Triggers {
-			if t.Cron == "" {
-				continue
-			}
-			e := cronEntry{Name: f.Name, Cron: t.Cron, TZ: t.TZ, RunsAs: t.RunsAs, Next: []string{}}
-			if e.TZ == "" {
-				e.TZ = "UTC"
-			}
-			if t.NextRun != nil {
-				e.Next = []string{t.NextRun.UTC().Format(time.RFC3339)}
-			}
-			out = append(out, e)
-		}
-	}
-	return out
+	return slices.Concat(lo.Map(fns, func(f api.Function, _ int) []cronEntry { return cronsOf(f) })...)
 }
 
-func cronRows(entries []cronEntry) [][]string {
-	rows := make([][]string, len(entries))
-	for i, e := range entries {
-		next := "never"
-		if len(e.Next) > 0 {
-			t, _ := time.Parse(time.RFC3339, e.Next[0])
-			next = t.Local().Format("2006-01-02 15:04 MST")
-		}
-		cron := e.Cron
-		if e.RunsAs != "" && e.RunsAs != e.Cron {
-			cron += " (runs as " + e.RunsAs + ")"
-		}
-		rows[i] = []string{e.Name, cron, e.TZ, next}
-	}
-	return rows
-}
-
-func (s *session) printDeployedCrons(org, app string, fns []api.Function) error {
-	entries := deployedCrons(fns)
-	s.printer.Result(map[string]any{"org": org, "app": app, "source": "deployed", "functions": entries}, func(w io.Writer) {
-		if len(entries) == 0 {
-			fmt.Fprintf(w, "%s/%s has no cron functions deployed.\n", org, app)
-			return
-		}
-		s.printer.Table(w, []string{"FUNCTION", "CRON", "TZ", "NEXT RUN"}, cronRows(entries))
+func cronsOf(f api.Function) []cronEntry {
+	return lo.FilterMap(f.Triggers, func(t api.Trigger, _ int) (cronEntry, bool) {
+		return cronEntry{Name: f.Name, Cron: t.Cron, TZ: cmp.Or(t.TZ, "UTC"), RunsAs: t.RunsAs, Next: scheduledRun(t.NextRun)}, t.Cron != ""
 	})
-	return nil
 }
 
-func cronCmd(s *session) *cobra.Command {
-	cron := &cobra.Command{Use: "cron", Short: "Scheduled functions"}
-	list := &cobra.Command{
-		Use:   "list",
-		Short: "List the app's cron functions as deployed, or from whisk.yaml before a deploy, with their next run times",
-		Args:  cobra.NoArgs,
-		RunE: func(cmd *cobra.Command, args []string) error {
-			if org, app, err := s.target(); err == nil {
-				if client, _, err := s.client(); err == nil {
-					fns, err := client.ListFunctions(s.ctx, org, app)
-					if err != nil {
-						return wrap(err)
-					}
-					return s.printDeployedCrons(org, app, fns)
-				}
-			}
-			m, err := loadManifest(s.env.Dir)
-			if err != nil {
-				return err
-			}
-			now := time.Now().UTC()
-			var entries []cronEntry
-			for _, fn := range m.Functions {
-				if fn.Cron == "" {
-					continue
-				}
-				tz := fn.TZ
-				if tz == "" {
-					tz = "UTC"
-				}
-				loc, err := time.LoadLocation(tz)
-				if err != nil {
-					loc = time.UTC
-				}
-				e := cronEntry{Name: fn.Name, Cron: fn.Cron, TZ: tz}
-				after := now
-				for i := 0; i < 3; i++ {
-					next, ok := manifest.NextCron(fn.Cron, loc, after)
-					if !ok {
-						break
-					}
-					e.Next = append(e.Next, next.UTC().Format(time.RFC3339))
-					after = next
-				}
-				entries = append(entries, e)
-			}
-			s.printer.Result(map[string]any{"source": "whisk.yaml", "functions": entries}, func(w io.Writer) {
-				fmt.Fprintln(w, "From whisk.yaml in this directory, not what is deployed: bind the directory (whisk use <org>/<app>) and sign in to see the deployed schedules.")
-				if len(entries) == 0 {
-					fmt.Fprintln(w, "No cron functions in whisk.yaml.")
-					return
-				}
-				s.printer.Table(w, []string{"FUNCTION", "CRON", "TZ", "NEXT RUN"}, cronRows(entries))
-			})
-			return nil
-		},
+func scheduledRun(at *time.Time) []string {
+	if at == nil {
+		return []string{}
 	}
-	run := &cobra.Command{
-		Use:   "run <function>",
-		Short: "Start one run of a cron function now, as its schedule would; prints the run to follow",
-		Example: `  whisk cron run nightly-margin           check a cron function right after a deploy
-  whisk runs show <id>                    then follow the run it prints`,
-		Args: cobra.ExactArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			client, org, app, err := s.appClient()
-			if err != nil {
-				return err
-			}
-			r, err := api.Call(s.ctx, client, endpoints.RunCron, org, app, args[0])
-			if err != nil {
-				return wrap(err)
-			}
-			s.printer.Result(map[string]any{"org": org, "app": app, "function": args[0], "run": r}, func(w io.Writer) {
-				fmt.Fprintln(w, cronRunStarted(args[0], r))
-			})
+	return []string{at.UTC().Format(time.RFC3339)}
+}
+
+func declaredCrons(fns []manifest.Function) []cronEntry {
+	return slices.Concat(lo.Map(fns, func(fn manifest.Function, _ int) []cronEntry {
+		if fn.Cron == "" {
 			return nil
-		},
+		}
+		return []cronEntry{{Name: fn.Name, Cron: fn.Cron, TZ: cmp.Or(fn.TZ, "UTC")}}
+	})...)
+}
+
+const cronRunsShown = 3
+
+type cronCursor struct {
+	after time.Time
+	shown int
+}
+
+func withRuns(e cronEntry, loc *time.Location, now time.Time) cronEntry {
+	runs := over.Unfold(cronCursor{after: now}, func(c cronCursor) (string, cronCursor, bool) {
+		if c.shown == cronRunsShown {
+			return "", c, false
+		}
+		next, ok := manifest.NextCron(e.Cron, loc, c.after)
+		return next.UTC().Format(time.RFC3339), cronCursor{after: next, shown: c.shown + 1}, ok
+	})
+	return cronEntry{Name: e.Name, Cron: e.Cron, TZ: e.TZ, RunsAs: e.RunsAs, Next: runs}
+}
+
+func withAllRuns(entries []cronEntry, zones map[string]*time.Location, now time.Time) []cronEntry {
+	return slices.Concat(lo.Map(entries, func(e cronEntry, _ int) []cronEntry { return []cronEntry{withRuns(e, zones[e.TZ], now)} })...)
+}
+
+func cronRows(loc *time.Location, entries []cronEntry) [][]string {
+	return lo.Map(entries, func(e cronEntry, _ int) []string {
+		as := lo.Ternary(e.RunsAs != "" && e.RunsAs != e.Cron, " (runs as "+e.RunsAs+")", "")
+		return []string{e.Name, e.Cron + as, e.TZ, nextRunText(loc, e.Next)}
+	})
+}
+
+func nextRunText(loc *time.Location, next []string) string {
+	if len(next) == 0 {
+		return "never"
 	}
-	cron.AddCommand(list, run)
-	return cron
+	t, _ := time.ParseInLocation(time.RFC3339, next[0], loc)
+	return t.In(loc).Format("2006-01-02 15:04 MST")
+}
+
+var cronHeader = []string{"FUNCTION", "CRON", "TZ", "NEXT RUN"}
+
+func deployedCronsView(loc *time.Location, org, app string, entries []cronEntry) tabledText {
+	if len(entries) == 0 {
+		return tabledText{Before: fmt.Sprintf("%s/%s has no cron functions deployed.\n", org, app)}
+	}
+	return tabledText{Header: cronHeader, Rows: cronRows(loc, entries)}
+}
+
+func declaredCronsView(loc *time.Location, entries []cronEntry) tabledText {
+	note := "From whisk.yaml in this directory, not what is deployed: bind the directory (whisk use <org>/<app>) and sign in to see the deployed schedules.\n"
+	if len(entries) == 0 {
+		return tabledText{Before: note + "No cron functions in whisk.yaml.\n"}
+	}
+	return tabledText{Before: note, Header: cronHeader, Rows: cronRows(loc, entries)}
 }
 
 func cronRunStarted(function string, r api.Run) string {
@@ -256,23 +126,50 @@ func cronRunStarted(function string, r api.Run) string {
 	return fmt.Sprintf("Started %s as %s (%s), as its schedule would. Follow it with whisk runs show %s, or whisk runs list %s.", function, r.ID, r.Status, r.ID, function)
 }
 
-func loadManifest(dir string) (manifest.Manifest, error) {
-	src, err := os.ReadFile(filepath.Join(dir, "whisk.yaml"))
-	if err != nil {
-		return manifest.Manifest{}, output.New("MANIFEST_INVALID", "whisk.yaml was not found in "+dir+".", "Run whisk init to write one, or run the command from the app directory.", nil)
+func noManifestHere(dir string) error {
+	return output.New("MANIFEST_INVALID", "whisk.yaml was not found in "+dir+".", "Run whisk init to write one, or run the command from the app directory.", nil)
+}
+
+func manifestRead(m manifest.Manifest, ps manifest.Problems, err error) (manifest.Manifest, error) {
+	if err == nil {
+		return m, nil
 	}
-	m, err := manifest.Parse(src)
-	if err != nil {
-		ps, _ := stderrors.AsType[manifest.Problems](err)
-		problems := make([]map[string]string, 0, len(ps))
-		for _, p := range ps {
-			problems = append(problems, map[string]string{"path": p.Path, "message": p.Message, "code": p.Code})
-		}
-		code := "MANIFEST_INVALID"
-		if len(ps) > 0 {
-			code = ps.Code()
-		}
-		return m, output.New(code, err.Error(), "", map[string]any{"problems": problems})
+	problems := lo.Map(ps, func(p manifest.Problem, _ int) map[string]string {
+		return map[string]string{"path": p.Path, "message": p.Message, "code": p.Code}
+	})
+	return m, output.New(manifestCode(ps), err.Error(), "", map[string]any{"problems": problems})
+}
+
+func manifestCode(ps manifest.Problems) string {
+	if len(ps) > 0 {
+		return ps.Code()
 	}
-	return m, nil
+	return "MANIFEST_INVALID"
+}
+
+func unknownSkillFile(arg string, files []contract.SkillFile) error {
+	known := lo.Map(files, func(f contract.SkillFile, _ int) string { return f.Name })
+	return output.New("NOT_FOUND", arg+" is not one of the skill's files.", "Run whisk skill with one of the files in the table at the top of SKILL.md.", map[string]any{"known": known})
+}
+
+func sqlSchemaCommand(run func(*cobra.Command, []string) error) *cobra.Command {
+	return &cobra.Command{
+		Use:   "schema",
+		Short: "Print the whisk.yaml JSON schema (or the graph schema with --graph)",
+		Args:  cobra.NoArgs,
+		RunE:  run,
+	}
+}
+
+func cronCommand() *cobra.Command {
+	return &cobra.Command{Use: "cron", Short: "Scheduled functions"}
+}
+
+func cronListCommand(run func(*cobra.Command, []string) error) *cobra.Command {
+	return &cobra.Command{
+		Use:   "list",
+		Short: "List the app's cron functions as deployed, or from whisk.yaml before a deploy, with their next run times",
+		Args:  cobra.NoArgs,
+		RunE:  run,
+	}
 }

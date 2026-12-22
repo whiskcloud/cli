@@ -9,6 +9,8 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+
+	"github.com/whisk-run/contract/over"
 )
 
 type AI struct {
@@ -106,62 +108,51 @@ func (a *AI) WithoutCap() *AI {
 	if a == nil {
 		return nil
 	}
-	out := *a
-	out.SpendCap = nil
-	return &out
+	return &AI{Cost: a.Cost, Free: a.Free}
 }
 
-func checkAI(c Connection, add func(string, string, ...any)) {
+func checkAI(c Connection, at urls) []Problem {
 	a := c.AI
 	if a == nil {
-		if host := hostOf(c.URL); AIHost(host) {
-			add("/ai", "%s is an AI model's API, so this is an AI connection: add ai with its spend_cap and cost (whisk skill, \"AI models\")", host)
-		}
-		return
+		return checkUndeclaredAI(at.host(c.URL))
 	}
-	if a.SpendCap != nil {
-		for _, problem := range CapProblems(*a.SpendCap) {
-			add("/ai/spend_cap"+problem.At, "%s", problem.Message)
-		}
+	names := over.Set(over.Map(c.Operations, func(o Operation) string { return strings.ToLower(o.Name) }))
+	return slices.Concat(
+		checkSpendCap(a.SpendCap),
+		problemIf(len(a.Cost) == 0, "/ai/cost", "name where each answer says what it cost: token counts with usd_per_million, or a cost with usd_each (whisk skill, \"AI models\", lists each provider's)"),
+		problemIf(len(a.Cost) > MaxCostParts, "/ai/cost", "at most %d parts", MaxCostParts),
+		slices.Concat(over.MapAt(a.Cost, checkCostPart)...),
+		slices.Concat(over.MapAt(a.Free, func(i int, f string) []Problem {
+			return problemIf(!names[strings.ToLower(f)], fmt.Sprintf("/ai/free/%d", i), "%q is not one of the connection's operations", f)
+		})...),
+	)
+}
+
+func checkUndeclaredAI(host string) []Problem {
+	return problemIf(AIHost(host), "/ai", "%s is an AI model's API, so this is an AI connection: add ai with its spend_cap and cost (whisk skill, \"AI models\")", host)
+}
+
+func checkSpendCap(limit *SpendCap) []Problem {
+	if limit == nil {
+		return nil
 	}
-	if len(a.Cost) == 0 {
-		add("/ai/cost", "name where each answer says what it cost: token counts with usd_per_million, or a cost with usd_each (whisk skill, \"AI models\", lists each provider's)")
-	}
-	if len(a.Cost) > MaxCostParts {
-		add("/ai/cost", "at most %d parts", MaxCostParts)
-	}
-	for i, part := range a.Cost {
-		p := fmt.Sprintf("/ai/cost/%d", i)
-		if len(part.At) == 0 || len(part.At) > MaxCostPointers {
-			add(p+"/at", "1 to %d JSON pointers into the answer, such as /usage/prompt_tokens", MaxCostPointers)
-		}
-		for j, ptr := range part.At {
-			if _, err := pointer(ptr); err != nil {
-				add(fmt.Sprintf("%s/at/%d", p, j), "%s", err.Error())
-			}
-		}
-		priced := 0
-		for _, v := range []float64{part.USDPerMillion, part.USDEach} {
-			if v != 0 {
-				priced++
-			}
-			if v < 0 || v > MaxPrice || math.IsNaN(v) {
-				add(p, "a price is above 0 and at most %d US dollars", MaxPrice)
-			}
-		}
-		if priced != 1 {
-			add(p, "exactly one price: usd_per_million for tokens, or usd_each")
-		}
-	}
-	names := map[string]bool{}
-	for _, o := range c.Operations {
-		names[strings.ToLower(o.Name)] = true
-	}
-	for i, f := range a.Free {
-		if !names[strings.ToLower(f)] {
-			add(fmt.Sprintf("/ai/free/%d", i), "%q is not one of the connection's operations", f)
-		}
-	}
+	return over.Flat(CapProblems(*limit), func(p CapProblem) []Problem { return problem("/ai/spend_cap"+p.At, "%s", p.Message) })
+}
+
+func checkCostPart(i int, part CostPart) []Problem {
+	p := fmt.Sprintf("/ai/cost/%d", i)
+	prices := []float64{part.USDPerMillion, part.USDEach}
+	priced := len(over.Keep(prices, func(v float64) bool { return v != 0 }))
+	return slices.Concat(
+		problemIf(len(part.At) == 0 || len(part.At) > MaxCostPointers, p+"/at", "1 to %d JSON pointers into the answer, such as /usage/prompt_tokens", MaxCostPointers),
+		slices.Concat(over.MapAt(part.At, func(j int, ptr string) []Problem {
+			return checkPointer(fmt.Sprintf("%s/at/%d", p, j), ptr)
+		})...),
+		over.Flat(prices, func(v float64) []Problem {
+			return problemIf(v < 0 || v > MaxPrice || math.IsNaN(v), p, "a price is above 0 and at most %d US dollars", MaxPrice)
+		}),
+		problemIf(priced != 1, p, "exactly one price: usd_per_million for tokens, or usd_each"),
+	)
 }
 
 var aiHosts = map[string]bool{
@@ -172,8 +163,8 @@ var aiHosts = map[string]bool{
 }
 
 func AIHost(host string) bool {
-	host = strings.ToLower(strings.TrimSuffix(host, "."))
-	return aiHosts[host] || strings.HasSuffix(host, ".openai.azure.com") || strings.HasSuffix(host, "-aiplatform.googleapis.com")
+	name := strings.ToLower(strings.TrimSuffix(host, "."))
+	return aiHosts[name] || strings.HasSuffix(name, ".openai.azure.com") || strings.HasSuffix(name, "-aiplatform.googleapis.com")
 }
 
 func (a AI) IsFree(operation string) bool {
@@ -186,22 +177,30 @@ func (a AI) IsFree(operation string) bool {
 }
 
 func (a AI) Price(values map[int]float64) (micros int64, found bool) {
-	total := 0.0
-	for i, part := range a.Cost {
+	counted := over.MapAt(a.Cost, func(i int, part CostPart) measured {
 		v, ok := values[i]
-		if !ok {
-			continue
-		}
-		found = true
-		if v < 0 || math.IsNaN(v) || math.IsInf(v, 0) {
-			continue
-		}
-		total += v*part.USDPerMillion + v*part.USDEach*1e6
-	}
+		return measured{part, v, ok}
+	})
+	total := over.Fold(counted, 0.0, addPrice)
+	counts := slices.ContainsFunc(counted, func(m measured) bool { return m.found })
 	if total > math.MaxInt64/2 {
-		return math.MaxInt64 / 2, found
+		return math.MaxInt64 / 2, counts
 	}
-	return int64(math.Ceil(total - 1e-9)), found
+	return int64(math.Ceil(total - 1e-9)), counts
+}
+
+type measured struct {
+	part  CostPart
+	value float64
+	found bool
+}
+
+func addPrice(total float64, m measured) float64 {
+	v := m.value
+	if !m.found || v < 0 || math.IsNaN(v) || math.IsInf(v, 0) {
+		return total
+	}
+	return total + (v*m.part.USDPerMillion + v*m.part.USDEach*1e6)
 }
 
 type AISummary struct {
@@ -220,31 +219,43 @@ func describeAI(a *AI) *AISummary {
 	if a == nil {
 		return nil
 	}
-	s := &AISummary{Caps: map[string]float64{}, Parts: []AIPart{}, Free: append([]string{}, a.Free...)}
-	if a.SpendCap != nil {
-		s.Caps = a.SpendCap.Caps()
+	return &AISummary{Caps: describeCaps(a.SpendCap), Parts: over.Map(a.Cost, describeCostPart), Free: append([]string{}, a.Free...)}
+}
+
+func describeCaps(limit *SpendCap) map[string]float64 {
+	if limit == nil {
+		return map[string]float64{}
 	}
-	for _, p := range a.Cost {
-		s.Parts = append(s.Parts, AIPart{At: append([]string{}, p.At...), USDPerMillion: p.USDPerMillion, USDEach: p.USDEach})
-	}
-	return s
+	return limit.Caps()
+}
+
+func describeCostPart(p CostPart) AIPart {
+	return AIPart{At: append([]string{}, p.At...), USDPerMillion: p.USDPerMillion, USDEach: p.USDEach}
 }
 
 type meterTarget struct{ part, rank int }
 
 func targets(a AI) map[string][]meterTarget {
-	out := map[string][]meterTarget{}
-	for i, part := range a.Cost {
-		for r, p := range part.At {
-			toks, err := pointer(p)
-			if err != nil {
-				continue
-			}
-			k := strings.Join(toks, "\x00")
-			out[k] = append(out[k], meterTarget{i, r})
+	placed := slices.Concat(over.MapAt(a.Cost, partTargets)...)
+	return over.Table(placed, func(k keyedTarget) (string, []meterTarget) {
+		same := over.Keep(placed, func(o keyedTarget) bool { return o.key == k.key })
+		return k.key, over.Map(same, func(o keyedTarget) meterTarget { return o.target })
+	})
+}
+
+type keyedTarget struct {
+	key    string
+	target meterTarget
+}
+
+func partTargets(i int, part CostPart) []keyedTarget {
+	return slices.Concat(over.MapAt(part.At, func(r int, p string) []keyedTarget {
+		toks, err := pointer(p)
+		if err != nil {
+			return nil
 		}
-	}
-	return out
+		return []keyedTarget{{strings.Join(toks, "\x00"), meterTarget{i, r}}}
+	})...)
 }
 
 func numberOf(v any) (float64, bool) {

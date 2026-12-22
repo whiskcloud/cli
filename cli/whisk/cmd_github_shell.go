@@ -127,71 +127,22 @@ func (s *session) githubInstall(noBrowser bool) error {
 func githubCmd(s *session) *cobra.Command {
 	statusRun := func(cmd *cobra.Command, args []string) error { return s.githubStatus() }
 
-	github := &cobra.Command{
-		Use:   "github",
-		Short: "The app's optional two-way copy on GitHub",
-		Long: `An app may keep a two-way copy of its code in a GitHub repository the business owns.
-Whisk's repository stays the source: deploys are built from it, and changes made on either side
-reach the other. Installing Whisk on GitHub and linking a repository are done by a person,
-because a link lets whoever can push to that repository deploy the app.
+	github := githubCommand(statusRun)
 
-With no subcommand, whisk github prints the link's status.`,
-		Args: cobra.NoArgs,
-		RunE: statusRun,
-	}
+	status := githubStatusCommand(statusRun)
 
-	status := &cobra.Command{
-		Use:   "status",
-		Short: "The link, whether it works, and each branch's state",
-		Args:  cobra.NoArgs,
-		RunE:  statusRun,
-	}
+	repos := githubReposCommand(func(cmd *cobra.Command, args []string) error { return s.githubRepos() })
 
-	repos := &cobra.Command{
-		Use:   "repos",
-		Short: "GitHub accounts Whisk is installed on and the repositories it reaches",
-		Args:  cobra.NoArgs,
-		RunE:  func(cmd *cobra.Command, args []string) error { return s.githubRepos() },
-	}
+	link := githubLinkCommand(func(cmd *cobra.Command, args []string) error { return s.githubLink(args[0]) })
 
-	link := &cobra.Command{
-		Use:   "link <owner/name>",
-		Short: "Link the app to a GitHub repository (a person, signed in)",
-		Long: `Links the app to a repository an installation of Whisk reaches. The repository must be
-empty or hold this app's history. Only a person signed in as themselves can link, because a
-link lets whoever can push to the repository deploy the app; an agent gets NEEDS_HUMAN with the
-page where a person does it.`,
-		Args: cobra.ExactArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error { return s.githubLink(args[0]) },
-	}
+	sync := githubSyncCommand(func(cmd *cobra.Command, args []string) error { return s.githubSync() })
 
-	sync := &cobra.Command{
-		Use:   "sync",
-		Short: "Compare the app with its GitHub copy now",
-		Args:  cobra.NoArgs,
-		RunE:  func(cmd *cobra.Command, args []string) error { return s.githubSync() },
-	}
+	unlink := githubUnlinkCommand(func(cmd *cobra.Command, args []string) error { return s.githubUnlink() })
 
-	unlink := &cobra.Command{
-		Use:   "unlink",
-		Short: "Stop copying the app to GitHub",
-		Args:  cobra.NoArgs,
-		RunE:  func(cmd *cobra.Command, args []string) error { return s.githubUnlink() },
-	}
-
-	install := &cobra.Command{
-		Use:   "install",
-		Short: "Print the page where a person installs Whisk on their GitHub account",
-		Long: `Answers the GitHub page where a person installs Whisk's GitHub App and chooses which
-repositories it may reach. GitHub then returns them to the app's settings, or the org's when the
-directory is not bound to an app. Only a person signed in as themselves can install; an agent
-gets NEEDS_HUMAN with the page where a person does it.`,
-		Args: cobra.NoArgs,
-		RunE: func(cmd *cobra.Command, args []string) error {
-			noBrowser, _ := cmd.Flags().GetBool("no-browser")
-			return s.githubInstall(noBrowser)
-		},
-	}
+	install := githubInstallCommand(func(cmd *cobra.Command, args []string) error {
+		noBrowser, _ := cmd.Flags().GetBool("no-browser")
+		return s.githubInstall(noBrowser)
+	})
 	github.AddCommand(status, repos, link, sync, unlink, withNoBrowserFlag(install))
 	return github
 }

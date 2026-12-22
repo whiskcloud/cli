@@ -3,9 +3,13 @@
 package manifest
 
 import (
+	"maps"
+	"slices"
 	"strings"
 
 	"gopkg.in/yaml.v3"
+
+	"github.com/whisk-run/contract/over"
 )
 
 func Apply(src []byte, c Change) (Applied, error) {
@@ -46,18 +50,21 @@ func readSettings(src []byte) (Manifest, yaml.Node, map[string]any, error) {
 }
 
 func renderSettings(docs map[string]*yaml.Node) (map[string]string, error) {
-	out := make(map[string]string, len(docs))
-	for k, doc := range docs {
-		b := &strings.Builder{}
-		enc := yaml.NewEncoder(b)
-		enc.SetIndent(2)
-		if err := enc.Encode(doc); err != nil {
-			return nil, err
-		}
-		if err := enc.Close(); err != nil {
-			return nil, err
-		}
-		out[k] = b.String()
+	return renderedTexts(over.Map(slices.Sorted(maps.Keys(docs)), func(k string) rendering {
+		text, err := renderSetting(docs[k])
+		return rendering{key: k, text: text, err: err}
+	}))
+}
+
+func renderSetting(doc *yaml.Node) (string, error) {
+	b := &strings.Builder{}
+	enc := yaml.NewEncoder(b)
+	enc.SetIndent(2)
+	if err := enc.Encode(doc); err != nil {
+		return "", err
 	}
-	return out, nil
+	if err := enc.Close(); err != nil {
+		return "", err
+	}
+	return b.String(), nil
 }

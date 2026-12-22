@@ -1,11 +1,12 @@
 package redirects
 
 import (
-	"bufio"
-	"bytes"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
+
+	"github.com/whisk-run/contract/over"
 )
 
 type Parsed struct {
@@ -20,77 +21,94 @@ type LineProblem struct {
 
 func (p LineProblem) String() string { return fmt.Sprintf("line %d: %s", p.Line, p.Message) }
 
+type fileLine struct {
+	number int
+	rule   Rule
+	bad    string
+}
+
 func ParseFile(src []byte) (Parsed, []LineProblem) {
-	var out Parsed
-	var bad []LineProblem
 	if len(src) > MaxFileBytes {
-		return out, []LineProblem{{Line: 0, Message: fmt.Sprintf("the file is %d bytes; at most %d", len(src), MaxFileBytes)}}
+		return Parsed{}, []LineProblem{{Line: 0, Message: fmt.Sprintf("the file is %d bytes; at most %d", len(src), MaxFileBytes)}}
 	}
-	sc := bufio.NewScanner(bytes.NewReader(src))
-	sc.Buffer(make([]byte, 0, 64<<10), MaxFileBytes+1)
-	for n := 1; sc.Scan(); n++ {
-		line := strings.TrimSpace(sc.Text())
-		if n == 1 {
-			line = strings.TrimPrefix(line, "\ufeff")
+	lines := slices.Concat(over.MapAt(strings.Split(string(src), "\n"), readLine)...)
+	good := over.Keep(lines, func(l fileLine) bool { return l.bad == "" })
+	return Parsed{
+		Rules: slices.Concat(over.Map(good, func(l fileLine) []Rule { return []Rule{l.rule} })...),
+		Lines: slices.Concat(over.Map(good, func(l fileLine) []int { return []int{l.number} })...),
+	}, slices.Concat(over.Map(lines, func(l fileLine) []LineProblem {
+		if l.bad == "" {
+			return nil
 		}
-		if line == "" || strings.HasPrefix(line, "#") {
-			continue
-		}
-		r, msg := parseLine(strings.Fields(line))
-		if msg != "" {
-			bad = append(bad, LineProblem{Line: n, Message: msg})
-			continue
-		}
-		out.Rules = append(out.Rules, r)
-		out.Lines = append(out.Lines, n)
+		return []LineProblem{{Line: l.number, Message: l.bad}}
+	})...)
+}
+
+func readLine(i int, text string) []fileLine {
+	line := withoutMark(i, strings.TrimSpace(text))
+	if line == "" || strings.HasPrefix(line, "#") {
+		return nil
 	}
-	if err := sc.Err(); err != nil {
-		bad = append(bad, LineProblem{Message: err.Error()})
+	r, msg := parseLine(strings.Fields(line))
+	return []fileLine{{number: i + 1, rule: r, bad: msg}}
+}
+
+func withoutMark(i int, line string) string {
+	if i == 0 {
+		return strings.TrimPrefix(line, "\ufeff")
 	}
-	return out, bad
+	return line
+}
+
+type options struct {
+	rule Rule
+	bad  string
 }
 
 func parseLine(f []string) (Rule, string) {
-	r := Rule{From: f[0]}
-	f = f[1:]
-	if len(f) > 0 && f[0] == "410" {
-		r.Status, f = 410, f[1:]
-	} else if len(f) > 0 {
-		r.To, f = f[0], f[1:]
-	} else {
-		return r, "a rule is from and to, such as /old-page /new-page, or from and 410"
+	start := Rule{From: f[0]}
+	switch {
+	case len(f) > 1 && f[1] == "410":
+		return parseOptions(Rule{From: f[0], Status: 410}, f[2:])
+	case len(f) > 1:
+		return parseOptions(Rule{From: f[0], To: f[1]}, f[2:])
 	}
-	for _, x := range f {
-		switch {
-		case strings.HasPrefix(x, "query="):
-			r.Query = strings.TrimPrefix(x, "query=")
-		case r.Status == 0:
-			n, err := strconv.Atoi(x)
-			if err != nil {
-				return r, x + " is not a status or query=keep or query=drop"
-			}
-			r.Status = n
-		default:
-			return r, "unexpected " + x + "; a rule is from, to, an optional status and an optional query=keep or query=drop"
-		}
-	}
-	return r, ""
+	return start, "a rule is from and to, such as /old-page /new-page, or from and 410"
 }
 
-func Format(rules []Rule) []byte {
-	var b strings.Builder
-	for _, r := range rules {
-		b.WriteString(r.From)
-		if r.To != "" {
-			b.WriteString(" " + r.To)
-		}
-		if r.Status != 0 && (r.Status != DefaultStatus || r.To == "") {
-			b.WriteString(" " + strconv.Itoa(r.Status))
-		}
-		if r.Query != "" {
-			b.WriteString(" query=" + r.Query)
-		}
-		b.WriteString("\n")
+func parseOptions(r Rule, words []string) (Rule, string) {
+	read := over.Fold(words, options{rule: r}, readOption)
+	return read.rule, read.bad
+}
+
+func readOption(o options, x string) options {
+	r := o.rule
+	switch {
+	case o.bad != "":
+		return o
+	case strings.HasPrefix(x, "query="):
+		return options{rule: Rule{From: r.From, To: r.To, Status: r.Status, Query: strings.TrimPrefix(x, "query=")}}
+	case r.Status != 0:
+		return options{rule: r, bad: "unexpected " + x + "; a rule is from, to, an optional status and an optional query=keep or query=drop"}
 	}
-	return []byte(b.String())
+	n, err := strconv.Atoi(x)
+	if err != nil {
+		return options{rule: r, bad: x + " is not a status or query=keep or query=drop"}
+	}
+	return options{rule: Rule{From: r.From, To: r.To, Status: n, Query: r.Query}}
+}
+
+func Format(rules []Rule) []byte { return []byte(strings.Join(over.Map(rules, formatRule), "")) }
+
+func formatRule(r Rule) string {
+	to := optional(r.To != "", " "+r.To)
+	status := optional(r.Status != 0 && (r.Status != DefaultStatus || r.To == ""), " "+strconv.Itoa(r.Status))
+	return r.From + to + status + optional(r.Query != "", " query="+r.Query) + "\n"
+}
+
+func optional(on bool, s string) string {
+	if on {
+		return s
+	}
+	return ""
 }

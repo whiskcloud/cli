@@ -95,7 +95,7 @@ func TestW006BindingAgainstRemote(t *testing.T) {
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			r := Repo{Binding: c.binding, Files: c.files, WhiskRemote: c.remote, IsGit: true, GitOK: true}
-			o := w006(r, Context{BoundGitURL: c.gitURL})
+			o := w006(withParsed(r), Context{BoundGitURL: c.gitURL})
 			if (len(o.findings) > 0) != c.finding || (len(o.skipped) > 0) != c.skipped {
 				t.Fatalf("findings %+v skipped %v", o.findings, o.skipped)
 			}

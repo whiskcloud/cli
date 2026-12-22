@@ -1,6 +1,10 @@
 package status
 
-import "slices"
+import (
+	"slices"
+
+	"github.com/whisk-run/contract/over"
+)
 
 //whisk:enum
 type Build string
@@ -33,5 +37,5 @@ func (b Build) Finished() bool {
 }
 
 func BuildsFinished() []Build {
-	return slices.DeleteFunc(Builds(), func(b Build) bool { return !b.Finished() })
+	return over.Keep(Builds(), Build.Finished)
 }

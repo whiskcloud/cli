@@ -4,7 +4,10 @@ import (
 	"fmt"
 	"path"
 	"regexp"
+	"slices"
 	"strings"
+
+	"github.com/samber/lo"
 
 	"github.com/whisk-run/cli/internal/stack"
 )
@@ -36,21 +39,21 @@ func w180(r Repo, c Context) outcome {
 		return outcome{}
 	}
 	code := serverCode(r)
-	for _, f := range code {
-		if middlewareFile(f.Path) && callerChecks.Match(f.Content) {
-			return outcome{}
-		}
+	if slices.ContainsFunc(code, func(f File) bool { return middlewareFile(f.Path) && callerChecks.Match(f.Content) }) {
+		return outcome{}
 	}
-	var out outcome
-	for _, f := range code {
-		if helperModule(f.Path) || callerChecks.Match(f.Content) {
-			continue
-		}
-		if route, line, ok := firstStaffRoute(f); ok {
-			out = out.add("W180", f.Path, line, fmt.Sprintf("%s serves %s, a route named for staff, and never checks who the caller is, so every signed-in customer can open it.", f.Path, route))
-		}
+	return gathered(lo.Map(code, func(f File, _ int) outcome { return uncheckedStaffRoute(f) }))
+}
+
+func uncheckedStaffRoute(f File) outcome {
+	if helperModule(f.Path) || callerChecks.Match(f.Content) {
+		return outcome{}
 	}
-	return out
+	route, line, ok := firstStaffRoute(f)
+	if !ok {
+		return outcome{}
+	}
+	return one("W180", f.Path, line, fmt.Sprintf("%s serves %s, a route named for staff, and never checks who the caller is, so every signed-in customer can open it.", f.Path, route))
 }
 
 func firstStaffRoute(f File) (string, int, bool) {

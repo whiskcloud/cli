@@ -2,20 +2,16 @@ package graph
 
 import (
 	"bytes"
-	"encoding/json"
-	"errors"
+	"cmp"
 	"fmt"
 	"maps"
 	"slices"
-	"sort"
 	"strings"
 
 	"github.com/santhosh-tekuri/jsonschema/v6"
-	"golang.org/x/text/language"
-	"golang.org/x/text/message"
-	"gopkg.in/yaml.v3"
 
 	"github.com/whisk-run/contract"
+	"github.com/whisk-run/contract/over"
 )
 
 const End = "end"
@@ -79,57 +75,21 @@ var compiled = func() *jsonschema.Schema {
 	return s
 }()
 
-var printer = message.NewPrinter(language.English)
-
-func Parse(src []byte) (Graph, error) {
-	var raw any
-	if err := yaml.Unmarshal(src, &raw); err != nil {
-		return Graph{}, Problems{{Path: "", Message: "does not parse as YAML: " + err.Error()}}
-	}
-	if raw == nil {
-		return Graph{}, Problems{{Path: "", Message: "the file is empty"}}
-	}
-	if err := compiled.Validate(raw); err != nil {
-		var ve *jsonschema.ValidationError
-		if ok := errors.As(err, &ve); ok {
-			return Graph{}, flatten(ve)
-		}
-		return Graph{}, Problems{{Path: "", Message: err.Error()}}
-	}
-	b, err := json.Marshal(raw)
-	if err != nil {
-		return Graph{}, Problems{{Path: "", Message: err.Error()}}
-	}
-	var g Graph
-	if err := json.Unmarshal(b, &g); err != nil {
-		return Graph{}, Problems{{Path: "", Message: err.Error()}}
-	}
-	for i := range g.Steps {
-		if g.Steps[i].Kind == "" {
-			g.Steps[i].Kind = KindRun
-		}
-	}
-	if ps := rules(g); ps != nil {
-		return Graph{}, ps
-	}
-	return g, nil
+func withKinds(steps []Step) []Step {
+	return over.Map(steps, func(s Step) Step {
+		return Step{ID: s.ID, Kind: cmp.Or(s.Kind, KindRun), Next: s.Next, Branches: s.Branches, Label: s.Label}
+	})
 }
 
-func flatten(ve *jsonschema.ValidationError) Problems {
-	var out Problems
-	var walk func(e *jsonschema.ValidationError)
-	walk = func(e *jsonschema.ValidationError) {
-		if len(e.Causes) > 0 {
-			for _, c := range e.Causes {
-				walk(c)
-			}
-			return
-		}
-		out = append(out, Problem{Path: "/" + strings.Join(e.InstanceLocation, "/"), Message: e.ErrorKind.LocalizedString(printer)})
+func leaves(e *jsonschema.ValidationError) []*jsonschema.ValidationError {
+	if len(e.Causes) > 0 {
+		return slices.Concat(over.Map(e.Causes, leaves)...)
 	}
-	walk(ve)
-	sort.SliceStable(out, func(i, j int) bool { return out[i].Path < out[j].Path })
-	return out
+	return []*jsonschema.ValidationError{e}
+}
+
+func byPath(ps []Problem) Problems {
+	return slices.SortedStableFunc(slices.Values(ps), func(a, b Problem) int { return cmp.Compare(a.Path, b.Path) })
 }
 
 func rules(g Graph) Problems {

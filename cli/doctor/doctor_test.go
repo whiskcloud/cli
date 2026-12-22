@@ -13,6 +13,7 @@ import (
 	"testing"
 
 	"github.com/samber/lo"
+
 	"github.com/whisk-run/cli/internal/api"
 	"github.com/whisk-run/cli/internal/config"
 	"github.com/whisk-run/contract/apitypes"

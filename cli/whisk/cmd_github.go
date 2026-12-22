@@ -7,11 +7,90 @@ import (
 	"strings"
 	"time"
 
+	"github.com/spf13/cobra"
+
 	"github.com/samber/lo"
 
 	"github.com/whisk-run/cli/internal/api"
 	"github.com/whisk-run/contract/apitypes"
 )
+
+func githubCommand(run func(*cobra.Command, []string) error) *cobra.Command {
+	return &cobra.Command{
+		Use:   "github",
+		Short: "The app's optional two-way copy on GitHub",
+		Long: `An app may keep a two-way copy of its code in a GitHub repository the business owns.
+Whisk's repository stays the source: deploys are built from it, and changes made on either side
+reach the other. Installing Whisk on GitHub and linking a repository are done by a person,
+because a link lets whoever can push to that repository deploy the app.
+
+With no subcommand, whisk github prints the link's status.`,
+		Args: cobra.NoArgs,
+		RunE: run,
+	}
+}
+
+func githubStatusCommand(run func(*cobra.Command, []string) error) *cobra.Command {
+	return &cobra.Command{
+		Use:   "status",
+		Short: "The link, whether it works, and each branch's state",
+		Args:  cobra.NoArgs,
+		RunE:  run,
+	}
+}
+
+func githubReposCommand(run func(*cobra.Command, []string) error) *cobra.Command {
+	return &cobra.Command{
+		Use:   "repos",
+		Short: "GitHub accounts Whisk is installed on and the repositories it reaches",
+		Args:  cobra.NoArgs,
+		RunE:  run,
+	}
+}
+
+func githubLinkCommand(run func(*cobra.Command, []string) error) *cobra.Command {
+	return &cobra.Command{
+		Use:   "link <owner/name>",
+		Short: "Link the app to a GitHub repository (a person, signed in)",
+		Long: `Links the app to a repository an installation of Whisk reaches. The repository must be
+empty or hold this app's history. Only a person signed in as themselves can link, because a
+link lets whoever can push to the repository deploy the app; an agent gets NEEDS_HUMAN with the
+page where a person does it.`,
+		Args: cobra.ExactArgs(1),
+		RunE: run,
+	}
+}
+
+func githubSyncCommand(run func(*cobra.Command, []string) error) *cobra.Command {
+	return &cobra.Command{
+		Use:   "sync",
+		Short: "Compare the app with its GitHub copy now",
+		Args:  cobra.NoArgs,
+		RunE:  run,
+	}
+}
+
+func githubUnlinkCommand(run func(*cobra.Command, []string) error) *cobra.Command {
+	return &cobra.Command{
+		Use:   "unlink",
+		Short: "Stop copying the app to GitHub",
+		Args:  cobra.NoArgs,
+		RunE:  run,
+	}
+}
+
+func githubInstallCommand(run func(*cobra.Command, []string) error) *cobra.Command {
+	return &cobra.Command{
+		Use:   "install",
+		Short: "Print the page where a person installs Whisk on their GitHub account",
+		Long: `Answers the GitHub page where a person installs Whisk's GitHub App and chooses which
+repositories it may reach. GitHub then returns them to the app's settings, or the org's when the
+directory is not bound to an app. Only a person signed in as themselves can install; an agent
+gets NEEDS_HUMAN with the page where a person does it.`,
+		Args: cobra.NoArgs,
+		RunE: run,
+	}
+}
 
 func githubStatusText(l api.GitHubLink) string {
 	if l.Status == "broken" {
@@ -41,11 +120,10 @@ var (
 )
 
 func normalizeRepo(v string) (string, bool) {
-	r := strings.TrimSpace(v)
-	r = strings.TrimSuffix(strings.TrimSuffix(r, "/"), ".git")
-	for _, prefix := range []string{"https://github.com/", "http://github.com/", "git@github.com:", "github.com/"} {
-		r = strings.TrimPrefix(r, prefix)
-	}
+	trimmed := strings.TrimSuffix(strings.TrimSuffix(strings.TrimSpace(v), "/"), ".git")
+	r := lo.Reduce([]string{"https://github.com/", "http://github.com/", "git@github.com:", "github.com/"}, func(rest, prefix string, _ int) string {
+		return strings.TrimPrefix(rest, prefix)
+	}, trimmed)
 	owner, name, ok := strings.Cut(r, "/")
 	if !ok || !reGitHubOwner.MatchString(owner) || !reGitHubName.MatchString(name) || name == "." || name == ".." {
 		return "", false

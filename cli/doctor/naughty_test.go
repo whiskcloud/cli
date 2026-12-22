@@ -34,7 +34,7 @@ func memRepo(files map[string]string) Repo {
 		}
 		r.Manifest, r.ManifestErr = manifest.Parse(src)
 	}
-	return r
+	return withParsed(r)
 }
 
 func checkWithout(r Repo, skip string) Report {
@@ -109,6 +109,7 @@ func TestNaughtyDoctor(t *testing.T) {
 	for i := range r.Files {
 		r.Files[i].Tracked = true
 	}
+	r = withSecrets(r)
 	checkReport(t, "every string", Check(r, Context{}), r)
 }
 

@@ -52,7 +52,7 @@ func runsCmd(s *session) *cobra.Command {
 		Args:  cobra.ExactArgs(1),
 		RunE:  func(cmd *cobra.Command, args []string) error { return s.runCancel(args[0]) },
 	}
-	runs := &cobra.Command{Use: "runs", Short: "Runs of the app's functions"}
+	runs := runsCommand()
 	runs.AddCommand(list, show, replay, cancel)
 	return runs
 }
@@ -65,7 +65,7 @@ func (s *session) runsFetched(byEvent bool, client *api.Client, org, app string,
 		}
 		return runsOfFunction(list, function), nil
 	}
-	since, sinceErr := parseSince(o.Since, time.Now())
+	since, sinceErr := parseSince(localZone(), o.Since, time.Now())
 	filter, refused := runFilterOf(function, o.Status, o.Since, since, sinceErr)
 	if refused != nil {
 		return nil, refused

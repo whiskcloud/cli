@@ -6,40 +6,38 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/samber/lo"
+
 	"github.com/whisk-run/contract/custom"
+	"github.com/whisk-run/contract/over"
 )
 
 func w174(r Repo, _ Context) outcome {
 	if r.Manifest.Managed == nil || r.Fork != nil || r.ForkErr != "" {
 		return outcome{}
 	}
-	notes, problems := movedNotes(r)
-	var out outcome
-	for _, p := range slices.Sorted(maps.Keys(problems)) {
-		for _, pr := range problems[p] {
-			out = out.add("W174", p, pr.Line, p+" "+pr.Message+".")
-		}
+	notes, problems := r.parsed.moved, r.parsed.movedProblems
+	wrong := lo.Map(slices.Sorted(maps.Keys(problems)), func(p string, _ int) outcome { return problemsAt("W174", p, problems[p]) })
+	unsaid := lo.Map(over.Keep(sortedFiles(r.Files), movesSQL), func(f File, _ int) outcome { return unexplainedMoves(f, notes) })
+	return gathered(slices.Concat(wrong, unsaid))
+}
+
+func movesSQL(f File) bool {
+	return custom.WhiskSQL(f.Path) && !strings.HasSuffix(strings.ToLower(f.Path), ".down.sql") && !f.Binary
+}
+
+func unexplainedMoves(f File, notes []custom.Moved) outcome {
+	first := lo.UniqBy(custom.Unexplained(custom.SQLMoves(string(f.Content)), notes), func(m custom.SQLMove) string { return m.Name })
+	return gathered(lo.Map(first, func(m custom.SQLMove, _ int) outcome {
+		return one("W174", f.Path, m.Line, fmt.Sprintf("%s %s, and no note in %s/ says where it went.", f.Path, moveWords(m), custom.MovedDir))
+	}))
+}
+
+func moveWords(m custom.SQLMove) string {
+	if m.To != "" {
+		return "renames " + m.Name + " to " + m.To
 	}
-	files := slices.Clone(r.Files)
-	slices.SortFunc(files, func(a, b File) int { return strings.Compare(a.Path, b.Path) })
-	for _, f := range files {
-		if !custom.WhiskSQL(f.Path) || strings.HasSuffix(strings.ToLower(f.Path), ".down.sql") || f.Binary {
-			continue
-		}
-		said := map[string]bool{}
-		for _, m := range custom.Unexplained(custom.SQLMoves(string(f.Content)), notes) {
-			if said[m.Name] {
-				continue
-			}
-			said[m.Name] = true
-			what := "removes " + m.Name
-			if m.To != "" {
-				what = "renames " + m.Name + " to " + m.To
-			}
-			out = out.add("W174", f.Path, m.Line, fmt.Sprintf("%s %s, and no note in %s/ says where it went.", f.Path, what, custom.MovedDir))
-		}
-	}
-	return out
+	return "removes " + m.Name
 }
 
 func movedNotes(r Repo) ([]custom.Moved, map[string][]custom.Problem) {

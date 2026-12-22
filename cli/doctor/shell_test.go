@@ -85,7 +85,7 @@ func TestStartCommandsReadTheSyntax(t *testing.T) {
 	}
 	for _, c := range cases {
 		var got []string
-		for _, sc := range startCommands(memRepo(c.files)) {
+		for _, sc := range memRepo(c.files).parsed.start {
 			got = append(got, sc.File+":"+strconv.Itoa(sc.Line)+" "+sc.Text)
 		}
 		if strings.Join(got, ",") != c.want {

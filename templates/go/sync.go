@@ -1,3 +1,5 @@
+//purity:shell
+
 package main
 
 import (
@@ -7,31 +9,22 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"io/fs"
 	"net/url"
 	"os"
-	"path"
 	"path/filepath"
-	"regexp"
-	"sort"
-	"strings"
 
 	"github.com/minio/minio-go/v7"
 	"github.com/minio/minio-go/v7/pkg/credentials"
 )
 
-type treeIndex map[string]string
-
-var treeName = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,63}$`)
-
 func storageClient() (*minio.Client, error) {
-	endpoint := os.Getenv("WHISK_STORAGE_ENDPOINT")
-	if endpoint == "" {
+	endpoint := ptrIfSet("WHISK_STORAGE_ENDPOINT")
+	if endpoint == nil {
 		return nil, nil
 	}
-	u, err := url.Parse(endpoint)
+	u, err := url.Parse(*endpoint)
 	if err != nil {
 		return nil, err
 	}
@@ -41,18 +34,6 @@ func storageClient() (*minio.Client, error) {
 		Region:       os.Getenv("WHISK_STORAGE_REGION"),
 		BucketLookup: minio.BucketLookupPath,
 	})
-}
-
-func validTreeFile(tree, file string) bool {
-	return treeName.MatchString(tree) && file != "." && path.Clean(file) == file && filepath.IsLocal(filepath.FromSlash(file)) && !strings.HasPrefix(file, "..")
-}
-
-func treePath(dir, rel string) (string, error) {
-	local := filepath.FromSlash(rel)
-	if !filepath.IsLocal(local) {
-		return "", fmt.Errorf("the tree index names %q, which is outside the tree", rel)
-	}
-	return filepath.Join(dir, local), nil
 }
 
 func treeKey(tree, rel string) string {
@@ -72,10 +53,7 @@ func PullTree(ctx context.Context, c *minio.Client, tree, dir string) error {
 	if err != nil {
 		return err
 	}
-	for _, rel := range sortedKeys(remote) {
-		if local[rel] == remote[rel] {
-			continue
-		}
+	for _, rel := range changedFiles(remote, local) {
 		target, err := treePath(dir, rel)
 		if err != nil {
 			return err
@@ -87,11 +65,9 @@ func PullTree(ctx context.Context, c *minio.Client, tree, dir string) error {
 			return err
 		}
 	}
-	for rel := range local {
-		if _, kept := remote[rel]; !kept {
-			if err := os.Remove(filepath.Join(dir, filepath.FromSlash(rel))); err != nil && !errors.Is(err, fs.ErrNotExist) {
-				return err
-			}
+	for _, rel := range droppedFiles(local, remote) {
+		if err := os.Remove(filepath.Join(dir, filepath.FromSlash(rel))); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return err
 		}
 	}
 	return nil
@@ -107,10 +83,7 @@ func PushTree(ctx context.Context, c *minio.Client, tree, dir string) error {
 		return err
 	}
 	bucket := os.Getenv("WHISK_STORAGE_BUCKET")
-	for _, rel := range sortedKeys(local) {
-		if remote[rel] == local[rel] {
-			continue
-		}
+	for _, rel := range changedFiles(local, remote) {
 		if _, err := c.FPutObject(ctx, bucket, treeKey(tree, rel), filepath.Join(dir, filepath.FromSlash(rel)), minio.PutObjectOptions{}); err != nil {
 			return err
 		}
@@ -122,11 +95,9 @@ func PushTree(ctx context.Context, c *minio.Client, tree, dir string) error {
 	if _, err := c.PutObject(ctx, bucket, indexKey(tree), bytes.NewReader(body), int64(len(body)), minio.PutObjectOptions{ContentType: "application/json"}); err != nil {
 		return err
 	}
-	for rel := range remote {
-		if _, kept := local[rel]; !kept {
-			if err := c.RemoveObject(ctx, bucket, treeKey(tree, rel), minio.RemoveObjectOptions{}); err != nil {
-				return err
-			}
+	for _, rel := range droppedFiles(remote, local) {
+		if err := c.RemoveObject(ctx, bucket, treeKey(tree, rel), minio.RemoveObjectOptions{}); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -139,14 +110,7 @@ func readIndex(ctx context.Context, c *minio.Client, tree string) (treeIndex, er
 	}
 	defer obj.Close()
 	body, err := io.ReadAll(obj)
-	if minio.ToErrorResponse(err).Code == "NoSuchKey" {
-		return treeIndex{}, nil
-	}
-	if err != nil {
-		return nil, err
-	}
-	out := treeIndex{}
-	return out, json.Unmarshal(body, &out)
+	return decodeIndex(body, err)
 }
 
 func hashDir(dir string) (treeIndex, error) {
@@ -183,13 +147,4 @@ func fileSHA256(p string) (string, error) {
 		return "", err
 	}
 	return hex.EncodeToString(h.Sum(nil)), nil
-}
-
-func sortedKeys(m treeIndex) []string {
-	out := make([]string, 0, len(m))
-	for k := range m {
-		out = append(out, k)
-	}
-	sort.Strings(out)
-	return out
 }

@@ -4,14 +4,21 @@ package whisk
 
 import (
 	"context"
+	"errors"
+	"fmt"
+	"os"
+	"runtime"
+
+	"github.com/whisk-run/cli/internal/output"
 
 	"github.com/spf13/cobra"
+
+	"io"
 
 	"github.com/whisk-run/cli/doctor"
 	"github.com/whisk-run/cli/internal/api"
 	"github.com/whisk-run/cli/internal/config"
 	"github.com/whisk-run/contract/endpoints"
-	"io"
 )
 
 func doctorCmd(s *session) *cobra.Command {
@@ -24,40 +31,64 @@ func doctorCmd(s *session) *cobra.Command {
 }
 
 func (s *session) doctorOptions(fix bool) doctor.Options {
-	opts := doctor.Options{Dir: s.env.Dir, Fix: fix}
 	b, bound, _ := config.LoadBinding(s.env.Dir)
 	org, app := doctorTarget(b.Org, b.App, s.orgFlag, s.appFlag)
 	client, _, err := s.client()
 	if err != nil {
-		return opts
-	}
-	opts.Org, opts.App = org, app
-	opts.OtherApps = func(ctx context.Context) ([]doctor.OtherApp, error) {
-		orgs, err := packagesEverywhere(ctx, client)
-		return otherApps(orgs), doctorPlatformErr(err)
+		return doctor.Options{Dir: s.env.Dir, Fix: fix}
 	}
 	platform := doctorAsksPlatform(bound, s.orgFlag, s.appFlag)
-	if platform {
-		opts.Validate = func(ctx context.Context, m []byte) (api.Validation, error) {
-			v, err := client.Validate(ctx, org, app, m)
-			return v, doctorPlatformErr(err)
-		}
-		opts.Packages = func(ctx context.Context) (api.Packages, error) {
-			p, err := api.Call(ctx, client, endpoints.GetPackages, org, app)
-			return p, doctorPlatformErr(err)
-		}
-		opts.CheckLockfiles = func(ctx context.Context, files []api.Lockfile) (api.PackageCheck, error) {
-			c, err := client.CheckPackages(ctx, org, app, files)
-			return c, doctorPlatformErr(err)
-		}
+	return doctor.Options{
+		Dir: s.env.Dir, Fix: fix, Org: org, App: app,
+		OtherApps: func(ctx context.Context) ([]doctor.OtherApp, error) {
+			orgs, err := packagesEverywhere(ctx, client)
+			return otherApps(orgs), doctorPlatformErr(err)
+		},
+		Validate:       doctorValidate(platform, client, org, app),
+		Packages:       doctorPackages(platform, client, org, app),
+		CheckLockfiles: doctorLockfiles(platform, client, org, app),
+		BoundGitURL:    doctorGitURL(bound, client, b.Org, b.App),
 	}
-	if bound {
-		opts.BoundGitURL = func(ctx context.Context) (string, error) {
-			a, err := api.Call(ctx, client, endpoints.GetApp, b.Org, b.App)
-			return a.GitURL, doctorPlatformErr(err)
-		}
+}
+
+func doctorValidate(asked bool, client *api.Client, org, app string) func(context.Context, []byte) (api.Validation, error) {
+	if !asked {
+		return nil
 	}
-	return opts
+	return func(ctx context.Context, m []byte) (api.Validation, error) {
+		v, err := client.Validate(ctx, org, app, m)
+		return v, doctorPlatformErr(err)
+	}
+}
+
+func doctorPackages(asked bool, client *api.Client, org, app string) func(context.Context) (api.Packages, error) {
+	if !asked {
+		return nil
+	}
+	return func(ctx context.Context) (api.Packages, error) {
+		p, err := api.Call(ctx, client, endpoints.GetPackages, org, app)
+		return p, doctorPlatformErr(err)
+	}
+}
+
+func doctorLockfiles(asked bool, client *api.Client, org, app string) func(context.Context, []api.Lockfile) (api.PackageCheck, error) {
+	if !asked {
+		return nil
+	}
+	return func(ctx context.Context, files []api.Lockfile) (api.PackageCheck, error) {
+		c, err := client.CheckPackages(ctx, org, app, files)
+		return c, doctorPlatformErr(err)
+	}
+}
+
+func doctorGitURL(bound bool, client *api.Client, org, app string) func(context.Context) (string, error) {
+	if !bound {
+		return nil
+	}
+	return func(ctx context.Context) (string, error) {
+		a, err := api.Call(ctx, client, endpoints.GetApp, org, app)
+		return a.GitURL, doctorPlatformErr(err)
+	}
 }
 
 func (s *session) runDoctor(fix bool) error {
@@ -74,4 +105,18 @@ func (s *session) runDoctor(fix bool) error {
 		printReport(s.printer, s.env.Stdout, rep)
 	}
 	return verdict.Err
+}
+
+func doctorPlatformErr(err error) error {
+	var u *api.Unavailable
+	if errors.As(err, &u) {
+		if e := apiTLSUntrusted(u.Err, runtime.GOOS, os.Getenv); e != nil {
+			return fmt.Errorf("%s: %s %s", e.Code, e.Message, e.Fix)
+		}
+	}
+	return err
+}
+
+func printReport(p output.Printer, w io.Writer, rep doctor.Report) {
+	_, _ = io.WriteString(w, reportText(p, rep))
 }

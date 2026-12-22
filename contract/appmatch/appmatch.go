@@ -5,6 +5,8 @@ import (
 	"slices"
 	"strings"
 	"unicode"
+
+	"github.com/whisk-run/contract/over"
 )
 
 type App struct {
@@ -31,12 +33,7 @@ var fillerWords = map[string]bool{"the": true, "my": true, "our": true, "app": t
 
 func Words(s string) []string {
 	fields := strings.FieldsFunc(strings.ToLower(s), func(r rune) bool { return !unicode.IsLetter(r) && !unicode.IsDigit(r) })
-	kept := []string{}
-	for _, w := range fields {
-		if !fillerWords[w] {
-			kept = append(kept, w)
-		}
-	}
+	kept := over.Keep(fields, func(w string) bool { return !fillerWords[w] })
 	if len(kept) == 0 {
 		return fields
 	}
@@ -65,42 +62,27 @@ func Score(query string, a App) int {
 }
 
 func Find(query string, apps []App) []Match {
-	out := []Match{}
-	for _, a := range apps {
-		if s := Score(query, a); s > 0 {
-			out = append(out, Match{App: a, Score: s})
-		}
-	}
-	slices.SortStableFunc(out, func(x, y Match) int {
+	scored := over.Map(apps, func(a App) Match { return Match{App: a, Score: Score(query, a)} })
+	found := over.Keep(scored, func(m Match) bool { return m.Score > 0 })
+	return append([]Match{}, slices.SortedStableFunc(slices.Values(found), func(x, y Match) int {
 		return cmp.Or(cmp.Compare(y.Score, x.Score), cmp.Compare(x.App.Org, y.App.Org), cmp.Compare(x.App.Slug, y.App.Slug))
-	})
-	return out
+	})...)
 }
 
 func distance(a, b string) int {
 	y := []rune(b)
-	row := upTo(len(y))
-	for i, r := range []rune(a) {
-		row = nextRow(row, r, y, i+1)
-	}
-	return row[len(y)]
+	last := over.Fold([]rune(a), upTo(len(y)), func(row []int, r rune) []int { return nextRow(row, r, y) })
+	return last[len(y)]
 }
 
 func upTo(n int) []int {
-	out := make([]int, 0, n+1)
-	for j := range n + 1 {
-		out = append(out, j)
-	}
-	return out
+	return over.MapAt(make([]int, n+1), func(j, _ int) int { return j })
 }
 
-func nextRow(prev []int, r rune, y []rune, i int) []int {
-	row := make([]int, 0, len(prev))
-	row = append(row, i)
-	for j := 1; j <= len(y); j++ {
-		row = append(row, min(prev[j]+1, row[j-1]+1, prev[j-1]+cost(r, y[j-1])))
-	}
-	return row
+func nextRow(prev []int, r rune, y []rune) []int {
+	return over.Scan(y, prev[0]+1, func(j, left int, c rune) int {
+		return min(prev[j+1]+1, left+1, prev[j]+cost(r, c))
+	})
 }
 
 func cost(a, b rune) int {

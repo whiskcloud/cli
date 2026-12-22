@@ -2,7 +2,6 @@ package whisk
 
 import (
 	"fmt"
-	"io"
 	"slices"
 	"strconv"
 	"strings"
@@ -12,10 +11,8 @@ import (
 	"github.com/samber/lo"
 	"github.com/spf13/cobra"
 
-	"github.com/whisk-run/cli/internal/api"
 	"github.com/whisk-run/cli/internal/output"
 	"github.com/whisk-run/contract/apitypes"
-	"github.com/whisk-run/contract/endpoints"
 )
 
 type flagSetOptions struct {
@@ -100,70 +97,42 @@ func flagSetPatch(changed map[string]bool, o flagSetOptions, name string) (flagP
 	}, nil
 }
 
-func (s *session) setFlag(name string, change func(*apitypes.AppFlagRequest)) error {
-	client, org, app, err := s.appClient()
-	if err != nil {
-		return err
-	}
-	all, err := api.Call(s.ctx, client, endpoints.AppFlags, org, app)
-	if err != nil {
-		return wrap(err)
-	}
-	i := slices.IndexFunc(all.Items, func(f apitypes.AppFlag) bool { return f.Name == name })
+func flagNotDeclared(org, app, name string) error {
+	return output.New("NOT_FOUND", fmt.Sprintf("%s/%s's whisk.yaml in force declares no flag %s.", org, app, name),
+		"Add it under flags in whisk.yaml and deploy; whisk flags lists the declared flags.", map[string]any{"flag": name})
+}
+
+func declaredFlag(all []apitypes.AppFlag, org, app, name string) (apitypes.AppFlag, error) {
+	i := slices.IndexFunc(all, func(f apitypes.AppFlag) bool { return f.Name == name })
 	if i < 0 {
-		return output.New("NOT_FOUND", fmt.Sprintf("%s/%s's whisk.yaml in force declares no flag %s.", org, app, name),
-			"Add it under flags in whisk.yaml and deploy; whisk flags lists the declared flags.", map[string]any{"flag": name})
+		return apitypes.AppFlag{}, flagNotDeclared(org, app, name)
 	}
-	in := requestOfFlag(all.Items[i])
-	change(&in)
-	f, err := api.Send(s.ctx, client, endpoints.SetAppFlag, in, org, app, name)
-	if err != nil {
-		return wrap(err)
-	}
-	s.printer.Result(map[string]any{"org": org, "app": app, "flag": f}, func(w io.Writer) {
-		fmt.Fprintf(w, "%s is on for %s. Requests carry it within 30 seconds.\n", f.Name, flagReach(f))
-	})
-	return nil
+	return all[i], nil
 }
 
 func requestOfFlag(f apitypes.AppFlag) apitypes.AppFlagRequest {
-	groups := make([]string, 0, len(f.Groups))
-	for _, g := range f.Groups {
-		groups = append(groups, g.Name)
-	}
+	groups := lo.Map(f.Groups, func(g apitypes.FlagGroup, _ int) string { return g.Name })
 	return apitypes.AppFlagRequest{People: append([]string{}, f.People...), Groups: groups, Team: f.Team, Percent: f.Percent, Previews: f.Previews}
 }
 
 func splitFlagList(in []string) []string {
-	out := []string{}
-	for _, v := range in {
-		if v = strings.TrimSpace(v); v != "" {
-			out = append(out, v)
-		}
-	}
-	return out
+	return lo.FilterMap(in, func(v string, _ int) (string, bool) {
+		trimmed := strings.TrimSpace(v)
+		return trimmed, trimmed != ""
+	})
 }
 
 func flagReach(f apitypes.AppFlag) string {
 	if f.Percent >= 100 {
 		return "everyone"
 	}
-	var parts []string
-	if f.Team {
-		parts = append(parts, "the team")
-	}
-	if n := len(f.People); n > 0 {
-		parts = append(parts, countOf(n, "person", "people"))
-	}
-	for _, g := range f.Groups {
-		parts = append(parts, "group "+g.Name)
-	}
-	if f.Percent > 0 {
-		parts = append(parts, strconv.Itoa(f.Percent)+"% of everyone else")
-	}
-	if f.Previews {
-		parts = append(parts, "previews")
-	}
+	parts := slices.Concat(
+		lo.Ternary(f.Team, []string{"the team"}, nil),
+		lo.Ternary(len(f.People) > 0, []string{countOf(len(f.People), "person", "people")}, nil),
+		lo.Map(f.Groups, func(g apitypes.FlagGroup, _ int) string { return "group " + g.Name }),
+		lo.Ternary(f.Percent > 0, []string{strconv.Itoa(f.Percent) + "% of everyone else"}, nil),
+		lo.Ternary(f.Previews, []string{"previews"}, nil),
+	)
 	if len(parts) == 0 {
 		return "nobody"
 	}
@@ -174,21 +143,15 @@ func countOf(n int, one, many string) string {
 	return words.Count(n, one, many)
 }
 
-func printFlags(s *session, w io.Writer, out apitypes.AppFlagList) {
+func flagBlocks(out apitypes.AppFlagList) []reportBlock {
 	if len(out.Items) == 0 {
-		fmt.Fprintln(w, "No flags. Declare one under flags in whisk.yaml and deploy.")
-		return
+		return []reportBlock{{Text: "No flags. Declare one under flags in whisk.yaml and deploy."}}
 	}
-	rows := make([][]string, 0, len(out.Items))
-	for _, f := range out.Items {
-		removeBy := f.RemoveBy
-		if f.Overdue {
-			removeBy += " (passed)"
-		}
-		rows = append(rows, []string{f.Name, string(f.Kind), flagReach(f), removeBy})
+	table := reportBlock{Header: []string{"NAME", "KIND", "ON FOR", "REMOVE BY"}, Rows: lo.Map(out.Items, func(f apitypes.AppFlag, _ int) []string {
+		return []string{f.Name, string(f.Kind), flagReach(f), f.RemoveBy + lo.Ternary(f.Overdue, " (passed)", "")}
+	})}
+	if out.Included {
+		return []reportBlock{table}
 	}
-	s.printer.Table(w, []string{"NAME", "KIND", "ON FOR", "REMOVE BY"}, rows)
-	if !out.Included {
-		fmt.Fprintln(w, "The business's plan does not include flags, so every flag is off. An owner can choose a plan that includes them with whisk billing.")
-	}
+	return []reportBlock{table, {Text: "The business's plan does not include flags, so every flag is off. An owner can choose a plan that includes them with whisk billing."}}
 }

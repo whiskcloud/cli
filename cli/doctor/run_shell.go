@@ -4,10 +4,14 @@ package doctor
 
 import (
 	"context"
+	"os"
+	"path/filepath"
 	"slices"
 
 	"github.com/samber/lo"
+
 	"github.com/whisk-run/cli/internal/api"
+	"github.com/whisk-run/contract/over"
 )
 
 const fixPasses = 4
@@ -97,4 +101,33 @@ func askBoundURL(ctx context.Context, opts Options, repo Repo) (string, string) 
 		return "", "W006: the platform could not be asked for the bound app's repository (" + err.Error() + "); remote check skipped"
 	}
 	return u, ""
+}
+
+func askOtherApps(ctx context.Context, opts Options) (*OtherApps, []string) {
+	if opts.OtherApps == nil {
+		return nil, nil
+	}
+	apps, err := opts.OtherApps(ctx)
+	return SummariseOtherApps(apps, opts.Org, opts.App), otherAppsNotes(err)
+}
+
+func lockfiles(r Repo) []api.Lockfile {
+	return over.Fold(lockfileCandidates(r.Files), []api.Lockfile(nil), func(out []api.Lockfile, f File) []api.Lockfile {
+		return lockfileRead(r.Dir, out, f)
+	})
+}
+
+func lockfileRead(dir string, out []api.Lockfile, f File) []api.Lockfile {
+	full := len(out) == maxLockfiles
+	if full {
+		return out
+	}
+	if f.Content != nil {
+		return withLockfile(out, f.Path, f.Content)
+	}
+	b, err := os.ReadFile(filepath.Join(dir, filepath.FromSlash(f.Path)))
+	if err != nil {
+		return out
+	}
+	return withLockfile(out, f.Path, b)
 }

@@ -1,12 +1,9 @@
 package whisk
 
 import (
-	"bufio"
 	"errors"
 	"fmt"
-	"io"
 	"net/url"
-	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -14,50 +11,28 @@ import (
 	"github.com/samber/lo"
 	"github.com/spf13/cobra"
 
-	"github.com/whisk-run/cli/internal/api"
 	"github.com/whisk-run/cli/internal/config"
 	"github.com/whisk-run/cli/internal/gitcmd"
 	"github.com/whisk-run/cli/internal/output"
-	"github.com/whisk-run/cli/internal/safefile"
-	"github.com/whisk-run/contract/endpoints"
 )
 
 const excludePath = ".git/info/exclude"
 
-func excludeBinding(target string) error {
-	existing, err := os.ReadFile(filepath.Join(target, filepath.FromSlash(excludePath)))
-	if err != nil && !os.IsNotExist(err) {
-		return err
-	}
-	merged, changed := withExcluded(string(existing), "/"+config.BindingPath)
-	if !changed {
-		return nil
-	}
-	return safefile.Write(target, excludePath, []byte(merged), 0o644)
-}
-
 func withExcluded(existing, line string) (string, bool) {
-	for _, l := range strings.Split(existing, "\n") {
-		if strings.TrimSpace(l) == line {
-			return existing, false
-		}
+	if slices.ContainsFunc(strings.Split(existing, "\n"), func(l string) bool { return strings.TrimSpace(l) == line }) {
+		return existing, false
 	}
-	if existing != "" && !strings.HasSuffix(existing, "\n") {
-		existing += "\n"
-	}
-	return existing + line + "\n", true
+	return endedLine(existing) + line + "\n", true
 }
 
-func emptyOrMissing(dir string) bool {
-	entries, err := os.ReadDir(dir)
-	if os.IsNotExist(err) {
-		return true
+func endedLine(text string) string {
+	if text == "" || strings.HasSuffix(text, "\n") {
+		return text
 	}
-	return err == nil && len(entries) == 0
+	return text + "\n"
 }
 
-func gitOrigin(raw string) string {
-	u, err := url.Parse(raw)
+func originAt(raw string, u *url.URL, err error) string {
 	if err != nil || u.Host == "" {
 		return raw
 	}
@@ -67,7 +42,7 @@ func gitOrigin(raw string) string {
 func cloneConfig(origin, exe string, schannel bool) [][]string {
 	out := gitcmd.HelperPlan(gitcmd.HelperKey(origin), nil, gitcmd.HelperValues(exe))
 	if schannel {
-		out = append(out, []string{"http.sslBackend", "schannel"})
+		return slices.Concat(out, [][]string{{"http.sslBackend", "schannel"}})
 	}
 	return out
 }
@@ -77,9 +52,7 @@ func cloneFailed(res gitcmd.Result, host, goos string, triedSchannel bool) error
 	details := map[string]any{"git": tail}
 	switch gitcmd.Failure(res.Stderr, gitcmd.PushUnknown) {
 	case "tls":
-		e := tlsUntrusted(host, goos, triedSchannel, details)
-		e.Fix = strings.ReplaceAll(e.Fix, "whisk deploy again", "whisk clone again")
-		return e
+		return cloneUntrusted(tlsUntrusted(host, goos, triedSchannel, details))
 	case "network":
 		return output.New("PLATFORM_UNAVAILABLE", "git clone could not reach the platform: "+lastLine(tail), "Retry with backoff. Check WHISK_API if you meant another endpoint.", details)
 	case "auth":
@@ -89,6 +62,10 @@ func cloneFailed(res gitcmd.Result, host, goos string, triedSchannel bool) error
 		return output.New("GIT_UNPACK_FAILED", "The platform sent the code, and git on this computer could not unpack it: "+lastLine(tail), unpackFix(goos), details)
 	}
 	return output.New("GIT_CLONE_FAILED", fmt.Sprintf("git clone failed (exit %d): %s", res.ExitCode, lastLine(tail)), "Read details.git for git's own words. Check git version is 2.30 or newer and the folder is writable, then run whisk clone again; if it fails the same way, send whisk feedback with the output.", details)
+}
+
+func cloneUntrusted(e *output.Error) *output.Error {
+	return &output.Error{Code: e.Code, Message: e.Message, Fix: strings.ReplaceAll(e.Fix, "whisk deploy again", "whisk clone again"), Docs: e.Docs, Details: e.Details, Status: e.Status, Exit: e.Exit}
 }
 
 var unpackSigns = []string{
@@ -105,11 +82,10 @@ func unpackFailed(stderr string) bool {
 }
 
 func unpackFix(goos string) string {
-	fix := "The platform's side worked; the fault is on this computer. Clone into a folder on a local disk with free space, outside any synced folder, then run whisk clone again."
 	if goos == "windows" {
-		fix = "The platform's side worked; the fault is on this computer. On Windows this is most often antivirus or a synced folder (OneDrive) holding git's files while it unpacks: clone into a local folder outside OneDrive, such as C:\\src, or exclude that folder from real-time scanning, update Git for Windows, then run whisk clone again."
+		return "The platform's side worked; the fault is on this computer. On Windows this is most often antivirus or a synced folder (OneDrive) holding git's files while it unpacks: clone into a local folder outside OneDrive, such as C:\\src, or exclude that folder from real-time scanning, update Git for Windows, then run whisk clone again."
 	}
-	return fix
+	return "The platform's side worked; the fault is on this computer. Clone into a folder on a local disk with free space, outside any synced folder, then run whisk clone again."
 }
 
 func cloneRetry(stderr string) ([]string, string) {
@@ -122,46 +98,22 @@ func cloneRetry(stderr string) ([]string, string) {
 	return nil, ""
 }
 
-func (s *session) gitSecret(client *api.Client, cred config.Credential) (string, error) {
-	if client.Key == nil {
-		return cred.Token, nil
-	}
-	pw, err := api.Call(s.ctx, client, endpoints.GitPassword)
-	if err != nil {
-		return "", wrap(err)
-	}
-	return pw.Password, nil
+func credentialRefusal(err error) string {
+	e := signInError(err)
+	fix := lo.Ternary(e.Fix != "", "whisk: fix: "+gitLine(e.Fix)+"\n", "")
+	return "whisk: " + e.Code + ": " + gitLine(e.Message) + "\n" + fix
 }
 
-func credentialRefusal(err error) string {
+func signInError(err error) *output.Error {
 	var e *output.Error
-	if !errors.As(err, &e) {
-		e = &output.Error{Code: "AUTH_REQUIRED", Message: err.Error(), Fix: "Run whisk login, then run the git command again."}
+	if errors.As(err, &e) {
+		return e
 	}
-	out := "whisk: " + e.Code + ": " + gitLine(e.Message) + "\n"
-	if e.Fix != "" {
-		out += "whisk: fix: " + gitLine(e.Fix) + "\n"
-	}
-	return out
+	return &output.Error{Code: "AUTH_REQUIRED", Message: err.Error(), Fix: "Run whisk login, then run the git command again."}
 }
 
 func gitLine(s string) string {
 	return strings.Join(strings.Fields(s), " ")
-}
-
-func parseCredentialRequest(r io.Reader) map[string]string {
-	req := map[string]string{}
-	sc := bufio.NewScanner(r)
-	for sc.Scan() {
-		line := strings.TrimRight(sc.Text(), "\r")
-		if line == "" {
-			break
-		}
-		if k, v, ok := strings.Cut(line, "="); ok {
-			req[k] = v
-		}
-	}
-	return req
 }
 
 func credentialForUs(req map[string]string) bool {
@@ -273,4 +225,12 @@ func cloneArgs(st cloneState, act cloneAction, args []string) []string {
 
 func localConfigArgs(c []string) []string {
 	return slices.Concat([]string{"config", "--local"}, c)
+}
+
+func credentialFields(lines []string) map[string]string {
+	pairs := lo.FilterMap(lines, func(line string, _ int) (lo.Entry[string, string], bool) {
+		k, v, ok := strings.Cut(line, "=")
+		return lo.Entry[string, string]{Key: k, Value: v}, ok
+	})
+	return lo.SliceToMap(pairs, func(e lo.Entry[string, string]) (string, string) { return e.Key, e.Value })
 }

@@ -1,42 +1,50 @@
 package custom
 
+import (
+	"slices"
+
+	"github.com/whisk-run/contract/over"
+)
+
 func SQLRewrites(sql string) []SQLMove {
-	s := &sqlScan{made: map[string]bool{}, was: map[string]string{}}
-	var out []SQLMove
-	for _, st := range sqlStatements(sqlTokens(upOnly(sql))) {
-		c := &sqlCursor{t: st}
-		if c.words("alter", "table") {
-			out = append(out, s.rewrites(c)...)
+	ops := over.Flat(sqlStatements(sqlTokens(upOnly(sql))), func(st []sqlToken) []sqlOp {
+		return slices.Concat(rewriteOps(st), statementOps(st))
+	})
+	return over.Flat(sqlReplay(ops), func(s sqlScan) []SQLMove {
+		if s.moved && s.move.rewritten {
+			return []SQLMove{s.move.SQLMove}
 		}
-		s.statement(st)
-	}
-	return out
+		return nil
+	})
 }
 
-func (s *sqlScan) rewrites(c *sqlCursor) []SQLMove {
-	line := c.line()
-	c.words("if", "exists")
-	c.words("only")
-	name, ok := c.name()
-	if !ok || s.made[name] {
+func rewriteOps(st []sqlToken) []sqlOp {
+	c, ok := sqlCursor{t: st}.words("alter", "table")
+	if !ok {
 		return nil
 	}
-	c.skipParens()
-	c.punct("*")
-	var out []SQLMove
-	for _, action := range c.actions() {
-		a := &sqlCursor{t: action}
-		if !a.words("alter") {
-			continue
-		}
-		a.words("column")
-		col, ok := a.ident()
-		if !ok {
-			continue
-		}
-		if a.words("type") || a.words("set", "data", "type") {
-			out = append(out, SQLMove{Name: name + "." + col, Line: a.lineOr(line)})
-		}
+	line := c.line()
+	name, after, named := c.past("if", "exists").past("only").name()
+	if !named {
+		return nil
 	}
-	return out
+	return over.Flat(after.skipParens().pastPunct("*").actions(), func(a sqlCursor) []sqlOp { return retypeOps(a, name, line) })
+}
+
+func retypeOps(a sqlCursor, table string, line int) []sqlOp {
+	altered, ok := a.words("alter")
+	if !ok {
+		return nil
+	}
+	col, after, named := altered.past("column").ident()
+	if !named {
+		return nil
+	}
+	if typed, ok := after.words("type"); ok {
+		return []sqlOp{{kind: opRewrite, of: table, what: col, line: typed.lineOr(line)}}
+	}
+	if typed, ok := after.words("set", "data", "type"); ok {
+		return []sqlOp{{kind: opRewrite, of: table, what: col, line: typed.lineOr(line)}}
+	}
+	return nil
 }

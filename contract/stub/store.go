@@ -1,9 +1,13 @@
 package stub
 
 import (
-	"sort"
+	"cmp"
+	"maps"
+	"slices"
 	"sync"
 	"time"
+
+	"github.com/whisk-run/contract/over"
 )
 
 type webhookEvent struct {
@@ -49,29 +53,17 @@ func newStore() *store {
 	return &store{events: map[string]*webhookEvent{}, approvals: map[string]*approval{}, domains: newDomains(), files: map[string]*stubFile{}, addresses: []stubAddress{}}
 }
 
-func (s *store) putMail(m *sentMail) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.mails = append(s.mails, m)
-	if len(s.mails) > maxSent {
-		s.mails = s.mails[len(s.mails)-maxSent:]
-	}
+func lastMails(mails []*sentMail, m *sentMail) []*sentMail {
+	all := slices.Concat(mails, []*sentMail{m})
+	return all[max(len(all)-maxSent, 0):]
 }
 
-func (s *store) mailList() []*sentMail {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	out := make([]*sentMail, 0, len(s.mails))
-	for i := len(s.mails) - 1; i >= 0; i-- {
-		out = append(out, s.mails[i])
-	}
-	return out
+func newestMails(mails []*sentMail) []*sentMail {
+	return over.MapAt(mails, func(i int, _ *sentMail) *sentMail { return mails[len(mails)-1-i] })
 }
 
-func (s *store) mail(id string) (*sentMail, bool) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	for _, m := range s.mails {
+func mailByID(mails []*sentMail, id string) (*sentMail, bool) {
+	for _, m := range mails {
 		if m.ID == id {
 			return m, true
 		}
@@ -79,95 +71,35 @@ func (s *store) mail(id string) (*sentMail, bool) {
 	return nil, false
 }
 
-func (s *store) putFile(f *stubFile) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.files[f.ID] = f
-}
-
-func (s *store) file(id string) (*stubFile, bool) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	f, ok := s.files[id]
-	return f, ok
-}
-
-func (s *store) putEvent(e *webhookEvent) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.seq++
-	e.seq = s.seq
-	s.events[e.ID] = e
-}
-
-func (s *store) event(id string) (*webhookEvent, bool) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	e, ok := s.events[id]
-	return e, ok
-}
-
-func (s *store) eventsFor(source string) []webhookEvent {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	var out []webhookEvent
-	for _, e := range s.events {
-		if e.Source == source {
-			out = append(out, *e)
+func eventsFrom(events map[string]*webhookEvent, source string) []webhookEvent {
+	found := func(yield func(webhookEvent) bool) {
+		for _, id := range slices.Sorted(maps.Keys(events)) {
+			if e := events[id]; e.Source == source && !yield(*e) {
+				return
+			}
 		}
 	}
-	sort.Slice(out, func(i, j int) bool {
-		if !out[i].ReceivedAt.Equal(out[j].ReceivedAt) {
-			return out[i].ReceivedAt.Before(out[j].ReceivedAt)
-		}
-		return out[i].seq < out[j].seq
+	return slices.SortedFunc(found, func(a, b webhookEvent) int {
+		return cmp.Or(a.ReceivedAt.Compare(b.ReceivedAt), cmp.Compare(a.seq, b.seq))
 	})
-	return out
 }
 
-func (s *store) putApproval(a *approval) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if _, exists := s.approvals[a.ID]; !exists {
-		s.seq++
-		a.seq = s.seq
-		s.approvals[a.ID] = a
-	}
+func stillPending(a *approval, found bool) bool { return found && a.Status == "pending" }
+
+func decidedStatus(decision map[string]any) string {
+	status, _ := decision["decision"].(string)
+	return status
 }
 
-func (s *store) approval(id string) (*approval, bool) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	a, ok := s.approvals[id]
-	return a, ok
-}
-
-func (s *store) decide(id string, decision map[string]any) (*approval, bool) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	a, ok := s.approvals[id]
-	if !ok || a.Status != "pending" {
-		return a, false
-	}
-	a.Status, _ = decision["decision"].(string)
-	a.Decision = decision
-	return a, true
-}
-
-func (s *store) approvalList(status string) []approval {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	var out []approval
-	for _, a := range s.approvals {
-		if status == "" || a.Status == status {
-			out = append(out, *a)
+func approvalsWith(approvals map[string]*approval, status string) []approval {
+	found := func(yield func(approval) bool) {
+		for _, id := range slices.Sorted(maps.Keys(approvals)) {
+			if a := approvals[id]; (status == "" || a.Status == status) && !yield(*a) {
+				return
+			}
 		}
 	}
-	sort.Slice(out, func(i, j int) bool {
-		if !out[i].RequestedAt.Equal(out[j].RequestedAt) {
-			return out[i].RequestedAt.Before(out[j].RequestedAt)
-		}
-		return out[i].seq < out[j].seq
+	return slices.SortedFunc(found, func(a, b approval) int {
+		return cmp.Or(a.RequestedAt.Compare(b.RequestedAt), cmp.Compare(a.seq, b.seq))
 	})
-	return out
 }

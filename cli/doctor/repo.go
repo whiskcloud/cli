@@ -17,6 +17,7 @@ import (
 	"github.com/whisk-run/cli/internal/stack"
 	"github.com/whisk-run/cli/internal/textenc"
 	"github.com/whisk-run/contract/manifest"
+	"github.com/whisk-run/contract/over"
 )
 
 type File struct {
@@ -48,6 +49,18 @@ type Repo struct {
 	ForkErr     string
 	Undeployed  []string
 	Packed      Packed
+
+	parsed  parsedRepo
+	secrets secretScan
+}
+
+func (r Repo) with(undeployed []string, parsed parsedRepo, secrets secretScan) Repo {
+	return Repo{
+		Dir: r.Dir, Files: r.Files, IsGit: r.IsGit, GitOK: r.GitOK, Stack: r.Stack,
+		ManifestSrc: r.ManifestSrc, ManifestNode: r.ManifestNode, Manifest: r.Manifest, ManifestErr: r.ManifestErr, HasManifest: r.HasManifest,
+		Binding: r.Binding, WhiskRemote: r.WhiskRemote, Fork: r.Fork, ForkErr: r.ForkErr, Packed: r.Packed,
+		Undeployed: undeployed, parsed: parsed, secrets: secrets,
+	}
 }
 
 const contentCap = 4 << 20
@@ -55,16 +68,12 @@ const contentCap = 4 << 20
 const headSize = 16
 
 func FileOf(p string, tracked bool, raw []byte) File {
-	f := File{Path: p, Tracked: tracked, Size: int64(len(raw))}
-	content := textenc.Decode(raw)
-	f.UTF16 = len(raw) >= 2 && (raw[0] == 0xFF && raw[1] == 0xFE || raw[0] == 0xFE && raw[1] == 0xFF)
+	content, size := textenc.Decode(raw), int64(len(raw))
+	utf16 := len(raw) >= 2 && (raw[0] == 0xFF && raw[1] == 0xFE || raw[0] == 0xFE && raw[1] == 0xFF)
 	if isBinary(content) {
-		f.Binary = true
-		f.Head = content[:min(len(content), headSize)]
-		return f
+		return File{Path: p, Tracked: tracked, Size: size, UTF16: utf16, Binary: true, Head: content[:min(len(content), headSize)]}
 	}
-	f.Content = content
-	return f
+	return File{Path: p, Tracked: tracked, Size: size, UTF16: utf16, Content: content}
 }
 
 func sortedFiles(files []File) []File {
@@ -177,11 +186,7 @@ const (
 )
 
 func isBinary(b []byte) bool {
-	head := b
-	if len(head) > 8000 {
-		head = head[:8000]
-	}
-	return bytes.IndexByte(head, 0) >= 0
+	return bytes.IndexByte(b[:min(len(b), 8000)], 0) >= 0
 }
 
 func (r Repo) Read(p string) []byte {
@@ -203,27 +208,15 @@ func (r Repo) Has(p string) bool {
 }
 
 func (r Repo) Code(lang stack.Lang) []File {
-	var out []File
-	for _, f := range r.Files {
-		if f.Content == nil || stack.LangOf(f.Path) != lang || stack.IsTest(f.Path) || stack.IsVendored(f.Path) || undeployed(f.Path, r.Undeployed) {
-			continue
-		}
-		out = append(out, f)
-	}
-	return out
+	return over.Keep(r.Files, func(f File) bool {
+		return f.Content != nil && stack.LangOf(f.Path) == lang && !stack.IsTest(f.Path) && !stack.IsVendored(f.Path) && !undeployed(f.Path, r.Undeployed)
+	})
 }
 
 func (r Repo) AllCode() []File {
-	var out []File
-	for _, l := range []stack.Lang{stack.JS, stack.PY, stack.GO} {
-		out = append(out, r.Code(l)...)
-	}
-	return out
+	return slices.Concat(lo.Map([]stack.Lang{stack.JS, stack.PY, stack.GO}, func(l stack.Lang, _ int) []File { return r.Code(l) })...)
 }
 
 func lineAt(content []byte, offset int) int {
-	if offset > len(content) {
-		offset = len(content)
-	}
-	return bytes.Count(content[:offset], []byte{'\n'}) + 1
+	return bytes.Count(content[:min(offset, len(content))], []byte{'\n'}) + 1
 }

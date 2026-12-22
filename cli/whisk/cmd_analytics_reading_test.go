@@ -10,7 +10,7 @@ import (
 
 func TestStepRowsNumberVisits(t *testing.T) {
 	at := time.Date(2026, 11, 6, 1, 0, 0, 0, time.UTC)
-	rows := stepRows([]api.AnalyticsStep{{At: at, Kind: "view", Path: "/", Visit: "b"}, {At: at, Kind: "view", Path: "/x", Visit: "a"}, {At: at, Kind: "event", Event: "e", Visit: "b"}})
+	rows := stepRows([]api.AnalyticsStep{{At: at, Kind: "view", Path: "/", Visit: "b"}, {At: at, Kind: "view", Path: "/x", Visit: "a"}, {At: at, Kind: "event", Event: "e", Visit: "b"}}, time.UTC)
 	if rows[0][1] != "1" || rows[1][1] != "2" || rows[2][1] != "1" || rows[2][2] != "sent e" || rows[0][4] != "-" && rows[0][4] != "—" {
 		t.Errorf("stepRows = %v", rows)
 	}

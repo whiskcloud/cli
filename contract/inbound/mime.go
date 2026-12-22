@@ -2,13 +2,13 @@ package inbound
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
 	"mime"
 	"mime/multipart"
-	"mime/quotedprintable"
 	"net/mail"
 	"strings"
 	"time"
@@ -153,21 +153,15 @@ func decodeTransfer(encoding string, body []byte) []byte {
 			}
 			return r
 		}, body)
-		out := make([]byte, base64.StdEncoding.DecodedLen(len(clean)))
-		n, err := base64.StdEncoding.Decode(out, clean)
-		if err != nil {
-			if n2, err2 := base64.RawStdEncoding.Decode(out, bytes.TrimRight(clean, "=")); err2 == nil {
-				return out[:n2]
-			}
-			return body
+		if out, err := base64.StdEncoding.AppendDecode(nil, clean); err == nil {
+			return out
 		}
-		return out[:n]
+		if out, err := base64.RawStdEncoding.AppendDecode(nil, bytes.TrimRight(clean, "=")); err == nil {
+			return out
+		}
+		return body
 	case "quoted-printable":
-		out, err := io.ReadAll(quotedprintable.NewReader(bytes.NewReader(body)))
-		if err != nil {
-			return body
-		}
-		return out
+		return unquoted(body)
 	}
 	return body
 }
@@ -235,37 +229,29 @@ func firstNonEmpty(a, b string) string {
 	return b
 }
 
-func defaultName(ctype string, n int) string {
-	ext := ".bin"
-	switch {
-	case ctype == "message/rfc822":
-		ext = ".eml"
-	case ctype == "text/calendar":
-		ext = ".ics"
-	default:
-		if exts, _ := mime.ExtensionsByType(ctype); len(exts) > 0 {
-			ext = exts[0]
-		}
-	}
-	return fmt.Sprintf("attachment-%d%s", n, ext)
+func SafeName(name string) string {
+	kept := strings.Trim(strings.Map(safeRune, name), ".")
+	return cmp.Or(kept[max(len(kept)-100, 0):], "file")
 }
 
-func SafeName(name string) string {
-	var b strings.Builder
-	for _, r := range name {
-		switch {
-		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9', r == '.', r == '-', r == '_':
-			b.WriteRune(r)
-		case r == ' ':
-			b.WriteByte('-')
-		}
+func safeRune(r rune) rune {
+	switch {
+	case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9', r == '.', r == '-', r == '_':
+		return r
+	case r == ' ':
+		return '-'
 	}
-	out := strings.Trim(b.String(), ".")
-	if len(out) > 100 {
-		out = out[len(out)-100:]
+	return -1
+}
+
+func extension(ctype string, known []string) string {
+	switch {
+	case ctype == "message/rfc822":
+		return ".eml"
+	case ctype == "text/calendar":
+		return ".ics"
+	case len(known) > 0:
+		return known[0]
 	}
-	if out == "" {
-		out = "file"
-	}
-	return out
+	return ".bin"
 }

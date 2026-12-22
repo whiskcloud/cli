@@ -1,7 +1,6 @@
 package whisk
 
 import (
-	"bytes"
 	"fmt"
 	"maps"
 	"slices"
@@ -12,7 +11,6 @@ import (
 
 	"github.com/samber/lo"
 	"github.com/spf13/cobra"
-	"gopkg.in/yaml.v3"
 
 	"github.com/whisk-run/cli/doctor"
 	"github.com/whisk-run/cli/internal/output"
@@ -28,12 +26,13 @@ type unreadable struct {
 func changesResult(ch doctor.Changes) map[string]any {
 	changes := ch.Changes
 	if changes == nil {
-		changes = []custom.Change{}
+		return changesResultOf(ch, []custom.Change{})
 	}
-	bad := []unreadable{}
-	for _, p := range slices.Sorted(maps.Keys(ch.Problems)) {
-		bad = append(bad, unreadable{p, ch.Problems[p]})
-	}
+	return changesResultOf(ch, changes)
+}
+
+func changesResultOf(ch doctor.Changes, changes []custom.Change) map[string]any {
+	bad := lo.Map(slices.Sorted(maps.Keys(ch.Problems)), func(p string, _ int) unreadable { return unreadable{p, ch.Problems[p]} })
 	return map[string]any{"release": ch.Fork.Release, "base": ch.Fork.Base, "changes": changes, "unreadable": bad, "uncovered": nonNilStrings(ch.Uncovered)}
 }
 
@@ -59,38 +58,24 @@ func them(n int) string {
 }
 
 func drafted(c custom.Change, uncovered []string, asked string, checks []string) custom.Change {
-	out := custom.Change{Name: c.Name, Asked: c.Asked, Touches: appendNew(slices.Clone(c.Touches), uncovered), Checks: appendNew(slices.Clone(c.Checks), checks)}
-	if asked != "" {
-		out.Asked = asked
+	touches := appendNew(c.Touches, uncovered)
+	named := appendNew(c.Checks, checks)
+	return custom.Change{Name: c.Name, Asked: lo.CoalesceOrEmpty(asked, c.Asked), Touches: touches, Checks: checksOrTests(named, uncovered)}
+}
+
+func checksOrTests(named, uncovered []string) []string {
+	if len(named) > 0 {
+		return named
 	}
-	if len(out.Checks) == 0 {
-		out.Checks = appendNew(nil, slices.DeleteFunc(slices.Clone(uncovered), func(p string) bool { return !stack.IsTest(p) }))
-	}
-	return out
+	return appendNew(nil, lo.Filter(uncovered, func(p string, _ int) bool { return stack.IsTest(p) }))
 }
 
 func appendNew(list, more []string) []string {
-	for _, m := range more {
-		if !slices.Contains(list, m) {
-			list = append(list, m)
-		}
+	added := lo.Without(lo.Uniq(more), list...)
+	if len(added) == 0 {
+		return list
 	}
-	return list
-}
-
-func recordYAML(c custom.Change) ([]byte, error) {
-	var b bytes.Buffer
-	enc := yaml.NewEncoder(&b)
-	enc.SetIndent(2)
-	err := enc.Encode(struct {
-		Asked   string   `yaml:"asked"`
-		Touches []string `yaml:"touches"`
-		Checks  []string `yaml:"checks"`
-	}{c.Asked, nonNilStrings(c.Touches), nonNilStrings(c.Checks)})
-	if err == nil {
-		err = enc.Close()
-	}
-	return b.Bytes(), err
+	return slices.Concat(list, added)
 }
 
 func changesCommand(run func(*cobra.Command, []string) error) *cobra.Command {
@@ -168,11 +153,7 @@ func findChange(changes []custom.Change, name string) *custom.Change {
 
 func planDraft(name, asked string, checks []string, existing *custom.Change, uncovered []string, recordProblems []custom.Problem, release string) (custom.Change, *output.Error) {
 	file := custom.RecordPath(name)
-	base := custom.Change{Name: name}
-	if existing != nil {
-		base = *existing
-	}
-	c := drafted(base, uncovered, asked, checks)
+	c := drafted(baseChange(name, existing), uncovered, asked, checks)
 	switch {
 	case len(recordProblems) > 0:
 		return c, output.New("INVALID_REQUEST", fmt.Sprintf("%s is there and cannot be read: it %s.", file, recordProblems[0].Message),
@@ -188,6 +169,13 @@ func planDraft(name, asked string, checks []string, existing *custom.Change, unc
 			"Write the test, then pass it with --check <test>, such as --check custom/server/test/warehouse.test.ts.", map[string]any{"name": name, "files": nonNilStrings(c.Touches)})
 	}
 	return c, nil
+}
+
+func baseChange(name string, existing *custom.Change) custom.Change {
+	if existing != nil {
+		return *existing
+	}
+	return custom.Change{Name: name}
 }
 
 func whiskSQLOf(uncovered []string) []string {

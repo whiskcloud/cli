@@ -1,11 +1,9 @@
 package stub
 
 import (
-	"context"
 	"time"
 
 	"github.com/whisk-run/contract/inbound"
-	"github.com/whisk-run/contract/run"
 )
 
 type hooks struct {
@@ -20,13 +18,6 @@ func newHooks(s *stub) *hooks {
 const deliveryTimeout = 5 * time.Minute
 
 const postTimeout = 30 * time.Second
-
-func (h *hooks) deliverLater(ctx context.Context, id string) {
-	run.Detach(ctx, "webhook delivery", deliveryTimeout, func(ctx context.Context) error {
-		h.deliver(ctx, id)
-		return nil
-	})
-}
 
 func (s *stub) handlerFor(source string) (string, bool) {
 	if w, ok := s.manifest.WebhookByName(source); ok {

@@ -10,6 +10,7 @@ import (
 
 	werrors "github.com/whisk-run/contract/errors"
 	"github.com/whisk-run/contract/inbound"
+	"github.com/whisk-run/contract/over"
 )
 
 type stubAddress struct {
@@ -81,12 +82,7 @@ func withAddress(list []stubAddress, a stubAddress) []stubAddress {
 }
 
 func withoutAddress(list []stubAddress, id string) ([]stubAddress, error) {
-	kept := []stubAddress{}
-	for _, a := range list {
-		if a.ID != id {
-			kept = append(kept, a)
-		}
-	}
+	kept := append([]stubAddress{}, over.Keep(list, func(a stubAddress) bool { return a.ID != id })...)
 	if len(kept) == len(list) {
 		return list, stubError{404, werrors.New("NOT_FOUND", "The address was not found.", "List the app's addresses for their ids.", nil)}
 	}
@@ -113,12 +109,8 @@ func requestedAddress(body []byte) (addressRequest, error) {
 }
 
 func addressPage(list []stubAddress, name, cursor string, limit int) ([]stubAddress, string) {
-	var kept []stubAddress
-	for _, a := range slices.SortedFunc(slices.Values(list), func(a, b stubAddress) int { return strings.Compare(a.Name, b.Name) }) {
-		if a.Name == name || (name == "" && a.Name > cursor) {
-			kept = append(kept, a)
-		}
-	}
+	sorted := slices.SortedFunc(slices.Values(list), func(a, b stubAddress) int { return strings.Compare(a.Name, b.Name) })
+	kept := over.Keep(sorted, func(a stubAddress) bool { return a.Name == name || (name == "" && a.Name > cursor) })
 	if len(kept) <= limit {
 		return kept, ""
 	}

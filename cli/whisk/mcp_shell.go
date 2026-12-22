@@ -19,8 +19,7 @@ func (m *mcpServer) handle(ctx context.Context, line []byte, send func(any)) (rp
 }
 
 func progressTo(token any, send func(any)) func(int, string) {
-	reports := token != nil && send != nil
-	if reports {
+	if token != nil && send != nil {
 		return func(n int, message string) { send(progressNote(token, n, message)) }
 	}
 	return nil

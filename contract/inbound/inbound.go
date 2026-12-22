@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/whisk-run/contract/manifest"
+	"github.com/whisk-run/contract/over"
 )
 
 const (
@@ -62,15 +63,15 @@ type Target struct {
 
 func Route(recipients []string, receiving string) []Target {
 	domain := strings.ToLower(strings.TrimSuffix(receiving, "."))
-	out := []Target{}
-	for _, r := range recipients {
-		t, ok := route(addressOf(r), domain)
-		if !ok || slices.ContainsFunc(out, func(o Target) bool { return o.Address == t.Address }) {
-			continue
+	routed := over.Flat(recipients, func(r string) []Target {
+		if t, ok := route(addressOf(r), domain); ok {
+			return []Target{t}
 		}
-		out = append(out, t)
-	}
-	return out
+		return nil
+	})
+	return append([]Target{}, over.KeepAt(routed, func(i int, t Target) bool {
+		return !slices.ContainsFunc(routed[:i], func(o Target) bool { return o.Address == t.Address })
+	})...)
 }
 
 func route(addr, receiving string) (Target, bool) {
@@ -78,16 +79,17 @@ func route(addr, receiving string) (Target, bool) {
 	if at <= 0 || at == len(addr)-1 {
 		return Target{}, false
 	}
-	local, domain := addr[:at], addr[at+1:]
-	local, tag, _ := strings.Cut(local, "+")
+	domain := addr[at+1:]
+	local, tag, _ := strings.Cut(addr[:at], "+")
 	if domain != receiving {
 		return Target{Address: addr, Tag: tag, Domain: domain, Name: local}, true
 	}
 	parts := strings.Split(local, ".")
-	if !slices.ContainsFunc(parts, func(p string) bool { return !IsSlug(p) }) && len(parts) == 2 {
+	slugs := !slices.ContainsFunc(parts, func(p string) bool { return !IsSlug(p) })
+	switch {
+	case slugs && len(parts) == 2:
 		return Target{Address: addr, Tag: tag, App: parts[0], Org: parts[1]}, true
-	}
-	if !slices.ContainsFunc(parts, func(p string) bool { return !IsSlug(p) }) && len(parts) == 3 {
+	case slugs && len(parts) == 3:
 		return Target{Address: addr, Tag: tag, Name: parts[0], App: parts[1], Org: parts[2]}, true
 	}
 	return Target{}, false
@@ -204,30 +206,37 @@ type Delivery struct {
 }
 
 func Build(m Message, t Target, raw File, files []File, auth map[string]string, receivedAt time.Time) Delivery {
-	d := Delivery{
+	text, textTruncated := cut(m.Text, MaxBodyBytes)
+	html, htmlTruncated := cut(m.HTML, MaxBodyBytes)
+	return Delivery{
 		MessageID: m.MessageID, From: m.From, FromAddress: addressOf(m.From), To: orEmpty(m.To), Cc: orEmpty(m.Cc),
 		ReplyTo: m.ReplyTo, Recipient: t.Address, Tag: t.Tag, Name: t.Name, Label: t.Label, Subject: m.Subject, InReplyTo: m.InReplyTo,
 		References: orEmpty(m.References), Raw: raw, Attachments: attachmentFiles(m.Attachments, files), ReceivedAt: receivedAt.UTC(),
 		AttachmentsOmitted: max(len(m.Attachments)-len(files), 0),
+		Date:               dateOf(m.Date), Text: text, TextTruncated: textTruncated, HTML: html, HTMLTruncated: htmlTruncated,
+		Authentication: given(auth),
 	}
-	if !m.Date.IsZero() {
-		at := m.Date.UTC()
-		d.Date = &at
+}
+
+func dateOf(sent time.Time) *time.Time {
+	if sent.IsZero() {
+		return nil
 	}
-	d.Text, d.TextTruncated = cut(m.Text, MaxBodyBytes)
-	d.HTML, d.HTMLTruncated = cut(m.HTML, MaxBodyBytes)
-	if len(auth) > 0 {
-		d.Authentication = auth
+	at := sent.UTC()
+	return &at
+}
+
+func given(auth map[string]string) map[string]string {
+	if len(auth) == 0 {
+		return nil
 	}
-	return d
+	return auth
 }
 
 func attachmentFiles(attachments []Attachment, files []File) []AttachmentFile {
-	out := []AttachmentFile{}
-	for i, a := range attachments[:min(len(attachments), len(files))] {
-		out = append(out, AttachmentFile{File: files[i], Filename: a.Filename, ContentID: a.ContentID, Inline: a.Inline})
-	}
-	return out
+	return over.MapAt(attachments[:min(len(attachments), len(files))], func(i int, a Attachment) AttachmentFile {
+		return AttachmentFile{File: files[i], Filename: a.Filename, ContentID: a.ContentID, Inline: a.Inline}
+	})
 }
 
 func cut(s string, n int) (string, bool) {

@@ -2,36 +2,19 @@ package doctor
 
 import (
 	"fmt"
+	"slices"
 	"strings"
-	"sync"
 
+	"github.com/samber/lo"
 	"github.com/spf13/viper"
 	"github.com/zricethezav/gitleaks/v8/config"
-	"github.com/zricethezav/gitleaks/v8/detect"
+	"github.com/zricethezav/gitleaks/v8/report"
 )
 
 type secretHit struct {
 	Rule string
 	File string
 	Line int
-}
-
-var configs sync.Map
-
-func newDetector(r Repo) (*detect.Detector, error) {
-	src := r.Read(".gitleaks.toml")
-	if src == nil {
-		src = []byte(config.DefaultConfig)
-	}
-	cfg, err := gitleaksConfig(string(src))
-	if err != nil {
-		return nil, err
-	}
-	d := detect.NewDetector(cfg)
-	if r.Has(".gitleaksignore") {
-		_ = d.AddGitleaksIgnore(r.Dir + "/.gitleaksignore")
-	}
-	return d, nil
 }
 
 func gitleaksConfig(src string) (config.Config, error) {
@@ -55,33 +38,32 @@ func gitleaksConfig(src string) (config.Config, error) {
 	return cfg, nil
 }
 
-func secretFindings(r Repo) ([]secretHit, error) {
-	d, err := newDetector(r)
-	if err != nil {
-		return nil, err
+func gitleaksSource(r Repo) string {
+	if src := r.Read(".gitleaks.toml"); src != nil {
+		return string(src)
 	}
-	var out []secretHit
-	for _, f := range r.Files {
-		if !f.Tracked || f.Content == nil || f.Path == ".gitleaks.toml" {
-			continue
-		}
-		for _, finding := range d.Detect(detect.Fragment{Raw: string(f.Content), FilePath: f.Path}) { //nolint:staticcheck
-			out = append(out, secretHit{Rule: finding.RuleID, File: f.Path, Line: finding.StartLine + 1})
-		}
-	}
-	return out, nil
+	return config.DefaultConfig
+}
+
+func scannedForSecrets(f File) bool {
+	return f.Tracked && f.Content != nil && f.Path != ".gitleaks.toml"
+}
+
+func secretsIn(file string, findings []report.Finding) []secretHit {
+	return lo.Map(findings, func(finding report.Finding, _ int) secretHit {
+		return secretHit{Rule: finding.RuleID, File: file, Line: finding.StartLine + 1}
+	})
 }
 
 func envExampleClean(content []byte) bool {
-	for _, line := range strings.Split(string(content), "\n") {
-		t := strings.TrimSpace(line)
-		if t == "" || strings.HasPrefix(t, "#") {
-			continue
-		}
-		_, value, ok := strings.Cut(t, "=")
-		if !ok || strings.TrimSpace(value) != "" {
-			return false
-		}
+	return !slices.ContainsFunc(strings.Split(string(content), "\n"), assignsValue)
+}
+
+func assignsValue(line string) bool {
+	t := strings.TrimSpace(line)
+	if t == "" || strings.HasPrefix(t, "#") {
+		return false
 	}
-	return true
+	_, value, ok := strings.Cut(t, "=")
+	return !ok || strings.TrimSpace(value) != ""
 }

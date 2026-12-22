@@ -1,7 +1,6 @@
 package webhook
 
 import (
-	"crypto/hmac"
 	"crypto/sha1"
 	"crypto/sha256"
 	"crypto/sha512"
@@ -11,17 +10,15 @@ import (
 	"errors"
 	"fmt"
 	"hash"
+	"maps"
 	"net/http"
 	"net/url"
 	"regexp"
-	"sort"
-	"strconv"
+	"slices"
 	"strings"
 	"time"
 
-	"gopkg.in/yaml.v3"
-
-	"github.com/whisk-run/contract"
+	"github.com/whisk-run/contract/over"
 )
 
 const (
@@ -68,11 +65,8 @@ func (p Preset) Check() error {
 		return errors.New("tolerance_seconds needs a timestamp source")
 	}
 	for _, re := range []string{p.SignaturePattern, sourcePattern(p.Timestamp), sourcePattern(p.ID)} {
-		if re == "" {
-			continue
-		}
-		if _, err := regexp.Compile(re); err != nil {
-			return fmt.Errorf("pattern %q does not compile: %v", re, err)
+		if err := checkPattern(re); err != nil {
+			return err
 		}
 	}
 	switch p.TimestampFormat {
@@ -90,6 +84,16 @@ func (p Preset) Check() error {
 	return nil
 }
 
+func checkPattern(re string) error {
+	if re == "" {
+		return nil
+	}
+	if _, err := regexp.Compile(re); err != nil {
+		return fmt.Errorf("pattern %q does not compile: %v", re, err)
+	}
+	return nil
+}
+
 func sourcePattern(s *HeaderSource) string {
 	if s == nil {
 		return ""
@@ -100,47 +104,22 @@ func sourcePattern(s *HeaderSource) string {
 var rePlaceholder = regexp.MustCompile(`\{([a-z_]+)\}`)
 
 func placeholders(tpl string) []string {
-	var out []string
-	for _, m := range rePlaceholder.FindAllStringSubmatch(tpl, -1) {
-		out = append(out, m[1])
-	}
-	return out
+	return over.Map(rePlaceholder.FindAllStringSubmatch(tpl, -1), func(m []string) string { return m[1] })
 }
 
-var loaded = func() map[string]Preset {
-	m, err := Load(contract.PresetsYAML)
-	if err != nil {
-		panic("webhook-presets.yaml: " + err.Error())
-	}
-	return m
-}()
-
-func Presets() map[string]Preset { return loaded }
-
-func Load(src []byte) (map[string]Preset, error) {
-	var raw map[string]Preset
-	if err := yaml.Unmarshal(src, &raw); err != nil {
-		return nil, err
-	}
-	for name, p := range raw {
+func checkAll(presets map[string]Preset) error {
+	for _, name := range slices.Sorted(maps.Keys(presets)) {
 		if name == PresetHMAC || name == PresetToken {
 			continue
 		}
-		if err := p.Check(); err != nil {
-			return nil, fmt.Errorf("preset %s: %w", name, err)
+		if err := presets[name].Check(); err != nil {
+			return fmt.Errorf("preset %s: %w", name, err)
 		}
 	}
-	return raw, nil
+	return nil
 }
 
-func Names() []string {
-	out := make([]string, 0, len(loaded))
-	for k := range loaded {
-		out = append(out, k)
-	}
-	sort.Strings(out)
-	return out
-}
+func Names() []string { return append([]string{}, slices.Sorted(maps.Keys(loaded))...) }
 
 type Verdict struct {
 	Verified bool   `json:"verified"`
@@ -155,66 +134,105 @@ type Request struct {
 	Body   []byte
 }
 
-func Verify(p Preset, secret string, req Request, now time.Time) Verdict {
-	if secret == "" {
-		return Verdict{Reason: "no_secret"}
-	}
-	sigHeader := req.Header.Get(p.Header)
-	if sigHeader == "" {
-		return Verdict{Reason: "missing_signature"}
-	}
-	vars := map[string]string{"body": string(req.Body), "method": strings.ToUpper(req.Method), "url": req.URL}
-	if strings.Contains(p.Payload, "{form_sorted}") {
-		vars["form_sorted"] = formSorted(req.Body)
-	}
-	verdict := Verdict{}
-	if p.Timestamp != nil {
-		ts, ok := extract(p.Timestamp, sigHeader, req.Header)
-		if !ok {
-			return Verdict{Reason: "missing_timestamp"}
-		}
-		vars["timestamp"] = ts
-		if p.ToleranceSeconds > 0 {
-			t, err := parseTimestamp(ts, p.TimestampFormat)
-			if err != nil {
-				return Verdict{Reason: "bad_timestamp"}
-			}
-			if d := now.Sub(t); d > time.Duration(p.ToleranceSeconds)*time.Second || d < -time.Duration(p.ToleranceSeconds)*time.Second {
-				return Verdict{Reason: "stale_timestamp"}
-			}
-		}
-	}
-	if p.ID != nil {
-		id, ok := extract(p.ID, sigHeader, req.Header)
-		if !ok {
-			return Verdict{Reason: "missing_id"}
-		}
-		vars["id"] = id
-		verdict.ID = id
-	}
-	payload := rePlaceholder.ReplaceAllStringFunc(p.Payload, func(ph string) string { return vars[ph[1:len(ph)-1]] })
-	expected := mac(p.Algorithm, secret, payload)
-	for _, candidate := range candidates(p, sigHeader) {
-		got, err := decode(p.Encoding, candidate)
-		if err != nil {
-			continue
-		}
-		if len(expected) > 0 && subtle.ConstantTimeCompare(got, expected) == 1 {
-			verdict.Verified = true
-			return verdict
-		}
-	}
-	verdict.Reason = "signature_mismatch"
-	return verdict
+func signedVars(req Request, form, timestamp, id string) map[string]string {
+	return map[string]string{"body": string(req.Body), "method": strings.ToUpper(req.Method), "url": req.URL, "timestamp": timestamp, "id": id, "form_sorted": form}
 }
 
-func Sign(p Preset, secret string, req Request, timestamp, id string) string {
-	vars := map[string]string{"body": string(req.Body), "method": strings.ToUpper(req.Method), "url": req.URL, "timestamp": timestamp, "id": id}
+func payloadOf(tpl string, vars map[string]string) string {
+	return rePlaceholder.ReplaceAllStringFunc(tpl, func(ph string) string { return vars[ph[1:len(ph)-1]] })
+}
+
+func formBody(p Preset, body []byte) string {
 	if strings.Contains(p.Payload, "{form_sorted}") {
-		vars["form_sorted"] = formSorted(req.Body)
+		return string(body)
 	}
-	payload := rePlaceholder.ReplaceAllStringFunc(p.Payload, func(ph string) string { return vars[ph[1:len(ph)-1]] })
-	sig := encode(p.Encoding, mac(p.Algorithm, secret, payload))
+	return ""
+}
+
+type stamp struct {
+	value string
+	found bool
+}
+
+func stampOf(p Preset, secret string, h http.Header) stamp {
+	sigHeader := h.Get(p.Header)
+	if p.Timestamp == nil || secret == "" || sigHeader == "" {
+		return stamp{}
+	}
+	value, found := extract(p.Timestamp, sigHeader, h)
+	return stamp{value, found}
+}
+
+type signed struct {
+	refusal string
+	id      string
+	payload string
+}
+
+type received struct {
+	req       Request
+	secret    string
+	form      string
+	stamp     stamp
+	stampedAt time.Time
+	stampErr  error
+	now       time.Time
+}
+
+func prepare(p Preset, r received) signed {
+	sigHeader := r.req.Header.Get(p.Header)
+	switch {
+	case r.secret == "":
+		return signed{refusal: "no_secret"}
+	case sigHeader == "":
+		return signed{refusal: "missing_signature"}
+	}
+	if refusal := timeRefusal(p, r); refusal != "" {
+		return signed{refusal: refusal}
+	}
+	if p.ID == nil {
+		return signed{payload: payloadOf(p.Payload, signedVars(r.req, r.form, r.stamp.value, ""))}
+	}
+	id, ok := extract(p.ID, sigHeader, r.req.Header)
+	if !ok {
+		return signed{refusal: "missing_id"}
+	}
+	return signed{id: id, payload: payloadOf(p.Payload, signedVars(r.req, r.form, r.stamp.value, id))}
+}
+
+func timeRefusal(p Preset, r received) string {
+	switch {
+	case p.Timestamp == nil:
+		return ""
+	case !r.stamp.found:
+		return "missing_timestamp"
+	case p.ToleranceSeconds <= 0:
+		return ""
+	case r.stampErr != nil:
+		return "bad_timestamp"
+	}
+	tolerance := time.Duration(p.ToleranceSeconds) * time.Second
+	if d := r.now.Sub(r.stampedAt); d > tolerance || d < -tolerance {
+		return "stale_timestamp"
+	}
+	return ""
+}
+
+func judge(p Preset, s signed, expected []byte, sigHeader string) Verdict {
+	if s.refusal != "" {
+		return Verdict{Reason: s.refusal}
+	}
+	matches := func(candidate string) bool {
+		got, err := decode(p.Encoding, candidate)
+		return err == nil && len(expected) > 0 && subtle.ConstantTimeCompare(got, expected) == 1
+	}
+	if slices.ContainsFunc(candidates(p, sigHeader), matches) {
+		return Verdict{Verified: true, ID: s.id}
+	}
+	return Verdict{Reason: "signature_mismatch", ID: s.id}
+}
+
+func signatureHeader(p Preset, timestamp, sig string) string {
 	switch {
 	case p.SignaturePattern != "" && p.Timestamp != nil && p.Timestamp.From == "header":
 		return "t=" + timestamp + "," + "v1=" + sig
@@ -244,38 +262,15 @@ func extract(src *HeaderSource, sigHeader string, h http.Header) (string, bool) 
 func candidates(p Preset, sigHeader string) []string {
 	if p.SignaturePattern != "" {
 		re := regexp.MustCompile(p.SignaturePattern)
-		var out []string
-		for _, m := range re.FindAllStringSubmatch(sigHeader, -1) {
-			if len(m) > 1 {
-				out = append(out, m[1])
-			}
-		}
-		return out
+		matched := over.Keep(re.FindAllStringSubmatch(sigHeader, -1), func(m []string) bool { return len(m) > 1 })
+		return over.Map(matched, func(m []string) string { return m[1] })
 	}
-	var out []string
-	for _, part := range strings.Fields(sigHeader) {
-		if p.SignaturePrefix != "" {
-			if !strings.HasPrefix(part, p.SignaturePrefix) {
-				continue
-			}
-			part = strings.TrimPrefix(part, p.SignaturePrefix)
-		}
-		out = append(out, part)
+	parts := strings.Fields(sigHeader)
+	if p.SignaturePrefix == "" {
+		return parts
 	}
-	return out
-}
-
-func parseTimestamp(s, format string) (time.Time, error) {
-	switch format {
-	case "unix_ms":
-		n, err := strconv.ParseInt(s, 10, 64)
-		return time.UnixMilli(n), err
-	case "rfc3339":
-		return time.Parse(time.RFC3339, s)
-	default:
-		n, err := strconv.ParseInt(s, 10, 64)
-		return time.Unix(n, 0), err
-	}
+	prefixed := over.Keep(parts, func(part string) bool { return strings.HasPrefix(part, p.SignaturePrefix) })
+	return over.Map(prefixed, func(part string) string { return strings.TrimPrefix(part, p.SignaturePrefix) })
 }
 
 func hasher(alg string) (func() hash.Hash, error) {
@@ -288,16 +283,6 @@ func hasher(alg string) (func() hash.Hash, error) {
 		return sha512.New, nil
 	}
 	return nil, fmt.Errorf("algorithm %q is not sha1, sha256 or sha512", alg)
-}
-
-func mac(alg, secret, payload string) []byte {
-	h, err := hasher(alg)
-	if err != nil {
-		return nil
-	}
-	m := hmac.New(h, []byte(secret))
-	m.Write([]byte(payload))
-	return m.Sum(nil)
 }
 
 func decode(enc, s string) ([]byte, error) {
@@ -317,22 +302,8 @@ func encode(enc string, b []byte) string {
 	return hex.EncodeToString(b)
 }
 
-func formSorted(body []byte) string {
-	values, err := url.ParseQuery(string(body))
-	if err != nil {
-		return ""
-	}
-	keys := make([]string, 0, len(values))
-	for k := range values {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	var b strings.Builder
-	for _, k := range keys {
-		for _, v := range values[k] {
-			b.WriteString(k)
-			b.WriteString(v)
-		}
-	}
-	return b.String()
+func sortedForm(values url.Values) string {
+	return strings.Join(over.Flat(slices.Sorted(maps.Keys(values)), func(k string) []string {
+		return over.Map(values[k], func(v string) string { return k + v })
+	}), "")
 }

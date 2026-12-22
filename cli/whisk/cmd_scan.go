@@ -1,8 +1,8 @@
 package whisk
 
 import (
+	"cmp"
 	"fmt"
-	"io"
 	"slices"
 	"strings"
 	"time"
@@ -54,52 +54,44 @@ func scanResult(org, app string, p api.Packages) map[string]any {
 	return lo.Assign(base, lo.Ternary(p.Included, map[string]any{}, map[string]any{"note": scanNotIncluded}))
 }
 
-func scanSummary(c api.PackageCounts) string {
-	aside := ""
-	if c.NotCalled > 0 {
-		aside = fmt.Sprintf("%d not called by your code", c.NotCalled)
+func uncalledSummary(n int) string {
+	if n <= 0 {
+		return ""
 	}
+	return fmt.Sprintf("%d not called by your code", n)
+}
+
+func scanSummary(c api.PackageCounts) string {
+	uncalled := uncalledSummary(c.NotCalled)
 	switch {
-	case c.Total() == 0 && aside == "":
+	case c.Total() == 0 && uncalled == "":
 		return "no known vulnerabilities"
 	case c.Total() == 0:
-		return "no known vulnerabilities your code calls; " + aside
-	case aside != "":
-		aside = "; " + aside
+		return "no known vulnerabilities your code calls; " + uncalled
 	}
-	parts := []string{}
-	for _, p := range []struct {
+	aside := lo.Ternary(uncalled == "", "", "; "+uncalled)
+	counted := []struct {
 		n    int
 		word string
-	}{{c.Critical, "critical"}, {c.High, "high"}, {c.Medium, "medium"}, {c.Low, "low"}, {c.Unknown, "unknown"}} {
-		if p.n > 0 {
-			parts = append(parts, fmt.Sprintf("%d %s", p.n, p.word))
-		}
-	}
+	}{{c.Critical, "critical"}, {c.High, "high"}, {c.Medium, "medium"}, {c.Low, "low"}, {c.Unknown, "unknown"}}
+	parts := lo.FilterMap(counted, func(p struct {
+		n    int
+		word string
+	}, _ int) (string, bool) {
+		return fmt.Sprintf("%d %s", p.n, p.word), p.n > 0
+	})
 	return fmt.Sprintf("%d to fix now, %d in all (%s)%s", c.Attention, c.Total(), strings.Join(parts, ", "), aside)
 }
 
 func splitByReach(fs []api.PackageFinding) (called, notCalled []api.PackageFinding) {
-	for _, f := range fs {
-		if f.Reach.NotCalled() {
-			notCalled = append(notCalled, f)
-		} else {
-			called = append(called, f)
-		}
-	}
-	return called, notCalled
+	uncalled := func(f api.PackageFinding, _ int) bool { return f.Reach.NotCalled() }
+	return lo.Reject(fs, uncalled), lo.Filter(fs, uncalled)
 }
 
 func findingRows(fs []api.PackageFinding) [][]string {
-	rows := make([][]string, len(fs))
-	for i, f := range fs {
-		where := f.Path
-		if where == "" {
-			where = string(f.Where)
-		}
-		rows[i] = []string{string(f.Severity), f.Package, f.Version, orDash(f.Fixed), f.ID, where}
-	}
-	return rows
+	return lo.Map(fs, func(f api.PackageFinding, _ int) []string {
+		return []string{string(f.Severity), f.Package, f.Version, orDash(f.Fixed), f.ID, cmp.Or(f.Path, string(f.Where))}
+	})
 }
 
 var findingHeader = []string{"SEVERITY", "PACKAGE", "INSTALLED", "FIXED IN", "ID", "FOUND IN"}
@@ -152,16 +144,10 @@ func packagesLine(pk api.Packages) string {
 	return fmt.Sprintf("packages: %d known vulnerabilit%s to fix now; run whisk scan", pk.Scan.Counts.Attention, map[bool]string{true: "y", false: "ies"}[pk.Scan.Counts.Attention == 1])
 }
 
-func scanFixApp(s *session, org, app string, p api.Packages) error {
-	if !p.Included || p.Scan == nil {
-		return output.New("SCAN_FIX_FAILED", "There is no finished check of "+app+"'s packages to fix from.",
-			"Run whisk scan --now --fix once the app's plan includes package scanning.", map[string]any{"included": p.Included})
+func scanFixRefusal(app string, p api.Packages) *output.Error {
+	if p.Included && p.Scan != nil {
+		return nil
 	}
-	steps, skipped := planScanFix(p.Scan.Findings)
-	r, err := scanFix(s.ctx, s.env.Dir, steps, skipped, s.printer.Progress)
-	if err != nil {
-		return err
-	}
-	s.printer.Result(map[string]any{"org": org, "app": app, "scan": p.Scan.ID, "fix": r}, func(w io.Writer) { printScanFix(w, r) })
-	return nil
+	return output.New("SCAN_FIX_FAILED", "There is no finished check of "+app+"'s packages to fix from.",
+		"Run whisk scan --now --fix once the app's plan includes package scanning.", map[string]any{"included": p.Included})
 }

@@ -1,18 +1,20 @@
 package mailattach
 
 import (
-	"archive/zip"
 	"bytes"
+	"cmp"
 	"encoding/base64"
 	"fmt"
+	"maps"
 	"path"
 	"regexp"
-	"sort"
+	"slices"
 	"strings"
 	"unicode"
 	"unicode/utf8"
 
 	"github.com/whisk-run/contract/apitypes"
+	"github.com/whisk-run/contract/over"
 )
 
 const (
@@ -53,11 +55,17 @@ type Problem struct {
 func (p *Problem) Error() string { return p.Code + ": " + p.Message }
 
 func invalid(i int, message, fix string, details map[string]any) *Problem {
-	d := map[string]any{"attachment": i}
-	for k, v := range details {
-		d[k] = v
-	}
-	return &Problem{Code: CodeInvalid, Message: message, Fix: fix, Details: d}
+	return &Problem{Code: CodeInvalid, Message: message, Fix: fix, Details: merged(map[string]any{"attachment": i}, details)}
+}
+
+func merged(base, more map[string]any) map[string]any {
+	keys := slices.Concat(slices.Sorted(maps.Keys(base)), slices.Sorted(maps.Keys(more)))
+	return over.Table(keys, func(k string) (string, any) {
+		if v, ok := more[k]; ok {
+			return k, v
+		}
+		return k, base[k]
+	})
 }
 
 var contentIDPattern = regexp.MustCompile(`^[A-Za-z0-9!#$%&'*+/=?^_{|}~.@-]+$`)
@@ -76,27 +84,15 @@ func Plan(in []Request, html, prefix string) ([]File, *Problem) {
 			Fix:     "Send fewer files, or put them in one archive, or send a link to them instead.",
 			Details: map[string]any{"attachments": len(in), "limit": MaxFiles}}
 	}
-	out := make([]File, 0, len(in))
-	ids := map[string]int{}
-	var total int64
-	for i, r := range in {
+	each := over.MapAt(in, func(i int, r Request) planned {
 		f, p := plan(i, r, prefix)
-		if p != nil {
+		return planned{f, p}
+	})
+	out := over.Map(each, func(e planned) File { return e.file })
+	for i, e := range each {
+		if p := cmp.Or(e.problem, sameContentID(out, i), overBudget(out[:i+1])); p != nil {
 			return nil, p
 		}
-		if f.ContentID != "" {
-			key := strings.ToLower(f.ContentID)
-			if j, ok := ids[key]; ok {
-				return nil, invalid(i, fmt.Sprintf("Attachments %d and %d both have content_id %q.", j, i, f.ContentID),
-					"Give each inline image a content_id of its own.", map[string]any{"content_id": f.ContentID})
-			}
-			ids[key] = i
-		}
-		total += int64(len(f.Content))
-		if total > MaxBytes {
-			return nil, TooLarge(total)
-		}
-		out = append(out, f)
 	}
 	if p := references(out, html); p != nil {
 		return nil, p
@@ -104,58 +100,93 @@ func Plan(in []Request, html, prefix string) ([]File, *Problem) {
 	return out, nil
 }
 
+type planned struct {
+	file    File
+	problem *Problem
+}
+
+func sameContentID(files []File, i int) *Problem {
+	id := files[i].ContentID
+	if id == "" {
+		return nil
+	}
+	key := strings.ToLower(id)
+	j := slices.IndexFunc(files[:i], func(f File) bool { return f.ContentID != "" && strings.ToLower(f.ContentID) == key })
+	if j < 0 {
+		return nil
+	}
+	return invalid(i, fmt.Sprintf("Attachments %d and %d both have content_id %q.", j, i, id),
+		"Give each inline image a content_id of its own.", map[string]any{"content_id": id})
+}
+
+func overBudget(files []File) *Problem {
+	if total := Total(files); total > MaxBytes {
+		return TooLarge(total)
+	}
+	return nil
+}
+
 func plan(i int, r Request, prefix string) (File, *Problem) {
 	name, p := filename(i, r.Filename)
 	if p != nil {
 		return File{}, p
 	}
-	f := File{Filename: name}
-	switch {
-	case r.Content != "" && r.StorageKey != "":
-		return File{}, invalid(i, fmt.Sprintf("Attachment %s has both content and storage_key.", name),
-			"Send the file as content (base64) or name it in storage with storage_key, not both.", map[string]any{"filename": name})
-	case r.Content == "" && r.StorageKey == "":
-		return File{}, invalid(i, fmt.Sprintf("Attachment %s has no content.", name),
-			"Send the file base64 encoded as content, or name an object in the app's storage with storage_key.", map[string]any{"filename": name})
-	case r.Content != "":
-		raw, ok := decode(r.Content)
-		if !ok {
-			return File{}, invalid(i, fmt.Sprintf("The content of attachment %s is not base64.", name),
-				"Send the file's bytes base64 encoded (standard alphabet, as btoa, base64.b64encode and base64.StdEncoding write it).", map[string]any{"filename": name})
-		}
-		if len(raw) == 0 {
-			return File{}, invalid(i, fmt.Sprintf("Attachment %s is empty.", name), "Leave out a file with nothing in it.", map[string]any{"filename": name})
-		}
-		f.Content = raw
-	default:
-		key, p := storageKey(i, name, r.StorageKey, prefix)
-		if p != nil {
-			return File{}, p
-		}
-		f.StorageKey = key
+	content, key, unsourced := source(i, name, r, prefix)
+	if unsourced != nil {
+		return File{}, unsourced
 	}
-	ct, p := contentType(i, name, r.ContentType)
-	if p != nil {
-		return File{}, p
+	ct, untyped := contentType(i, name, r.ContentType)
+	if untyped != nil {
+		return File{}, untyped
 	}
-	f.ContentType = ct
-	if r.ContentID != "" {
-		id := strings.TrimSuffix(strings.TrimPrefix(strings.TrimSpace(r.ContentID), "<"), ">")
-		if len(id) > MaxContentID || !contentIDPattern.MatchString(id) {
-			return File{}, invalid(i, fmt.Sprintf("Attachment %s has a content_id that cannot be used: %q.", name, r.ContentID),
-				fmt.Sprintf("Use a short id of letters, digits, dots, hyphens and @, up to %d characters, such as logo or logo@acme.", MaxContentID),
-				map[string]any{"filename": name})
-		}
-		if !strings.HasPrefix(ct, "image/") {
-			return File{}, invalid(i, fmt.Sprintf("Attachment %s has a content_id but is %s, not an image.", name, ct),
-				"Give content_id only to images the HTML shows; attach other files without one.", map[string]any{"filename": name, "content_type": ct})
-		}
-		f.ContentID = id
+	id, unnamed := contentID(i, name, ct, r.ContentID)
+	if unnamed != nil {
+		return File{}, unnamed
 	}
 	if p := blockedName(i, name, ct); p != nil {
 		return File{}, p
 	}
-	return f, nil
+	return File{Filename: name, ContentType: ct, ContentID: id, StorageKey: key, Content: content}, nil
+}
+
+func source(i int, name string, r Request, prefix string) ([]byte, string, *Problem) {
+	switch {
+	case r.Content != "" && r.StorageKey != "":
+		return nil, "", invalid(i, fmt.Sprintf("Attachment %s has both content and storage_key.", name),
+			"Send the file as content (base64) or name it in storage with storage_key, not both.", map[string]any{"filename": name})
+	case r.Content == "" && r.StorageKey == "":
+		return nil, "", invalid(i, fmt.Sprintf("Attachment %s has no content.", name),
+			"Send the file base64 encoded as content, or name an object in the app's storage with storage_key.", map[string]any{"filename": name})
+	case r.Content == "":
+		key, p := storageKey(i, name, r.StorageKey, prefix)
+		return nil, key, p
+	}
+	raw, ok := decode(r.Content)
+	if !ok {
+		return nil, "", invalid(i, fmt.Sprintf("The content of attachment %s is not base64.", name),
+			"Send the file's bytes base64 encoded (standard alphabet, as btoa, base64.b64encode and base64.StdEncoding write it).", map[string]any{"filename": name})
+	}
+	if len(raw) == 0 {
+		return nil, "", invalid(i, fmt.Sprintf("Attachment %s is empty.", name), "Leave out a file with nothing in it.", map[string]any{"filename": name})
+	}
+	return raw, "", nil
+}
+
+func contentID(i int, name, ct, raw string) (string, *Problem) {
+	if raw == "" {
+		return "", nil
+	}
+	id := strings.TrimSuffix(strings.TrimPrefix(strings.TrimSpace(raw), "<"), ">")
+	if len(id) > MaxContentID || !contentIDPattern.MatchString(id) {
+		return "", invalid(i, fmt.Sprintf("Attachment %s has a content_id that cannot be used: %q.", name, raw),
+			fmt.Sprintf("Use a short id of letters, digits, dots, hyphens and @, up to %d characters, such as logo or logo@acme.", MaxContentID),
+			map[string]any{"filename": name})
+	}
+	if !strings.HasPrefix(ct, "image/") {
+		return "", invalid(i, fmt.Sprintf("Attachment %s has a content_id but is %s, not an image.", name, ct),
+			"Give content_id only to images the HTML shows; attach other files without one.", map[string]any{"filename": name, "content_type": ct})
+	}
+	return id, nil
 }
 
 func filename(i int, raw string) (string, *Problem) {
@@ -172,28 +203,24 @@ func filename(i int, raw string) (string, *Problem) {
 }
 
 func decode(s string) ([]byte, bool) {
-	s = strings.Map(func(r rune) rune {
+	clean := strings.Map(func(r rune) rune {
 		if r == '\n' || r == '\r' || r == ' ' || r == '\t' {
 			return -1
 		}
 		return r
 	}, s)
-	if raw, err := base64.StdEncoding.DecodeString(s); err == nil {
+	if raw, err := base64.StdEncoding.DecodeString(clean); err == nil {
 		return raw, true
 	}
-	raw, err := base64.RawStdEncoding.DecodeString(s)
+	raw, err := base64.RawStdEncoding.DecodeString(clean)
 	return raw, err == nil
 }
 
 func storageKey(i int, name, key, prefix string) (string, *Problem) {
 	fix := "Send storage_key as the object's full key, the app's WHISK_STORAGE_PREFIX followed by its name, such as " + prefix + "reports/october.pdf."
 	bad := len(key) > MaxStorageKey || !utf8.ValidString(key) || strings.IndexFunc(key, unicode.IsControl) >= 0 ||
-		strings.HasPrefix(key, "/") || strings.HasSuffix(key, "/")
-	for _, seg := range strings.Split(key, "/") {
-		if seg == "." || seg == ".." {
-			bad = true
-		}
-	}
+		strings.HasPrefix(key, "/") || strings.HasSuffix(key, "/") ||
+		slices.ContainsFunc(strings.Split(key, "/"), func(seg string) bool { return seg == "." || seg == ".." })
 	if bad {
 		return "", invalid(i, fmt.Sprintf("Attachment %s has a storage_key that cannot be used.", name), fix, map[string]any{"filename": name})
 	}
@@ -230,10 +257,8 @@ func ContentTypeFor(name string) string {
 }
 
 func contentType(i int, name, raw string) (string, *Problem) {
-	ct := strings.ToLower(strings.TrimSpace(raw))
-	if before, _, ok := strings.Cut(ct, ";"); ok {
-		ct = strings.TrimSpace(before)
-	}
+	before, _, _ := strings.Cut(strings.ToLower(strings.TrimSpace(raw)), ";")
+	ct := strings.TrimSpace(before)
 	if ct == "" {
 		return ContentTypeFor(name), nil
 	}
@@ -261,16 +286,7 @@ var BlockedTypes = []string{
 	"application/vnd.android.package-archive",
 }
 
-var blocked = func() map[string]bool {
-	m := map[string]bool{}
-	for _, e := range Blocked {
-		m[e] = true
-	}
-	for _, t := range BlockedTypes {
-		m[t] = true
-	}
-	return m
-}()
+var blocked = over.Set(slices.Concat(Blocked, BlockedTypes))
 
 func blockedExt(name string) (string, bool) {
 	ext := strings.ToLower(path.Ext(strings.TrimRight(name, ". ")))
@@ -288,46 +304,22 @@ func blockedName(i int, name, ct string) *Problem {
 }
 
 func refused(i int, name, why string, details map[string]any) *Problem {
-	d := map[string]any{"attachment": i, "filename": name}
-	for k, v := range details {
-		d[k] = v
-	}
 	return &Problem{Code: CodeBlocked,
 		Message: fmt.Sprintf("Attachment %s cannot be sent: %s.", name, why),
 		Fix:     "Send documents, images and data files, not programs. To share a program, put it in storage and send a link to it.",
-		Details: d}
+		Details: merged(map[string]any{"attachment": i, "filename": name}, details)}
 }
 
 func references(files []File, html string) *Problem {
-	shown := map[string]bool{}
-	for _, m := range cidReference.FindAllStringSubmatch(html, -1) {
-		shown[strings.ToLower(m[1])] = true
-	}
-	given := map[string]bool{}
+	shown := over.Set(over.Map(cidReference.FindAllStringSubmatch(html, -1), func(m []string) string { return strings.ToLower(m[1]) }))
 	for i, f := range files {
-		if !f.Inline() {
-			continue
-		}
-		given[strings.ToLower(f.ContentID)] = true
-		if html == "" {
-			return invalid(i, fmt.Sprintf("Attachment %s is an inline image, and the message has no HTML to show it in.", f.Filename),
-				`Send html with <img src="cid:`+f.ContentID+`">, or leave content_id out to attach the file.`,
-				map[string]any{"filename": f.Filename, "content_id": f.ContentID})
-		}
-		if !shown[strings.ToLower(f.ContentID)] {
-			return invalid(i, fmt.Sprintf("Attachment %s has content_id %s, and the HTML never shows cid:%s.", f.Filename, f.ContentID, f.ContentID),
-				`Show it with <img src="cid:`+f.ContentID+`">, or leave content_id out to attach the file.`,
-				map[string]any{"filename": f.Filename, "content_id": f.ContentID})
+		if p := unshown(i, f, html, shown); p != nil {
+			return p
 		}
 	}
-	missing := []string{}
-	for id := range shown {
-		if !given[id] {
-			missing = append(missing, id)
-		}
-	}
+	given := over.Set(over.Map(over.Keep(files, File.Inline), func(f File) string { return strings.ToLower(f.ContentID) }))
+	missing := over.Keep(slices.Sorted(maps.Keys(shown)), func(id string) bool { return !given[id] })
 	if len(missing) > 0 {
-		sort.Strings(missing)
 		return &Problem{Code: CodeInvalid,
 			Message: fmt.Sprintf("The HTML shows cid:%s, and no attachment has that content_id.", missing[0]),
 			Fix:     "Attach the image with content_id set to the name after cid:, or change the HTML.",
@@ -336,12 +328,24 @@ func references(files []File, html string) *Problem {
 	return nil
 }
 
-func Total(files []File) int64 {
-	var n int64
-	for _, f := range files {
-		n += int64(len(f.Content))
+func unshown(i int, f File, html string, shown map[string]bool) *Problem {
+	switch {
+	case !f.Inline():
+		return nil
+	case html == "":
+		return invalid(i, fmt.Sprintf("Attachment %s is an inline image, and the message has no HTML to show it in.", f.Filename),
+			`Send html with <img src="cid:`+f.ContentID+`">, or leave content_id out to attach the file.`,
+			map[string]any{"filename": f.Filename, "content_id": f.ContentID})
+	case !shown[strings.ToLower(f.ContentID)]:
+		return invalid(i, fmt.Sprintf("Attachment %s has content_id %s, and the HTML never shows cid:%s.", f.Filename, f.ContentID, f.ContentID),
+			`Show it with <img src="cid:`+f.ContentID+`">, or leave content_id out to attach the file.`,
+			map[string]any{"filename": f.Filename, "content_id": f.ContentID})
 	}
-	return n
+	return nil
+}
+
+func Total(files []File) int64 {
+	return over.Fold(files, int64(0), func(n int64, f File) int64 { return n + int64(len(f.Content)) })
 }
 
 func Budget(files []File) int64 { return MaxBytes - Total(files) }
@@ -353,7 +357,7 @@ func TooLarge(total int64) *Problem {
 		Details: map[string]any{"bytes": total, "limit_bytes": MaxBytes}}
 }
 
-func Check(files []File) *Problem {
+func unsendable(files []File) *Problem {
 	for i, f := range files {
 		if f.Content == nil && f.StorageKey != "" {
 			return invalid(i, fmt.Sprintf("Attachment %s was not read from storage.", f.Filename), "Send it again.", map[string]any{"filename": f.Filename})
@@ -362,14 +366,15 @@ func Check(files []File) *Problem {
 			return invalid(i, fmt.Sprintf("Attachment %s is empty.", f.Filename), "Leave out a file with nothing in it.", map[string]any{"filename": f.Filename})
 		}
 	}
-	if total := Total(files); total > MaxBytes {
-		return TooLarge(total)
-	}
+	return overBudget(files)
+}
+
+func programs(files []File, listings [][]string) *Problem {
 	for i, f := range files {
 		if program(f.Content) {
 			return refused(i, f.Filename, "it is a program", map[string]any{"detected": "executable"})
 		}
-		if inner, ok := archived(f.Content); ok {
+		if inner, ok := blockedEntry(listings[i]); ok {
 			return refused(i, f.Filename, "it is an archive holding "+inner+", a program or script mail servers refuse",
 				map[string]any{"archived": inner})
 		}
@@ -393,17 +398,10 @@ func program(b []byte) bool {
 	return false
 }
 
-func archived(b []byte) (string, bool) {
-	if !bytes.HasPrefix(b, []byte("PK\x03\x04")) {
-		return "", false
-	}
-	z, err := zip.NewReader(bytes.NewReader(b), int64(len(b)))
-	if err != nil {
-		return "", false
-	}
-	for _, f := range z.File {
-		if _, ok := blockedExt(f.Name); ok {
-			return f.Name, true
+func blockedEntry(names []string) (string, bool) {
+	for _, name := range names {
+		if _, ok := blockedExt(name); ok {
+			return name, true
 		}
 	}
 	return "", false

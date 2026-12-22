@@ -3,6 +3,8 @@ package manifest
 import (
 	"maps"
 	"slices"
+
+	"github.com/whisk-run/contract/over"
 )
 
 const File = "whisk.yaml"
@@ -20,15 +22,9 @@ func SettingsOnly(changed []string, before, after Manifest) bool {
 }
 
 func staticDirs(s []Static) []string {
-	out := make([]string, 0, len(s))
-	for _, st := range s {
-		out = append(out, st.Dir)
-	}
-	return out
+	return over.Map(s, func(st Static) string { return st.Dir })
 }
 
 func sortedSet(in []string) []string {
-	out := slices.Clone(in)
-	slices.Sort(out)
-	return slices.Compact(out)
+	return slices.Sorted(slices.Values(over.Unique(in)))
 }

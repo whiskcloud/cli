@@ -9,6 +9,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/whisk-run/contract/over"
 )
 
 const (
@@ -33,11 +35,7 @@ func blockKey(key []byte) []byte {
 }
 
 func xor(k []byte, pad byte) []byte {
-	out := make([]byte, len(k))
-	for i, b := range k {
-		out[i] = b ^ pad
-	}
-	return out
+	return over.Map(k, func(b byte) byte { return b ^ pad })
 }
 
 func Hash(b []byte) string {
@@ -68,11 +66,7 @@ func Key(secret string, s Scope) []byte {
 }
 
 func Escape(s string, keepSlash bool) string {
-	parts := make([]string, len(s))
-	for i := range len(s) {
-		parts[i] = escapeByte(s[i], keepSlash)
-	}
-	return strings.Join(parts, "")
+	return strings.Join(over.Map([]byte(s), func(c byte) string { return escapeByte(c, keepSlash) }), "")
 }
 
 func escapeByte(c byte, keepSlash bool) string {
@@ -90,11 +84,7 @@ type Pair struct{ K, V string }
 
 func Query(q []Pair) string {
 	sorted := slices.SortedFunc(slices.Values(q), func(a, b Pair) int { return cmp.Or(strings.Compare(a.K, b.K), strings.Compare(a.V, b.V)) })
-	parts := make([]string, len(sorted))
-	for i, p := range sorted {
-		parts[i] = Escape(p.K, false) + "=" + Escape(p.V, false)
-	}
-	return strings.Join(parts, "&")
+	return strings.Join(over.Map(sorted, func(p Pair) string { return Escape(p.K, false) + "=" + Escape(p.V, false) }), "&")
 }
 
 type Request struct {
@@ -107,10 +97,7 @@ type Request struct {
 
 func Canonical(r Request) (canonical, signed string) {
 	names := slices.Sorted(maps.Keys(r.Headers))
-	lines := make([]string, len(names))
-	for i, n := range names {
-		lines[i] = n + ":" + strings.TrimSpace(r.Headers[n]) + "\n"
-	}
+	lines := over.Map(names, func(n string) string { return n + ":" + strings.TrimSpace(r.Headers[n]) + "\n" })
 	signedNames := strings.Join(names, ";")
 	return strings.Join([]string{r.Method, r.Path, r.Query, strings.Join(lines, ""), signedNames, r.Payload}, "\n"), signedNames
 }

@@ -75,17 +75,13 @@ type NodeFacts struct {
 }
 
 func NextNode(n Node, f NodeFacts, ev NodeEvent) (Node, bool) {
-	up := NodeReady
-	if f.Draining {
-		up = NodeDraining
-	}
 	switch ev {
 	case NodeHello, NodeSeen:
 		switch {
 		case n == NodeDown && f.FailoverOpen:
 			return n, f.Draining
 		case n == NodeDown, n == NodeProvisioning && ev == NodeHello:
-			return up, f.Draining
+			return nodeUp(f.Draining), f.Draining
 		}
 		return n, f.Draining
 	case NodeSilent:
@@ -105,6 +101,13 @@ func NextNode(n Node, f NodeFacts, ev NodeEvent) (Node, bool) {
 		return n, false
 	}
 	return n, f.Draining
+}
+
+func nodeUp(draining bool) Node {
+	if draining {
+		return NodeDraining
+	}
+	return NodeReady
 }
 
 func Nodes() []Node { return slices.Clone(nodes) }

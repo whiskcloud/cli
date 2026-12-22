@@ -4,10 +4,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"slices"
 	"strconv"
 	"strings"
+
+	"github.com/whisk-run/contract/over"
 )
 
 const (
@@ -97,7 +100,7 @@ func Threads(cores int, busy float64) int {
 func Plan(p Probe, allowed map[string]string, threads int, in, dir string) (Planned, error) {
 	n := strconv.Itoa(max(1, threads))
 	video, hasVideo := firstStream(p, isPicture)
-	audio, hasAudio := firstStream(p, func(s Stream) bool { return s.CodecType == "audio" })
+	audio, hasAudio := firstStream(p, isSound)
 	duration := durationMS(p, video, audio, hasVideo)
 	if !hasVideo && !hasAudio {
 		return Planned{}, ErrNoMedia
@@ -108,59 +111,94 @@ func Plan(p Probe, allowed map[string]string, threads int, in, dir string) (Plan
 		return Planned{Kind: KindAudio, DurationMS: duration, Outputs: filter([]Output{{
 			Name:        FileAudio,
 			ContentType: "audio/mp4",
-			Args:        concat(inputArgs(n, in), []string{"-map", streamRef(audio), "-map_metadata", "-1"}, audioArgs(audio), []string{"-movflags", "+faststart", dir + "/" + FileAudio}),
+			Args:        slices.Concat(inputArgs(n, in), []string{"-map", streamRef(audio), "-map_metadata", "-1"}, audioArgs(audio), []string{"-movflags", "+faststart", dir + "/" + FileAudio}),
 		}}, keep)}, nil
 	}
 
 	width, height := displayed(video)
 	short := min(width, height)
-	fps := frameRate(video)
-	outputs := []Output{}
-	for _, v := range []struct {
-		name    string
-		short   int
-		profile string
-	}{{File1080, 1080, "high"}, {File720, 720, "high"}, {File480, 480, "main"}} {
-		target := v.short
-		if v.name == File480 {
-			target = min(target, even(short))
-		} else if short < v.short {
-			continue
-		}
-		w, h := scaled(width, height, target)
-		maps := []string{"-map", streamRef(video)}
-		sound := []string{"-an"}
-		if hasAudio {
-			maps = append(maps, "-map", streamRef(audio))
-			sound = audioArgs(audio)
-		}
-		picture := []string{"-vf", videoFilter(fps, target, w, h),
-			"-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-profile:v", v.profile, "-pix_fmt", "yuv420p", "-threads", n}
-		if PlaysAsIs(video, fps, target) {
-			picture = []string{"-c:v", "copy"}
-		}
-		outputs = append(outputs, Output{
-			Name:        v.name,
-			ContentType: "video/mp4",
-			Args: concat(inputArgs(n, in), maps, []string{"-map_metadata", "-1"}, picture,
-				sound, []string{"-movflags", "+faststart", dir + "/" + v.name}),
-		})
-	}
+	source := encoding{video: video, audio: audio, hasAudio: hasAudio, threads: n, in: in, dir: dir}
+	variants := over.Keep([]variant{{File1080, 1080, "high"}, {File720, 720, "high"}, {File480, 480, "main"}}, func(v variant) bool {
+		return v.name == File480 || short >= v.short
+	})
+	videos := over.Map(variants, func(v variant) Output { return source.copyOf(v) })
+	return Planned{Kind: KindVideo, Width: width, Height: height, DurationMS: duration, Outputs: filter(slices.Concat(videos, []Output{source.poster(duration)}), keep)}, nil
+}
 
-	seek := []string{}
-	if duration > 1000 {
-		seek = []string{"-ss", "1"}
+type variant struct {
+	name    string
+	short   int
+	profile string
+}
+
+type encoding struct {
+	video, audio     Stream
+	hasAudio         bool
+	threads, in, dir string
+}
+
+func (e encoding) copyOf(v variant) Output {
+	width, height := displayed(e.video)
+	target := targetShort(v, width, height)
+	w, h := scaled(width, height, target)
+	return Output{
+		Name:        v.name,
+		ContentType: "video/mp4",
+		Args: slices.Concat(inputArgs(e.threads, e.in), e.maps(), []string{"-map_metadata", "-1"}, e.picture(v.profile, target, w, h),
+			e.sound(), []string{"-movflags", "+faststart", e.dir + "/" + v.name}),
 	}
-	pw, ph := scaled(width, height, min(720, even(short)))
-	outputs = append(outputs, Output{
+}
+
+func targetShort(v variant, width, height int) int {
+	if v.name == File480 {
+		return min(v.short, even(min(width, height)))
+	}
+	return v.short
+}
+
+func (e encoding) maps() []string {
+	if e.hasAudio {
+		return []string{"-map", streamRef(e.video), "-map", streamRef(e.audio)}
+	}
+	return []string{"-map", streamRef(e.video)}
+}
+
+func (e encoding) sound() []string {
+	if e.hasAudio {
+		return audioArgs(e.audio)
+	}
+	return []string{"-an"}
+}
+
+func (e encoding) picture(profile string, target, w, h int) []string {
+	fps := frameRate(e.video)
+	if PlaysAsIs(e.video, fps, target) {
+		return []string{"-c:v", "copy"}
+	}
+	return []string{"-vf", videoFilter(fps, target, w, h),
+		"-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-profile:v", profile, "-pix_fmt", "yuv420p", "-threads", e.threads}
+}
+
+func (e encoding) poster(duration int64) Output {
+	width, height := displayed(e.video)
+	w, h := scaled(width, height, min(720, even(min(width, height))))
+	return Output{
 		Name:        FilePoster,
 		ContentType: "image/jpeg",
-		Args: concat([]string{"-hide_banner", "-nostdin", "-loglevel", "error", "-threads", n}, seek, []string{"-i", in,
-			"-map", streamRef(video), "-map_metadata", "-1", "-vf", fmt.Sprintf("scale=%d:%d,setsar=1", pw, ph),
-			"-frames:v", "1", "-q:v", "3", "-update", "1", dir + "/" + FilePoster}),
-	})
-	return Planned{Kind: KindVideo, Width: width, Height: height, DurationMS: duration, Outputs: filter(outputs, keep)}, nil
+		Args: slices.Concat([]string{"-hide_banner", "-nostdin", "-loglevel", "error", "-threads", e.threads}, seekArgs(duration), []string{"-i", e.in,
+			"-map", streamRef(e.video), "-map_metadata", "-1", "-vf", fmt.Sprintf("scale=%d:%d,setsar=1", w, h),
+			"-frames:v", "1", "-q:v", "3", "-update", "1", e.dir + "/" + FilePoster}),
+	}
 }
+
+func seekArgs(duration int64) []string {
+	if duration > 1000 {
+		return []string{"-ss", "1"}
+	}
+	return nil
+}
+
+func isSound(s Stream) bool { return s.CodecType == "audio" }
 
 func inputArgs(threads, in string) []string {
 	return []string{"-hide_banner", "-nostdin", "-loglevel", "error", "-threads", threads, "-filter_threads", threads, "-i", in}
@@ -209,14 +247,18 @@ func firstStream(p Probe, ok func(Stream) bool) (Stream, bool) {
 func streamRef(s Stream) string { return "0:" + strconv.Itoa(s.Index) }
 
 func displayed(s Stream) (int, int) {
-	w, h := s.Width, s.Height
-	if num, den, ok := ratio(s.SampleAspectRatio); ok && num > 0 && den > 0 && num != den {
-		w = int(math.Round(float64(w) * float64(num) / float64(den)))
-	}
+	w, h := squareWidth(s), s.Height
 	if quarterTurn(s) {
 		return h, w
 	}
 	return w, h
+}
+
+func squareWidth(s Stream) int {
+	if num, den, ok := ratio(s.SampleAspectRatio); ok && num > 0 && den > 0 && num != den {
+		return int(math.Round(float64(s.Width) * float64(num) / float64(den)))
+	}
+	return s.Width
 }
 
 func quarterTurn(s Stream) bool {
@@ -227,17 +269,13 @@ func quarterTurn(s Stream) bool {
 func turned(s Stream) bool { return int(math.Round(rotation(s)/90))%4 != 0 }
 
 func rotation(s Stream) float64 {
-	rotation := 0.0
 	for _, d := range s.SideData {
 		if d.Rotation != 0 {
-			rotation = d.Rotation
-			break
+			return d.Rotation
 		}
 	}
-	if rotation == 0 {
-		rotation, _ = strconv.ParseFloat(s.Tags["rotate"], 64)
-	}
-	return rotation
+	tagged, _ := strconv.ParseFloat(s.Tags["rotate"], 64)
+	return tagged
 }
 
 func scaled(width, height, target int) (int, int) {
@@ -261,10 +299,7 @@ func frameRate(s Stream) float64 {
 }
 
 func ratio(v string) (int64, int64, bool) {
-	a, b, ok := strings.Cut(v, "/")
-	if !ok {
-		a, b, ok = strings.Cut(v, ":")
-	}
+	a, b, ok := cutRatio(v)
 	if !ok {
 		return 0, 0, false
 	}
@@ -273,12 +308,15 @@ func ratio(v string) (int64, int64, bool) {
 	return num, den, err1 == nil && err2 == nil
 }
 
-func durationMS(p Probe, video, audio Stream, hasVideo bool) int64 {
-	candidates := []string{p.Format.Duration, audio.Duration}
-	if hasVideo {
-		candidates = []string{p.Format.Duration, video.Duration, audio.Duration}
+func cutRatio(v string) (string, string, bool) {
+	if a, b, ok := strings.Cut(v, "/"); ok {
+		return a, b, true
 	}
-	for _, d := range candidates {
+	return strings.Cut(v, ":")
+}
+
+func durationMS(p Probe, video, audio Stream, hasVideo bool) int64 {
+	for _, d := range durations(p, video, audio, hasVideo) {
 		if f, err := strconv.ParseFloat(d, 64); err == nil && f > 0 && f*1000 < math.MaxInt64 {
 			return int64(math.Round(f * 1000))
 		}
@@ -286,38 +324,24 @@ func durationMS(p Probe, video, audio Stream, hasVideo bool) int64 {
 	return 0
 }
 
-func filter(outputs []Output, keep func(Output) bool) []Output {
-	out := []Output{}
-	for _, o := range outputs {
-		if keep(o) {
-			out = append(out, o)
-		}
+func durations(p Probe, video, audio Stream, hasVideo bool) []string {
+	if hasVideo {
+		return []string{p.Format.Duration, video.Duration, audio.Duration}
 	}
-	return out
+	return []string{p.Format.Duration, audio.Duration}
 }
 
-func concat(parts ...[]string) []string {
-	out := []string{}
-	for _, p := range parts {
-		out = append(out, p...)
-	}
-	return out
+func filter(outputs []Output, keep func(Output) bool) []Output {
+	return append([]Output{}, over.Keep(outputs, keep)...)
 }
 
 func Check(name string, p Probe) error {
 	video, hasVideo := firstStream(p, isPicture)
-	audio, hasAudio := firstStream(p, func(s Stream) bool { return s.CodecType == "audio" })
+	audio, hasAudio := firstStream(p, isSound)
 	mp4 := strings.Contains(p.Format.FormatName, "mp4")
 	switch name {
 	case FilePoster:
-		pic, ok := firstStream(p, func(s Stream) bool { return s.CodecType == "video" && s.Width > 0 && s.Height > 0 })
-		switch {
-		case !ok || pic.CodecName != "mjpeg":
-			return fmt.Errorf("%s is not a JPEG picture", name)
-		case min(pic.Width, pic.Height) > 720:
-			return fmt.Errorf("%s is %dx%d; its short side is at most 720", name, pic.Width, pic.Height)
-		}
-		return nil
+		return checkPoster(name, p)
 	case FileAudio:
 		switch {
 		case !mp4:
@@ -336,20 +360,43 @@ func Check(name string, p Probe) error {
 	case !hasVideo:
 		return fmt.Errorf("%s has no picture", name)
 	}
-	fps := frameRate(video)
-	width, height := displayed(video)
-	got := min(width, height)
-	if name == File480 && got < 480 && got%2 == 0 && got > 0 {
-		short = got
-	}
-	if !PlaysAsIs(video, fps, short) {
-		return fmt.Errorf("%s is %s %s %s %dx%d at %.4g fps; it must be H.264 (Baseline, Main or High) in yuv420p, with square pixels, unturned, its short side %d and at most %d fps",
-			name, video.CodecName, video.Profile, video.PixFmt, video.Width, video.Height, fps, short, limitFor(short))
+	if err := checkPicture(name, video, short); err != nil {
+		return err
 	}
 	if hasAudio {
 		return soundPlays(name, audio)
 	}
 	return nil
+}
+
+func checkPoster(name string, p Probe) error {
+	pic, ok := firstStream(p, func(s Stream) bool { return s.CodecType == "video" && s.Width > 0 && s.Height > 0 })
+	switch {
+	case !ok || pic.CodecName != "mjpeg":
+		return fmt.Errorf("%s is not a JPEG picture", name)
+	case min(pic.Width, pic.Height) > 720:
+		return fmt.Errorf("%s is %dx%d; its short side is at most 720", name, pic.Width, pic.Height)
+	}
+	return nil
+}
+
+func checkPicture(name string, video Stream, kept int) error {
+	fps := frameRate(video)
+	short := shortSide(name, video, kept)
+	if !PlaysAsIs(video, fps, short) {
+		return fmt.Errorf("%s is %s %s %s %dx%d at %.4g fps; it must be H.264 (Baseline, Main or High) in yuv420p, with square pixels, unturned, its short side %d and at most %d fps",
+			name, video.CodecName, video.Profile, video.PixFmt, video.Width, video.Height, fps, short, limitFor(short))
+	}
+	return nil
+}
+
+func shortSide(name string, video Stream, kept int) int {
+	width, height := displayed(video)
+	got := min(width, height)
+	if name == File480 && got < 480 && got%2 == 0 && got > 0 {
+		return got
+	}
+	return kept
 }
 
 func Files() []string { return []string{File1080, File720, File480, FilePoster, FileAudio} }
@@ -369,14 +416,9 @@ func limitFor(short int) int {
 }
 
 func Provided(copies map[string]Probe) (Planned, error) {
-	names := []string{}
-	for _, n := range Files() {
-		if _, ok := copies[n]; ok {
-			names = append(names, n)
-		}
-	}
+	names := over.Keep(Files(), func(n string) bool { _, ok := copies[n]; return ok })
 	if len(names) != len(copies) {
-		for n := range copies {
+		for _, n := range slices.Sorted(maps.Keys(copies)) {
 			if !slices.Contains(names, n) {
 				return Planned{}, fmt.Errorf("%s is not a copy Whisk keeps; the copies are %s", n, strings.Join(Files(), ", "))
 			}
@@ -388,17 +430,12 @@ func Provided(copies map[string]Probe) (Planned, error) {
 		}
 	}
 	_, audioOnly := copies[FileAudio]
-	videos := []string{}
-	for _, n := range names {
-		if n == File1080 || n == File720 || n == File480 {
-			videos = append(videos, n)
-		}
-	}
+	videos := over.Keep(names, func(n string) bool { return n == File1080 || n == File720 || n == File480 })
 	_, poster := copies[FilePoster]
 	switch {
 	case audioOnly && len(names) == 1:
 		p := copies[FileAudio]
-		audio, _ := firstStream(p, func(s Stream) bool { return s.CodecType == "audio" })
+		audio, _ := firstStream(p, isSound)
 		d := durationMS(p, Stream{}, audio, false)
 		return Planned{Kind: KindAudio, DurationMS: d, Outputs: outputs(names)}, nil
 	case audioOnly:
@@ -406,37 +443,37 @@ func Provided(copies map[string]Probe) (Planned, error) {
 	case len(videos) == 0 || !poster:
 		return Planned{}, errors.New("a video's copies are at least one of 1080.mp4, 720.mp4 and 480.mp4, and poster.jpg")
 	}
-	var first int64
-	planned := Planned{Kind: KindVideo, Outputs: outputs(names)}
-	for i, n := range videos {
-		p := copies[n]
-		video, _ := firstStream(p, isPicture)
-		audio, _ := firstStream(p, func(s Stream) bool { return s.CodecType == "audio" })
-		d := durationMS(p, video, audio, true)
-		if i == 0 {
-			first = d
-			planned.DurationMS = d
-			planned.Width, planned.Height = displayed(video)
-			continue
-		}
-		if math.Abs(float64(d-first)) > 1000 {
+	return providedVideo(names, videos, copies)
+}
+
+func providedVideo(names, videos []string, copies map[string]Probe) (Planned, error) {
+	first := videoMS(copies[videos[0]])
+	for _, n := range videos[1:] {
+		if d := videoMS(copies[n]); math.Abs(float64(d-first)) > 1000 {
 			return Planned{}, fmt.Errorf("%s runs %.1f s and %s %.1f s; the copies of one video run the same length", videos[0], float64(first)/1000, n, float64(d)/1000)
 		}
 	}
-	return planned, nil
+	video, _ := firstStream(copies[videos[0]], isPicture)
+	width, height := displayed(video)
+	return Planned{Kind: KindVideo, Width: width, Height: height, DurationMS: first, Outputs: outputs(names)}, nil
+}
+
+func videoMS(p Probe) int64 {
+	video, _ := firstStream(p, isPicture)
+	audio, _ := firstStream(p, isSound)
+	return durationMS(p, video, audio, true)
 }
 
 func outputs(names []string) []Output {
-	out := make([]Output, 0, len(names))
-	for _, n := range names {
-		ct := "video/mp4"
-		switch n {
-		case FilePoster:
-			ct = "image/jpeg"
-		case FileAudio:
-			ct = "audio/mp4"
-		}
-		out = append(out, Output{Name: n, ContentType: ct})
+	return over.Map(names, func(n string) Output { return Output{Name: n, ContentType: contentType(n)} })
+}
+
+func contentType(name string) string {
+	switch name {
+	case FilePoster:
+		return "image/jpeg"
+	case FileAudio:
+		return "audio/mp4"
 	}
-	return out
+	return "video/mp4"
 }

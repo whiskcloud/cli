@@ -2,7 +2,10 @@ package loghide
 
 import (
 	"fmt"
+	"slices"
 	"strings"
+
+	"github.com/whisk-run/contract/over"
 )
 
 type Rules struct {
@@ -33,67 +36,49 @@ type Problem struct {
 func (p *Problem) Error() string { return p.Message }
 
 func Normalize(r Rules) (Rules, *Problem) {
-	out := Rules{Fields: []string{}, Patterns: []string{}, Cards: r.Cards, Emails: r.Emails}
-	seen := map[string]bool{}
-	for _, f := range r.Fields {
-		f = asciiLower(strings.TrimSpace(f))
-		if f == "" || seen["f"+f] {
-			continue
-		}
-		if !ValidName(f) {
-			return Rules{}, &Problem{f, fmt.Sprintf("%q is not a field name.", f), fmt.Sprintf("Use up to %d letters, digits, dots, dashes and underscores, such as tax_number.", MaxNameLength)}
-		}
-		seen["f"+f] = true
-		out.Fields = append(out.Fields, f)
+	fields := listed(r.Fields, fieldName)
+	if i := slices.IndexFunc(fields, func(f string) bool { return !ValidName(f) }); i >= 0 {
+		return Rules{}, &Problem{fields[i], fmt.Sprintf("%q is not a field name.", fields[i]), fmt.Sprintf("Use up to %d letters, digits, dots, dashes and underscores, such as tax_number.", MaxNameLength)}
 	}
-	for _, p := range r.Patterns {
-		p = strings.TrimSpace(p)
-		if p == "" || seen["p"+p] {
-			continue
-		}
-		if !ValidPattern(p) {
-			return Rules{}, &Problem{p, fmt.Sprintf("%q is not a pattern.", p), fmt.Sprintf("Use # for a digit and ? for a letter, with at least %d of them and up to %d characters, such as ###-##-####.", MinPlaceholders, MaxPattern)}
-		}
-		seen["p"+p] = true
-		out.Patterns = append(out.Patterns, p)
+	patterns := listed(r.Patterns, strings.TrimSpace)
+	if i := slices.IndexFunc(patterns, func(p string) bool { return !ValidPattern(p) }); i >= 0 {
+		return Rules{}, &Problem{patterns[i], fmt.Sprintf("%q is not a pattern.", patterns[i]), fmt.Sprintf("Use # for a digit and ? for a letter, with at least %d of them and up to %d characters, such as ###-##-####.", MinPlaceholders, MaxPattern)}
 	}
-	if len(out.Fields) > MaxFields {
+	switch {
+	case len(fields) > MaxFields:
 		return Rules{}, &Problem{"", fmt.Sprintf("A business hides up to %d fields.", MaxFields), "Remove the fields you need least."}
-	}
-	if len(out.Patterns) > MaxPatterns {
+	case len(patterns) > MaxPatterns:
 		return Rules{}, &Problem{"", fmt.Sprintf("A business hides up to %d patterns.", MaxPatterns), "Remove the patterns you need least."}
 	}
-	return out, nil
+	return Rules{Fields: fields, Patterns: patterns, Cards: r.Cards, Emails: r.Emails}, nil
+}
+
+func fieldName(f string) string { return asciiLower(strings.TrimSpace(f)) }
+
+func listed(entries []string, clean func(string) string) []string {
+	kept := over.Keep(over.Map(entries, clean), func(e string) bool { return e != "" })
+	return append([]string{}, over.Unique(kept)...)
 }
 
 func ValidName(name string) bool {
 	if name == "" || len(name) > MaxNameLength {
 		return false
 	}
-	for i := 0; i < len(name); i++ {
-		c := name[i]
-		if !(c >= 'a' && c <= 'z' || isDigit(c) || c == '_' || c == '-' || c == '.') {
-			return false
-		}
-	}
-	return true
+	return over.First(0, len(name), func(i int) bool { return !isNameByte(name[i]) }) == len(name)
+}
+
+func isNameByte(c byte) bool {
+	return c >= 'a' && c <= 'z' || isDigit(c) || c == '_' || c == '-' || c == '.'
 }
 
 func ValidPattern(p string) bool {
 	if len(p) > MaxPattern {
 		return false
 	}
-	holes := 0
-	for i := 0; i < len(p); i++ {
-		c := p[i]
-		if c < 0x20 || c >= 0x7f {
-			return false
-		}
-		if c == '#' || c == '?' {
-			holes++
-		}
+	if over.First(0, len(p), func(i int) bool { return p[i] < 0x20 || p[i] >= 0x7f }) < len(p) {
+		return false
 	}
-	return holes >= MinPlaceholders
+	return strings.Count(p, "#")+strings.Count(p, "?") >= MinPlaceholders
 }
 
 func Mask(name string) string { return "[HIDDEN:" + name + "]" }
@@ -101,98 +86,102 @@ func Mask(name string) string { return "[HIDDEN:" + name + "]" }
 var CardShapes = []string{"#### #### #### ####", "####-####-####-####", "#### ###### #####", "####-######-#####"}
 
 func Hide(message string, r Rules) string {
-	for _, f := range r.Fields {
-		message = hideField(message, f)
+	named := over.Fold(r.Fields, message, hideField)
+	shaped := over.Fold(r.Patterns, named, func(m, p string) string { return hideShape(m, p, Mask("pattern"), nil) })
+	return hideEmailsIf(r.Emails, hideCardsIf(r.Cards, shaped))
+}
+
+func hideCardsIf(on bool, m string) string {
+	if !on {
+		return m
 	}
-	for _, p := range r.Patterns {
-		message = hideShape(message, p, Mask("pattern"), nil)
+	return hideCardRuns(over.Fold(CardShapes, m, func(m, s string) string { return hideShape(m, s, Mask("card"), luhn) }))
+}
+
+func hideEmailsIf(on bool, m string) string {
+	if !on {
+		return m
 	}
-	if r.Cards {
-		for _, s := range CardShapes {
-			message = hideShape(message, s, Mask("card"), luhn)
+	return hideEmails(m)
+}
+
+type span struct{ from, to int }
+
+func masked(m, mask string, spans []span) string {
+	if len(spans) == 0 {
+		return m
+	}
+	gaps := over.MapAt(spans, func(i int, s span) string {
+		if i == 0 {
+			return m[:s.from]
 		}
-		message = hideCardRuns(message)
-	}
-	if r.Emails {
-		message = hideEmails(message)
-	}
-	return message
+		return m[spans[i-1].to:s.from]
+	})
+	return strings.Join(gaps, mask) + mask + m[spans[len(spans)-1].to:]
+}
+
+type occurrence struct {
+	span
+	hidden bool
 }
 
 func hideField(m, name string) string {
 	lower := asciiLower(m)
-	mask := Mask(name)
-	var b strings.Builder
-	from, i := 0, 0
-	for {
-		j := strings.Index(lower[i:], name)
-		if j < 0 {
-			break
-		}
-		p := i + j
-		i = p + 1
-		if p > 0 && isWord(m[p-1]) {
-			continue
-		}
-		q := p + len(name)
-		if q < len(m) && (m[q] == '"' || m[q] == '\'') {
-			q++
-		}
-		q = skipSpaces(m, q)
-		if q >= len(m) || (m[q] != ':' && m[q] != '=') {
-			continue
-		}
-		q = skipSpaces(m, q+1)
-		if q < len(m) && (m[q] == '"' || m[q] == '\'') {
-			end := closingQuote(m, q)
-			b.WriteString(m[from : q+1])
-			b.WriteString(mask)
-			if end < len(m) {
-				b.WriteByte(m[end])
-				from, i = end+1, end+1
-			} else {
-				from, i = len(m), len(m)
-			}
-			continue
-		}
-		k := q
-		for k < len(m) && !stopsBare(m[k]) {
-			k++
-		}
-		if k == q {
-			continue
-		}
-		b.WriteString(m[from:q])
-		b.WriteString(mask)
-		from, i = k, k
-	}
-	if from == 0 {
+	if !strings.Contains(lower, name) {
 		return m
 	}
-	b.WriteString(m[from:])
-	return b.String()
+	found := over.Unfold(0, func(i int) (occurrence, int, bool) {
+		j := strings.Index(lower[i:], name)
+		if j < 0 {
+			return occurrence{}, i, false
+		}
+		value, resume, hidden := fieldValue(m, i+j, i+j+len(name))
+		return occurrence{value, hidden}, resume, true
+	})
+	hidden := over.Keep(found, func(o occurrence) bool { return o.hidden })
+	return masked(m, Mask(name), over.Map(hidden, func(o occurrence) span { return o.span }))
+}
+
+func fieldValue(m string, p, end int) (span, int, bool) {
+	if p > 0 && isWord(m[p-1]) {
+		return span{}, p + 1, false
+	}
+	sep := skipSpaces(m, pastQuote(m, end))
+	if sep >= len(m) || (m[sep] != ':' && m[sep] != '=') {
+		return span{}, p + 1, false
+	}
+	q := skipSpaces(m, sep+1)
+	if isQuoteAt(m, q) {
+		closing := closingQuote(m, q)
+		return span{q + 1, closing}, min(closing+1, len(m)), true
+	}
+	k := over.First(q, len(m), func(k int) bool { return stopsBare(m[k]) })
+	if k == q {
+		return span{}, p + 1, false
+	}
+	return span{q, k}, k, true
+}
+
+func isQuoteAt(m string, i int) bool { return i < len(m) && (m[i] == '"' || m[i] == '\'') }
+
+func pastQuote(m string, i int) int {
+	if isQuoteAt(m, i) {
+		return i + 1
+	}
+	return i
 }
 
 func closingQuote(m string, q int) int {
-	k := q + 1
-	for k < len(m) {
-		switch m[k] {
-		case '\\':
-			k += 2
-		case m[q]:
-			return k
-		default:
-			k++
-		}
-	}
-	return len(m)
+	return over.First(q+1, len(m), func(k int) bool { return m[k] == m[q] && !escaped(m, q+1, k) })
+}
+
+func escaped(m string, from, k int) bool {
+	slashes := over.First(0, k-from, func(n int) bool { return m[k-1-n] != '\\' })
+	return slashes%2 == 1
 }
 
 func skipSpaces(m string, i int) int {
-	for i < len(m) && (m[i] == ' ' || m[i] == '\t') {
-		i++
-	}
-	return i
+	return over.First(i, len(m), func(i int) bool { return m[i] != ' ' && m[i] != '\t' })
 }
 
 func stopsBare(c byte) bool {
@@ -203,124 +192,108 @@ func stopsBare(c byte) bool {
 	return false
 }
 
+func spansFrom(next func(int) (span, bool)) []span {
+	first, found := next(0)
+	if !found {
+		return nil
+	}
+	return append([]span{first}, over.Unfold(first.to, func(i int) (span, int, bool) {
+		s, ok := next(i)
+		return s, s.to, ok
+	})...)
+}
+
 func hideShape(m, shape, mask string, check func(string) bool) string {
-	var b strings.Builder
-	from := 0
-	for p := 0; p+len(shape) <= len(m); {
-		e := p + len(shape)
-		if !shapeAt(m, p, shape) || (p > 0 && isAlnum(m[p-1])) || (e < len(m) && isAlnum(m[e])) || (check != nil && !check(m[p:e])) {
-			p++
-			continue
-		}
-		b.WriteString(m[from:p])
-		b.WriteString(mask)
-		from, p = e, e
-	}
-	if from == 0 {
-		return m
-	}
-	b.WriteString(m[from:])
-	return b.String()
+	limit := len(m) - len(shape) + 1
+	return masked(m, mask, spansFrom(func(i int) (span, bool) {
+		p := over.First(i, limit, func(p int) bool { return standsAt(m, p, shape, check) })
+		return span{p, p + len(shape)}, p < limit
+	}))
+}
+
+func standsAt(m string, p int, shape string, check func(string) bool) bool {
+	e := p + len(shape)
+	return shapeAt(m, p, shape) && (p == 0 || !isAlnum(m[p-1])) && (e >= len(m) || !isAlnum(m[e])) && (check == nil || check(m[p:e]))
 }
 
 func shapeAt(m string, p int, shape string) bool {
-	for k := 0; k < len(shape); k++ {
-		c, s := m[p+k], shape[k]
-		switch s {
-		case '#':
-			if !isDigit(c) {
-				return false
-			}
-		case '?':
-			if !isLetter(c) {
-				return false
-			}
-		default:
-			if lowerByte(c) != lowerByte(s) {
-				return false
-			}
+	for k := range len(shape) {
+		if !fits(m[p+k], shape[k]) {
+			return false
 		}
 	}
 	return true
 }
 
+func fits(c, s byte) bool {
+	switch s {
+	case '#':
+		return isDigit(c)
+	case '?':
+		return isLetter(c)
+	}
+	return lowerByte(c) == lowerByte(s)
+}
+
 func hideCardRuns(m string) string {
-	var b strings.Builder
-	from := 0
-	for p := 0; p < len(m); {
-		if !isDigit(m[p]) {
-			p++
-			continue
+	return masked(m, Mask("card"), spansFrom(func(i int) (span, bool) {
+		p := over.First(i, len(m), func(p int) bool { return cardRunAt(m, p) })
+		if p >= len(m) {
+			return span{}, false
 		}
-		e := p
-		for e < len(m) && isDigit(m[e]) {
-			e++
-		}
-		n := e - p
-		if n >= 13 && n <= 19 && (p == 0 || !isLetter(m[p-1])) && (e == len(m) || !isLetter(m[e])) && luhn(m[p:e]) {
-			b.WriteString(m[from:p])
-			b.WriteString(Mask("card"))
-			from = e
-		}
-		p = e
+		return span{p, digitsEnd(m, p)}, true
+	}))
+}
+
+func digitsEnd(m string, p int) int {
+	return over.First(p, len(m), func(e int) bool { return !isDigit(m[e]) })
+}
+
+func cardRunAt(m string, p int) bool {
+	if !isDigit(m[p]) || (p > 0 && (isDigit(m[p-1]) || isLetter(m[p-1]))) {
+		return false
 	}
-	if from == 0 {
-		return m
-	}
-	b.WriteString(m[from:])
-	return b.String()
+	e := digitsEnd(m, p)
+	return e-p >= 13 && e-p <= 19 && (e == len(m) || !isLetter(m[e])) && luhn(m[p:e])
 }
 
 func luhn(s string) bool {
-	sum, double := 0, false
-	for i := len(s) - 1; i >= 0; i-- {
-		if !isDigit(s[i]) {
-			continue
-		}
-		d := int(s[i] - '0')
-		if double {
-			d *= 2
-			if d > 9 {
-				d -= 9
-			}
-		}
-		sum += d
-		double = !double
+	digits := over.Keep([]byte(s), isDigit)
+	worth := over.MapAt(digits, func(i int, c byte) int { return luhnWorth(int(c-'0'), (len(digits)-1-i)%2 == 1) })
+	return over.Fold(worth, 0, func(sum, d int) int { return sum + d })%10 == 0
+}
+
+func luhnWorth(d int, double bool) int {
+	switch {
+	case !double:
+		return d
+	case d > 4:
+		return d*2 - 9
 	}
-	return sum%10 == 0
+	return d * 2
 }
 
 func hideEmails(m string) string {
-	var b strings.Builder
-	from := 0
-	for p := 0; p < len(m); p++ {
-		if m[p] != '@' {
-			continue
+	return masked(m, Mask("email"), spansFrom(func(from int) (span, bool) {
+		at := over.First(from, len(m), func(p int) bool {
+			_, ok := emailAt(m, from, p)
+			return ok
+		})
+		if at >= len(m) {
+			return span{}, false
 		}
-		l := p
-		for l > from && isLocal(m[l-1]) {
-			l--
-		}
-		r := p + 1
-		for r < len(m) && (isAlnum(m[r]) || m[r] == '.' || m[r] == '-') {
-			r++
-		}
-		for r > p+1 && m[r-1] == '.' {
-			r--
-		}
-		if l == p || !emailDomain(m[p+1:r]) {
-			continue
-		}
-		b.WriteString(m[from:l])
-		b.WriteString(Mask("email"))
-		from = r
-		p = r - 1
+		return emailAt(m, from, at)
+	}))
+}
+
+func emailAt(m string, from, p int) (span, bool) {
+	if m[p] != '@' {
+		return span{}, false
 	}
-	if from == 0 {
-		return m
-	}
-	b.WriteString(m[from:])
-	return b.String()
+	l := p - over.First(0, p-from, func(n int) bool { return !isLocal(m[p-1-n]) })
+	end := over.First(p+1, len(m), func(r int) bool { return !isAlnum(m[r]) && m[r] != '.' && m[r] != '-' })
+	r := end - over.First(0, end-p-1, func(n int) bool { return m[end-1-n] != '.' })
+	return span{l, r}, l != p && emailDomain(m[p+1:r])
 }
 
 func emailDomain(d string) bool {
@@ -328,12 +301,7 @@ func emailDomain(d string) bool {
 	if dot <= 0 || len(d)-dot-1 < 2 {
 		return false
 	}
-	for i := dot + 1; i < len(d); i++ {
-		if !isLetter(d[i]) {
-			return false
-		}
-	}
-	return true
+	return over.First(dot+1, len(d), func(i int) bool { return !isLetter(d[i]) }) == len(d)
 }
 
 func isLocal(c byte) bool {
@@ -353,9 +321,8 @@ func lowerByte(c byte) byte {
 }
 
 func asciiLower(s string) string {
-	b := []byte(s)
-	for i, c := range b {
-		b[i] = lowerByte(c)
+	if !strings.ContainsFunc(s, func(r rune) bool { return r >= 'A' && r <= 'Z' }) {
+		return s
 	}
-	return string(b)
+	return string(over.Map([]byte(s), lowerByte))
 }

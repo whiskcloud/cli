@@ -2,11 +2,9 @@ package config
 
 import (
 	"cmp"
-	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -14,11 +12,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/zalando/go-keyring"
-
-	"github.com/whisk-run/contract/run"
-
-	"github.com/whisk-run/cli/internal/safefile"
+	"github.com/samber/lo"
 )
 
 const DefaultAPI = "https://api.whisk.run"
@@ -105,125 +99,28 @@ var KeyringTimeout = 3 * time.Second
 
 var ErrKeyringSlow = errors.New("the OS keychain did not answer in time")
 
-func bounded[T any](call func() (T, error)) (T, error) {
-	type answer struct {
-		v   T
-		err error
-	}
-	got := make(chan answer, 1)
-	run.Spawn(context.Background(), "keychain", func(context.Context) error {
-		v, err := call()
-		got <- answer{v, err}
-		return nil
-	})
-	select {
-	case a := <-got:
-		return a.v, a.err
-	case <-time.After(KeyringTimeout):
-		var zero T
-		return zero, ErrKeyringSlow
-	}
-}
-
-func keyringGet(service, user string) (string, error) {
-	return bounded(func() (string, error) { return keyring.Get(service, user) })
-}
-
-func keyringSet(service, user, value string) error {
-	_, err := bounded(func() (struct{}, error) { return struct{}{}, keyring.Set(service, user, value) })
-	return err
-}
-
-func keyringDelete(service, user string) error {
-	_, err := bounded(func() (struct{}, error) { return struct{}{}, keyring.Delete(service, user) })
-	return err
-}
-
-func OpenStore(dir string) Store {
-	if _, err := keyringGet(keyringService, "whisk-probe"); err == nil || errors.Is(err, keyring.ErrNotFound) {
-		return keyringStore{}
-	}
-	return fileStore{path: filepath.Join(dir, "credentials.json")}
-}
-
 type keyringStore struct{}
-
-func (keyringStore) Where() string { return "os keychain" }
-
-func (k keyringStore) Get(profile string) (Credential, bool, error) {
-	raw, err := keyringGet(keyringService, profile)
-	if errors.Is(err, keyring.ErrNotFound) {
-		return Credential{}, false, nil
-	}
-	if err != nil {
-		return Credential{}, false, err
-	}
-	var c Credential
-	if err := json.Unmarshal([]byte(raw), &c); err != nil {
-		return Credential{}, false, err
-	}
-	if names, err := k.List(); err == nil && !slices.Contains(names, profile) {
-		_ = k.index(func(names []string) []string { return withProfile(names, profile) })
-	}
-	return c, true, nil
-}
-
-func (k keyringStore) Set(profile string, c Credential) error {
-	raw, _ := json.Marshal(c)
-	if err := keyringSet(keyringService, profile, string(raw)); err != nil {
-		return err
-	}
-	return k.index(func(names []string) []string { return withProfile(names, profile) })
-}
-
-func (k keyringStore) Delete(profile string) error {
-	err := keyringDelete(keyringService, profile)
-	if err != nil && !errors.Is(err, keyring.ErrNotFound) {
-		return err
-	}
-	return k.index(func(names []string) []string { return withoutProfile(names, profile) })
-}
-
-func (keyringStore) List() ([]string, error) {
-	raw, err := keyringGet(keyringService, keyringIndex)
-	if errors.Is(err, keyring.ErrNotFound) {
-		return []string{}, nil
-	}
-	if err != nil {
-		return nil, err
-	}
-	var names []string
-	if err := json.Unmarshal([]byte(raw), &names); err != nil {
-		return nil, err
-	}
-	return withoutProfile(names, ""), nil
-}
-
-func (k keyringStore) index(change func([]string) []string) error {
-	names, err := k.List()
-	if err != nil {
-		names = []string{}
-	}
-	raw, _ := json.Marshal(change(names))
-	return keyringSet(keyringService, keyringIndex, string(raw))
-}
 
 func withProfile(names []string, profile string) []string {
 	if strings.HasSuffix(profile, ":pending") {
 		return withoutProfile(names, "")
 	}
-	return withoutProfile(append(slices.Clone(names), profile), "")
+	return withoutProfile(slices.Concat(names, []string{profile}), "")
 }
 
 func withoutProfile(names []string, profile string) []string {
-	out := []string{}
-	for _, n := range names {
-		if n != "" && n != profile && !strings.HasSuffix(n, ":pending") {
-			out = append(out, n)
-		}
-	}
-	slices.Sort(out)
-	return slices.Compact(out)
+	kept := lo.Filter(names, func(n string, _ int) bool {
+		return n != "" && n != profile && !strings.HasSuffix(n, ":pending")
+	})
+	return lo.Uniq(slices.Sorted(slices.Values(kept)))
+}
+
+func (cf credentialsFile) with(profile string, c Credential) credentialsFile {
+	return credentialsFile{Profiles: lo.Assign(cf.Profiles, map[string]Credential{profile: c})}
+}
+
+func (cf credentialsFile) without(profile string) credentialsFile {
+	return credentialsFile{Profiles: lo.OmitByKeys(cf.Profiles, []string{profile})}
 }
 
 type MemoryStore struct {
@@ -235,22 +132,6 @@ func NewMemoryStore(profile string, c Credential) *MemoryStore {
 	return &MemoryStore{m: map[string]Credential{profile: c}}
 }
 
-func (s *MemoryStore) Where() string { return "memory" }
-
-func (s *MemoryStore) Get(profile string) (Credential, bool, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	c, ok := s.m[profile]
-	return c, ok, nil
-}
-
-func (s *MemoryStore) Set(profile string, c Credential) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.m[profile] = c
-	return nil
-}
-
 func (s *MemoryStore) Delete(profile string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -258,83 +139,10 @@ func (s *MemoryStore) Delete(profile string) error {
 	return nil
 }
 
-func (s *MemoryStore) List() ([]string, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return withoutProfile(slices.Collect(maps.Keys(s.m)), ""), nil
-}
-
 type fileStore struct{ path string }
 
 type credentialsFile struct {
 	Profiles map[string]Credential `json:"profiles"`
-}
-
-func (f fileStore) Where() string { return f.path }
-
-func (f fileStore) read() (credentialsFile, error) {
-	var cf credentialsFile
-	src, err := os.ReadFile(f.path)
-	if errors.Is(err, os.ErrNotExist) {
-		return credentialsFile{Profiles: map[string]Credential{}}, nil
-	}
-	if err != nil {
-		return cf, err
-	}
-	if err := json.Unmarshal(src, &cf); err != nil {
-		return cf, fmt.Errorf("%s: %v", f.path, err)
-	}
-	if cf.Profiles == nil {
-		cf.Profiles = map[string]Credential{}
-	}
-	return cf, nil
-}
-
-func (f fileStore) write(cf credentialsFile) error {
-	if err := os.MkdirAll(filepath.Dir(f.path), 0o700); err != nil {
-		return err
-	}
-	out, _ := json.MarshalIndent(cf, "", "  ")
-	return safefile.WriteFile(f.path, append(out, '\n'), 0o600)
-}
-
-func (f fileStore) Get(profile string) (Credential, bool, error) {
-	cf, err := f.read()
-	if err != nil {
-		return Credential{}, false, err
-	}
-	c, ok := cf.Profiles[profile]
-	return c, ok, nil
-}
-
-func (f fileStore) Set(profile string, c Credential) error {
-	return f.locked(func() error {
-		cf, err := f.read()
-		if err != nil {
-			return err
-		}
-		cf.Profiles[profile] = c
-		return f.write(cf)
-	})
-}
-
-func (f fileStore) List() ([]string, error) {
-	cf, err := f.read()
-	if err != nil {
-		return nil, err
-	}
-	return withoutProfile(slices.Collect(maps.Keys(cf.Profiles)), ""), nil
-}
-
-func (f fileStore) Delete(profile string) error {
-	return f.locked(func() error {
-		cf, err := f.read()
-		if err != nil {
-			return err
-		}
-		delete(cf.Profiles, profile)
-		return f.write(cf)
-	})
 }
 
 type Binding struct {
@@ -356,15 +164,14 @@ func ParseBinding(src []byte) (Binding, bool, error) {
 	return b, true, nil
 }
 
-func SaveBinding(dir string, b Binding) error {
-	out, _ := json.MarshalIndent(b, "", "  ")
-	return safefile.Write(dir, BindingPath, append(out, '\n'), 0o644)
-}
-
-func ParseRef(ref string) (org, app string, err error) {
+func ParseRef(ref string) (string, string, error) {
 	org, app, ok := strings.Cut(ref, "/")
 	if !ok || org == "" || app == "" || strings.Contains(app, "/") {
 		return "", "", fmt.Errorf("%q is not <org>/<app>", ref)
 	}
 	return org, app, nil
+}
+
+func unlisted(names []string, listErr error, profile string) bool {
+	return listErr == nil && !slices.Contains(names, profile)
 }

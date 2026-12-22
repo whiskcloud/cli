@@ -2,15 +2,15 @@ package source
 
 import (
 	"bytes"
-	"errors"
 	"fmt"
 	"io/fs"
-	"os"
 	"path"
 	"path/filepath"
 	"slices"
 	"strings"
 	"unicode/utf8"
+
+	"github.com/samber/lo"
 )
 
 type File struct {
@@ -89,49 +89,58 @@ func isText(content []byte) bool {
 	return bytes.IndexByte(content, 0) < 0 && utf8.Valid(content)
 }
 
-func readIgnore(root string) ([]rule, error) {
-	raw, err := os.ReadFile(filepath.Join(root, ".gitignore"))
-	if errors.Is(err, fs.ErrNotExist) {
-		return nil, nil
+type step int
+
+const (
+	stepOn step = iota
+	stepPrune
+	stepRead
+)
+
+func walkStep(rules []rule, rel, name string, dir bool) step {
+	switch {
+	case dir && (skipDirs[name] || ignored(rules, rel, true)):
+		return stepPrune
+	case dir, skipFile(name), ignored(rules, rel, false):
+		return stepOn
 	}
-	if err != nil {
-		return nil, err
-	}
-	return parseIgnore(string(raw)), nil
+	return stepRead
 }
 
-func Read(root string) (map[string]File, error) {
-	rules, err := readIgnore(root)
-	if err != nil {
-		return nil, err
+func sourceFile(root, rel, name string, content []byte) (File, error) {
+	if !isText(content) {
+		dir := filepath.ToSlash(root)
+		return File{}, fmt.Errorf("%s/%s is not text: a template holds source only, and this file would ship inside every whisk binary. Delete it, or list it in %s/.gitignore if the template builds it", dir, rel, dir)
 	}
-	out := map[string]File{}
-	err = filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
-		if err != nil || p == root {
-			return err
-		}
-		rel, _ := filepath.Rel(root, p)
-		rel = filepath.ToSlash(rel)
-		switch {
-		case d.IsDir() && (skipDirs[d.Name()] || ignored(rules, rel, true)):
-			return filepath.SkipDir
-		case d.IsDir(), skipFile(d.Name()), ignored(rules, rel, false):
-			return nil
-		}
-		content, err := os.ReadFile(p)
-		if err != nil {
-			return err
-		}
-		if !isText(content) {
-			dir := filepath.ToSlash(root)
-			return fmt.Errorf("%s/%s is not text: a template holds source only, and this file would ship inside every whisk binary. Delete it, or list it in %s/.gitignore if the template builds it", dir, rel, dir)
-		}
-		mode := fs.FileMode(0o644)
-		if strings.HasSuffix(d.Name(), ".test") {
-			mode = 0o755
-		}
-		out[rel] = File{Mode: mode, Content: strings.ReplaceAll(string(content), "\r\n", "\n")}
-		return nil
-	})
-	return out, err
+	return File{Mode: sourceMode(name), Content: unixLines(content)}, nil
+}
+
+func sourceMode(name string) fs.FileMode {
+	if strings.HasSuffix(name, ".test") {
+		return 0o755
+	}
+	return 0o644
+}
+
+func unixLines(content []byte) string { return strings.ReplaceAll(string(content), "\r\n", "\n") }
+
+func entryStep(rules []rule, root, p, name string, dir bool) (string, step) {
+	if p == root {
+		return "", stepOn
+	}
+	rel, _ := filepath.Rel(root, p)
+	slashed := filepath.ToSlash(rel)
+	return slashed, walkStep(rules, slashed, name, dir)
+}
+
+type found struct {
+	path string
+	file File
+	err  error
+}
+
+func collected(all []found) (map[string]File, error) {
+	read := lo.Filter(all, func(f found, _ int) bool { return f.err == nil })
+	failed, _ := lo.Find(all, func(f found) bool { return f.err != nil })
+	return lo.SliceToMap(read, func(f found) (string, File) { return f.path, f.file }), failed.err
 }

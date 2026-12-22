@@ -12,10 +12,18 @@ and an approval function with their graphs in `workflows/`; a Stripe webhook han
 OpenTelemetry traces whose id is the request id; graceful shutdown; a non-root Dockerfile.
 
 ```
-main.go            routes, logging, shutdown, the migrate subcommand
-whisk.go           identity, log, tracing, inngest client, approval helper (copy this into any app)
+main.go            routes and their handlers, logging, shutdown, the migrate subcommand
+rules.go           what the handlers decide, as plain functions
+whisk.go           identity, access rules, platform types and delivery checks (copy this and
+                   whisk_shell.go into any app)
+whisk_shell.go     log, tracing, inngest client, approval helper
 functions.go       nightly-summary (cron), canary-event, canary-approval
 db.go              pool and queries · migrations/ goose SQL, embedded
+caller.go          who a query runs as (db_shell.go sets it on each transaction)
+sync.go tree.go    the file tree behind /diag/sync
+diag*.go           the /diag routes the platform checks; connection*.go, domains.go, kv.go,
+                   store.go, marker.go and worker.go serve the rest of them
+mcp.go             the /mcp server; mcp_rules.go holds what it answers
 ```
 
 ## Run it

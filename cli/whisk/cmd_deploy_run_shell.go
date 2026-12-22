@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"strings"
 	"time"
 
 	"github.com/samber/lo"
@@ -13,8 +14,10 @@ import (
 
 	"github.com/whisk-run/cli/doctor"
 	"github.com/whisk-run/cli/internal/api"
+	"github.com/whisk-run/cli/internal/config"
 	"github.com/whisk-run/cli/internal/gitcmd"
 	"github.com/whisk-run/cli/internal/output"
+	"github.com/whisk-run/contract/apitypes"
 	"github.com/whisk-run/contract/endpoints"
 )
 
@@ -74,43 +77,67 @@ func (s *session) stage(commit bool, plan commitPlan) error {
 	if err := gitCheck("git add", res); err != nil {
 		return err
 	}
-	res, err = s.gitRun(nil, commitArgs(s.identityArgs(), plan.Message)...)
+	committed, err := s.gitRun(nil, commitArgs(s.identityArgs(), plan.Message)...)
 	if err != nil {
 		return err
 	}
-	return gitCheck("git commit", res)
+	return gitCheck("git commit", committed)
 }
 
 func (s *session) prepareRepo(opts deployOptions) (repoState, error) {
+	fresh, err := s.ensureRepo()
+	if err != nil {
+		return repoState{}, err
+	}
+	dirty, err := s.dirtyFiles()
+	if err != nil {
+		return repoState{}, err
+	}
+	plan := planCommit(fresh, opts.Message, opts.CommitSet, opts.Commit, dirty)
+	if err := s.carryOutCommit(plan); err != nil {
+		return repoState{}, err
+	}
+	return s.headState(fresh, plan, dirty)
+}
+
+func (s *session) ensureRepo() (bool, error) {
 	top, err := s.gitRun(nil, "rev-parse", "--show-toplevel")
 	if err != nil {
-		return repoState{}, err
+		return false, err
 	}
 	fresh := notARepo(top)
-	if err := s.initRepo(fresh); err != nil {
-		return repoState{}, err
-	}
+	return fresh, s.initRepo(fresh)
+}
+
+func (s *session) dirtyFiles() ([]string, error) {
 	status, err := s.gitRun(nil, "status", "--porcelain", "--untracked-files=all")
 	if err != nil {
-		return repoState{}, err
+		return nil, err
 	}
 	if err := gitCheck("git status", status); err != nil {
-		return repoState{}, err
+		return nil, err
 	}
 	dirty, local := splitLocal(gitcmd.ParseStatus(status.Stdout))
 	for _, note := range localNotes(local) {
 		s.printer.Progress("%s", note)
 	}
-	plan := planCommit(fresh, opts.Message, opts.CommitSet, opts.Commit, dirty)
+	return dirty, nil
+}
+
+func (s *session) carryOutCommit(plan commitPlan) error {
 	if plan.Block != nil {
-		return repoState{}, plan.Block
+		return plan.Block
 	}
 	if err := s.stage(plan.Commit, plan); err != nil {
-		return repoState{}, err
+		return err
 	}
 	for _, note := range plan.Notes {
 		s.printer.Progress("%s", note)
 	}
+	return nil
+}
+
+func (s *session) headState(fresh bool, plan commitPlan, dirty []string) (repoState, error) {
 	head, err := s.gitRun(nil, "rev-parse", "--verify", "--quiet", "HEAD")
 	if err != nil {
 		return repoState{}, err
@@ -120,6 +147,19 @@ func (s *session) prepareRepo(opts deployOptions) (repoState, error) {
 	}
 	br, brErr := s.gitRun(nil, "symbolic-ref", "--short", "--quiet", "HEAD")
 	return repoState{Fresh: fresh, Committed: committedCount(plan, dirty), SHA: head.Out(), Branch: branchOf(br, brErr)}, nil
+}
+
+type deploying struct {
+	org, app string
+	client   *api.Client
+	cred     config.Credential
+	gitURL   string
+}
+
+type pushSource struct {
+	repo repoState
+	plan pushPlan
+	sha  string
 }
 
 func (s *session) ensureRemote(gitURL string) error {
@@ -140,8 +180,7 @@ func (s *session) ensureRemote(gitURL string) error {
 }
 
 func (s *session) deployLive(client *api.Client, org, app string, ev api.DeployEvent, environment string) error {
-	followed := map[string]any{}
-	data := s.followed(client, org, app, ev.DeployID, followed)
+	followed, data := s.followed(client, org, app, ev.DeployID)
 	hooks := s.webhookURLs(client, org, app)
 	setup, setupText := s.setupOf(ev.URL)
 	view := liveReport(liveInputs{Ev: ev, Environment: environment, Page: secretsURL(s.dashboard(), org, app),
@@ -190,7 +229,7 @@ func (s *session) deployFailure(client *api.Client, org, app string, ev api.Depl
 	e := failureError(ev.Error, settled.Error, ev.DeployID, ev.Status)
 	buildLog := s.buildLog(client, org, app, wantsBuildLog(e.Code, settled.BuildID), settled.BuildID)
 	excerpt := excerptFrom(e.Code, settled.BuildID, buildLog, e.Details)
-	report, text := failureReport(e, settled.Data, dataLines(settled.Data), settled.Hold, holdLines(settled.Hold), excerpt, s.json)
+	report, text := failureReport(e, settled.Data, dataLines(localZone(), settled.Data), settled.Hold, holdLines(localZone(), settled.Hold), excerpt, s.json)
 	for _, line := range text {
 		fmt.Fprintln(s.env.Stderr, line)
 	}
@@ -238,4 +277,144 @@ func (s *session) rollback(args []string, envName string, noWait, withData bool)
 		return nil
 	}
 	return s.waitForDeploy(client, org, app, d)
+}
+
+func runDeployBuild(s *session, opts deployOptions) error {
+	client, org, app, err := s.appClient()
+	if err != nil {
+		return err
+	}
+	d, err := api.Send(s.ctx, client, endpoints.CreateDeploy, api.CreateDeployRequest{Environment: opts.Env, BuildID: opts.Build}, org, app)
+	if err != nil {
+		return wrap(err)
+	}
+	s.printer.Progress("Deploying build %s (%s) as deploy %s.", opts.Build, short(d.CommitSHA), d.ID)
+	if opts.NoWait {
+		s.printer.Result(createdDeploy(d), func(w io.Writer) {
+			fmt.Fprintf(w, "Deploy %s queued. Follow it with: whisk deploys info %s\n", d.ID, d.ID)
+		})
+		return nil
+	}
+	return s.waitForDeploy(client, org, app, d)
+}
+
+func (s *session) doctorUnlessForced(force bool, org, app string, client *api.Client) error {
+	if force {
+		return nil
+	}
+	return s.doctorGate(org, app, client)
+}
+
+func (s *session) pushSHA(src string, repo repoState) (string, error) {
+	if src == "HEAD" || src == repo.Branch {
+		return repo.SHA, nil
+	}
+	res, err := s.gitRun(nil, "rev-parse", "--verify", "--quiet", "refs/heads/"+src)
+	if err != nil {
+		return "", err
+	}
+	found := res.OK()
+	if !found {
+		return "", noLocalBranch(src)
+	}
+	return res.Out(), nil
+}
+
+func (s *session) deployOfPush(client *api.Client, org, app string, plan pushPlan, p pushedDeploy) (api.Deploy, error) {
+	preview := strings.HasPrefix(plan.Environment, "preview:")
+	if preview {
+		started, err := api.Send(s.ctx, client, endpoints.StartPreview, apitypes.StartPreviewRequest{Branch: plan.Dst}, org, app)
+		if err != nil {
+			return api.Deploy{}, wrap(err)
+		}
+		return started.Deploy, nil
+	}
+	return s.locateDeploy(client, org, app, p.sb, p.outcome, p.sha, plan.Environment)
+}
+
+func runDeploy(s *session, opts deployOptions) error {
+	t, err := s.deployingApp(opts.Force)
+	if err != nil {
+		return err
+	}
+	src, err := s.sourceToPush(opts)
+	if err != nil {
+		return err
+	}
+	pushed, d, err := s.pushForDeploy(t, src, opts)
+	if err != nil {
+		return err
+	}
+	return s.afterPush(t, src.plan, pushed, d, opts.NoWait)
+}
+
+func (s *session) deployingApp(force bool) (deploying, error) {
+	org, app, err := s.target()
+	if err != nil {
+		return deploying{}, err
+	}
+	client, cred, err := s.client()
+	if err != nil {
+		return deploying{}, err
+	}
+	if err := s.doctorUnlessForced(force, org, app, client); err != nil {
+		return deploying{}, err
+	}
+	a, err := api.Call(s.ctx, client, endpoints.GetApp, org, app)
+	if err != nil {
+		return deploying{}, wrap(err)
+	}
+	if missing := noRepository(a.GitURL, org, app); missing != nil {
+		return deploying{}, missing
+	}
+	if err := s.checkBoundRemote(org, app, a.GitURL); err != nil {
+		return deploying{}, err
+	}
+	return deploying{org: org, app: app, client: client, cred: cred, gitURL: a.GitURL}, nil
+}
+
+func (s *session) sourceToPush(opts deployOptions) (pushSource, error) {
+	repo, err := s.prepareRepo(opts)
+	if err != nil {
+		return pushSource{}, err
+	}
+	plan, err := planPush(opts.Env, opts.Branch, repo.Branch)
+	if err != nil {
+		return pushSource{}, err
+	}
+	sha, err := s.pushSHA(plan.Src, repo)
+	if err != nil {
+		return pushSource{}, err
+	}
+	return pushSource{repo: repo, plan: plan, sha: sha}, nil
+}
+
+func (s *session) pushForDeploy(t deploying, src pushSource, opts deployOptions) (pushedDeploy, api.Deploy, error) {
+	if err := s.ensureRemote(t.gitURL); err != nil {
+		return pushedDeploy{}, api.Deploy{}, err
+	}
+	s.setupGitHelper(t.gitURL)
+	pushed, err := s.deployPush(t.client, t.cred, src.plan, src.sha, t.gitURL, src.repo, opts, t.org, t.app)
+	if err != nil {
+		return pushedDeploy{}, api.Deploy{}, err
+	}
+	if pushed.err != nil {
+		return pushedDeploy{}, api.Deploy{}, s.pushFailed(t.client, t.org, t.app, src.plan.Environment, pushed.err)
+	}
+	d, err := s.deployOfPush(t.client, t.org, t.app, src.plan, pushed)
+	if err != nil {
+		return pushedDeploy{}, api.Deploy{}, err
+	}
+	return pushed, d, nil
+}
+
+func (s *session) afterPush(t deploying, plan pushPlan, pushed pushedDeploy, d api.Deploy, noWait bool) error {
+	if noWait {
+		result, text := queuedDeploy(d, pushed.sha, plan, s.caughtUp)
+		s.printer.Result(result, func(w io.Writer) {
+			_, _ = io.WriteString(w, text)
+		})
+		return nil
+	}
+	return s.waitForDeploy(t.client, t.org, t.app, d)
 }

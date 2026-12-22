@@ -12,6 +12,7 @@ import (
 	werrors "github.com/whisk-run/contract/errors"
 	"github.com/whisk-run/contract/inbound"
 	"github.com/whisk-run/contract/manifest"
+	"github.com/whisk-run/contract/over"
 	"github.com/whisk-run/contract/webhook"
 )
 
@@ -76,12 +77,15 @@ func presetFor(src manifest.Webhook) webhook.Preset {
 }
 
 func newHookEvent(id, source string, at time.Time, header http.Header, body []byte, verdict webhook.Verdict) webhookEvent {
-	status := "never_delivered"
-	if verdict.Verified {
-		status = "queued"
-	}
 	return webhookEvent{ID: id, Source: source, ReceivedAt: at, Headers: flattenHeaders(header), Body: body, BodyText: string(body),
-		Verified: verdict.Verified, Reason: verdict.Reason, DeliveryStatus: status}
+		Verified: verdict.Verified, Reason: verdict.Reason, DeliveryStatus: firstStatus(verdict.Verified)}
+}
+
+func firstStatus(verified bool) string {
+	if verified {
+		return "queued"
+	}
+	return "never_delivered"
 }
 
 func hookUnverifiedBody(source, reason, eventID string) werrors.Body {
@@ -122,13 +126,13 @@ func replayProblem(e webhookEvent, found bool, name, id string) (int, *werrors.B
 }
 
 func flattenHeaders(h http.Header) map[string]string {
-	out := map[string]string{}
-	for name, values := range h {
-		if len(values) > 0 {
-			out[http.CanonicalHeaderKey(name)] = strings.Join(values, ", ")
+	return maps.Collect(func(yield func(string, string) bool) {
+		for _, name := range slices.Sorted(maps.Keys(h)) {
+			if len(h[name]) > 0 && !yield(http.CanonicalHeaderKey(name), strings.Join(h[name], ", ")) {
+				return
+			}
 		}
-	}
-	return out
+	})
 }
 
 type attemptOutcome struct {
@@ -169,21 +173,50 @@ func attempted(e webhookEvent, status int, delivery string) webhookEvent {
 }
 
 func postHeaders(evt webhookEvent, receivedAt, signature, marker string) [][2]string {
-	out := [][2]string{}
-	for _, name := range slices.Sorted(maps.Keys(evt.Headers)) {
+	names := over.Keep(slices.Sorted(maps.Keys(evt.Headers)), func(name string) bool {
 		lower := strings.ToLower(name)
-		if lower == "content-type" || lower == "content-length" {
-			continue
-		}
-		out = append(out, [2]string{"X-Whisk-Webhook-Orig-" + name, evt.Headers[name]})
+		return lower != "content-type" && lower != "content-length"
+	})
+	originals := over.Map(names, func(name string) [2]string { return [2]string{"X-Whisk-Webhook-Orig-" + name, evt.Headers[name]} })
+	return slices.Concat(originals, contentTypeHeader(evt.Headers), [][2]string{
+		{"X-Whisk-Webhook-Id", evt.ID},
+		{"X-Whisk-Webhook-Source", evt.Source},
+		{"X-Whisk-Webhook-Received-At", receivedAt},
+		{webhook.DeliverySignatureHeader, signature},
+		{stubDeliveryMarker, marker}})
+}
+
+func contentTypeHeader(headers map[string]string) [][2]string {
+	ct, ok := headers["Content-Type"]
+	if !ok {
+		return nil
 	}
-	if ct, ok := evt.Headers["Content-Type"]; ok {
-		out = append(out, [2]string{"Content-Type", ct})
+	return [][2]string{{"Content-Type", ct}}
+}
+
+func hookTarget(parts []string, org, app string, m manifest.Manifest) (manifest.Webhook, *werrors.Body) {
+	if !hookNamesApp(parts, org, app) {
+		body := hookAppUnknownBody()
+		return manifest.Webhook{}, &body
 	}
-	return append(out,
-		[2]string{"X-Whisk-Webhook-Id", evt.ID},
-		[2]string{"X-Whisk-Webhook-Source", evt.Source},
-		[2]string{"X-Whisk-Webhook-Received-At", receivedAt},
-		[2]string{webhook.DeliverySignatureHeader, signature},
-		[2]string{stubDeliveryMarker, marker})
+	src, found := m.WebhookByName(parts[2])
+	if !found {
+		body := hookSourceUnknownBody(parts[2], m.Name)
+		return manifest.Webhook{}, &body
+	}
+	return src, nil
+}
+
+func hookRefusal(step, source string) (int, werrors.Body) {
+	if step == stepRefused {
+		return 401, handshakeRefusedBody(source)
+	}
+	return 405, hookNotPostBody()
+}
+
+func receivedLine(evt webhookEvent, handler string) string {
+	if !evt.Verified {
+		return fmt.Sprintf("webhook %s: stored %s unverified (%s)", evt.Source, evt.ID, evt.Reason)
+	}
+	return fmt.Sprintf("webhook %s: stored %s verified; delivering to %s", evt.Source, evt.ID, handler)
 }

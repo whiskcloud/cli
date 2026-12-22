@@ -1,6 +1,10 @@
 package routes
 
-import "strings"
+import (
+	"strings"
+
+	"github.com/whisk-run/contract/over"
+)
 
 func Match(pattern, path string) bool {
 	return matchSegments(segments(pattern), segments(path))
@@ -16,29 +20,29 @@ func MatchAny(patterns []string, path string) bool {
 }
 
 func segments(p string) []string {
-	p = strings.TrimSuffix(p, "/")
-	if p == "" {
+	trimmed := strings.TrimSuffix(p, "/")
+	if trimmed == "" {
 		return []string{}
 	}
-	return strings.Split(strings.TrimPrefix(p, "/"), "/")
+	return strings.Split(strings.TrimPrefix(trimmed, "/"), "/")
 }
 
 func matchSegments(pat, path []string) bool {
-	rest := make([]bool, len(path)+1)
-	rest[len(path)] = true
-	for i := len(pat) - 1; i >= 0; i-- {
-		cur := make([]bool, len(path)+1)
-		for j := len(path); j >= 0; j-- {
-			switch {
-			case pat[i] == "**":
-				cur[j] = rest[j] || (j < len(path) && cur[j+1])
-			case j < len(path):
-				cur[j] = rest[j+1] && matchSegment(pat[i], path[j])
-			}
-		}
-		rest = cur
+	return matchEnds(pat, path)[len(path)]
+}
+
+func matchEnds(pat, path []string) []bool {
+	if len(pat) == 0 {
+		return over.MapAt(make([]bool, len(path)+1), func(j int, _ bool) bool { return j == 0 })
 	}
-	return rest[0]
+	last := pat[len(pat)-1]
+	before := matchEnds(pat[:len(pat)-1], path)
+	return over.Scan(path, last == "**" && before[0], func(j int, reached bool, seg string) bool {
+		if last == "**" {
+			return reached || before[j+1]
+		}
+		return before[j] && matchSegment(last, seg)
+	})
 }
 
 func matchSegment(pat, s string) bool {
@@ -46,16 +50,14 @@ func matchSegment(pat, s string) bool {
 		return pat == s
 	}
 	parts := strings.Split(pat, "*")
-	if !strings.HasPrefix(s, parts[0]) {
-		return false
+	rest, ok := strings.CutPrefix(s, parts[0])
+	return ok && matchParts(parts[1:], rest)
+}
+
+func matchParts(parts []string, s string) bool {
+	if len(parts) == 1 {
+		return strings.HasSuffix(s, parts[0])
 	}
-	s = s[len(parts[0]):]
-	for i := 1; i < len(parts)-1; i++ {
-		idx := strings.Index(s, parts[i])
-		if idx < 0 {
-			return false
-		}
-		s = s[idx+len(parts[i]):]
-	}
-	return strings.HasSuffix(s, parts[len(parts)-1])
+	_, rest, ok := strings.Cut(s, parts[0])
+	return ok && matchParts(parts[1:], rest)
 }

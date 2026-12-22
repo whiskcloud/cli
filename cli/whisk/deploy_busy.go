@@ -1,9 +1,13 @@
 package whisk
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
+
+	"github.com/samber/lo"
 
 	"github.com/whisk-run/cli/internal/api"
 	"github.com/whisk-run/cli/internal/gitcmd"
@@ -33,18 +37,23 @@ func stalled(d api.Deploy, now time.Time) (time.Duration, bool) {
 }
 
 func stuckDeploy(deploys []api.Deploy, environment string, now time.Time) (api.Deploy, time.Duration, bool) {
-	var found api.Deploy
-	var longest time.Duration
-	ok := false
-	for _, d := range deploys {
+	stuck := lo.FilterMap(deploys, func(d api.Deploy, _ int) (waiting, bool) {
 		if environment != "" && d.Environment != environment {
-			continue
+			return waiting{}, false
 		}
-		if waited, is := stalled(d, now); is && waited > longest {
-			found, longest, ok = d, waited, true
-		}
+		waited, is := stalled(d, now)
+		return waiting{d: d, waited: waited}, is && waited > 0
+	})
+	if len(stuck) == 0 {
+		return api.Deploy{}, 0, false
 	}
-	return found, longest, ok
+	longest := slices.MaxFunc(stuck, func(a, b waiting) int { return cmp.Compare(a.waited, b.waited) })
+	return longest.d, longest.waited, true
+}
+
+type waiting struct {
+	d      api.Deploy
+	waited time.Duration
 }
 
 func spanWords(d time.Duration) string {
@@ -66,22 +75,21 @@ func spanWords(d time.Duration) string {
 }
 
 func deployInProgress(d api.Deploy, waited time.Duration, lead string, extra map[string]any) *output.Error {
-	details := map[string]any{"deploy_id": d.ID, "status": d.Status, "environment": d.Environment, "since": phaseSince(d).UTC().Format(time.RFC3339), "waited_seconds": int(waited.Seconds())}
-	if d.CommitSHA != "" {
-		details["commit_sha"] = d.CommitSHA
-	}
-	for k, v := range extra {
-		details[k] = v
-	}
+	details := lo.Assign(
+		map[string]any{"deploy_id": d.ID, "status": d.Status, "environment": d.Environment, "since": phaseSince(d).UTC().Format(time.RFC3339), "waited_seconds": int(waited.Seconds())},
+		entry("commit_sha", d.CommitSHA != "", d.CommitSHA),
+		extra,
+	)
 	what := fmt.Sprintf("deploy %s has been %s for %s without finishing", d.ID, d.Status, spanWords(waited))
-	var msg string
-	if lead != "" {
-		msg = lead + ", and " + what + "."
-	} else {
-		msg = "D" + what[1:] + "."
-	}
 	fix := fmt.Sprintf("Wait for it with whisk deploys info %s, or cancel it with whisk deploys cancel %s and run whisk deploy again.", d.ID, d.ID)
-	return output.New("DEPLOY_IN_PROGRESS", msg, fix, details)
+	return output.New("DEPLOY_IN_PROGRESS", inProgressMessage(lead, what), fix, details)
+}
+
+func inProgressMessage(lead, what string) string {
+	if lead != "" {
+		return lead + ", and " + what + "."
+	}
+	return "D" + what[1:] + "."
 }
 
 func hungUpPush(err error) bool {
@@ -100,6 +108,8 @@ func explainPushFailure(err error, deploys []api.Deploy, listErr error, environm
 	}
 	return deployInProgress(d, waited, "git push lost its connection to the platform", map[string]any{"git": e.Details["git"], "summary": e.Details["summary"]})
 }
+
+const deployAppearWait = 30 * time.Second
 
 type locateKind int
 
@@ -202,4 +212,8 @@ func deployNeverAppeared(sha, environment string) *output.Error {
 
 func unlistedDeploy(id, sha, environment string) api.Deploy {
 	return api.Deploy{ID: id, CommitSHA: sha, Environment: environment}
+}
+
+func locateKindFrom(sb gitcmd.Sideband, outcome gitcmd.PushOutcome) locateKind {
+	return locateKindOf(sb.DeployID, sb.Error != nil, outcome)
 }

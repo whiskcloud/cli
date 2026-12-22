@@ -1,7 +1,7 @@
 package webpush
 
 import (
-	"crypto/ecdh"
+	"cmp"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -11,6 +11,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/whisk-run/contract/apitypes"
+	"github.com/whisk-run/contract/over"
 )
 
 const (
@@ -65,81 +66,66 @@ func CheckUser(s string) *Problem {
 }
 
 func Recipients(v any) ([]string, *Problem) {
-	fix := `Send "to" as the key your app knows the person by (X-Whisk-User-Id for Whisk's sign-in), or a list of them.`
-	var raw []string
-	switch got := v.(type) {
-	case string:
-		raw = []string{got}
-	case []any:
-		for _, item := range got {
-			s, ok := item.(string)
-			if !ok {
-				return nil, invalid("A recipient is not a string.", fix)
-			}
-			raw = append(raw, s)
-		}
-	case []string:
-		raw = got
-	default:
+	const fix = `Send "to" as the key your app knows the person by (X-Whisk-User-Id for Whisk's sign-in), or a list of them.`
+	raw, p := named(v, fix)
+	if p != nil {
+		return nil, p
+	}
+	problems := over.Map(raw, CheckUser)
+	if i := slices.IndexFunc(problems, func(p *Problem) bool { return p != nil }); i >= 0 {
+		return nil, problems[i]
+	}
+	out := over.Unique(raw)
+	switch {
+	case len(out) == 0:
 		return nil, invalid("The notification names no recipient.", fix)
-	}
-	out := make([]string, 0, len(raw))
-	for _, s := range raw {
-		if p := CheckUser(s); p != nil {
-			return nil, p
-		}
-		if !slices.Contains(out, s) {
-			out = append(out, s)
-		}
-	}
-	if len(out) == 0 {
-		return nil, invalid("The notification names no recipient.", fix)
-	}
-	if len(out) > MaxRecipients {
+	case len(out) > MaxRecipients:
 		return nil, &Problem{Code: "INVALID_REQUEST", Message: fmt.Sprintf("One notification may go to at most %d people; this names %d.", MaxRecipients, len(out)),
 			Fix: fmt.Sprintf("Send it in batches of %d.", MaxRecipients), Details: map[string]any{"limit": MaxRecipients}}
 	}
 	return out, nil
 }
 
-func CheckSend(in apitypes.SendPushRequest) (Send, *Problem) {
+func named(v any, fix string) ([]string, *Problem) {
+	switch got := v.(type) {
+	case string:
+		return []string{got}, nil
+	case []string:
+		return got, nil
+	case []any:
+		if slices.ContainsFunc(got, notText) {
+			return nil, invalid("A recipient is not a string.", fix)
+		}
+		return over.Map(got, textOf), nil
+	}
+	return nil, invalid("The notification names no recipient.", fix)
+}
+
+func notText(v any) bool {
+	_, ok := v.(string)
+	return !ok
+}
+
+func textOf(v any) string {
+	s, _ := v.(string)
+	return s
+}
+
+type link struct {
+	raw string
+	u   *url.URL
+	err error
+}
+
+func checkSend(in apitypes.SendPushRequest, url, icon link) (Send, *Problem) {
 	to, p := Recipients(in.To)
-	if p != nil {
-		return Send{}, p
-	}
-	title := strings.TrimSpace(in.Title)
-	if title == "" {
-		return Send{}, invalid("The notification has no title.", "Send a short title, such as who it is from or what happened.")
-	}
-	if utf8.RuneCountInString(title) > MaxTitle || utf8.RuneCountInString(in.Body) > MaxBody {
-		return Send{}, &Problem{Code: "INVALID_REQUEST", Message: fmt.Sprintf("A title may hold %d characters and a body %d.", MaxTitle, MaxBody),
-			Fix: "Shorten it; a phone shows two or three lines.", Details: map[string]any{"max_title": MaxTitle, "max_body": MaxBody}}
-	}
-	link, p := openURL(in.URL)
-	if p != nil {
-		return Send{}, p
-	}
-	icon, p := openURL(in.Icon)
-	if p != nil {
-		return Send{}, p
-	}
-	ttl := in.TTL
-	switch {
-	case ttl == 0:
-		ttl = DefaultTTL
-	case ttl < 0 || ttl > MaxTTL:
-		return Send{}, &Problem{Code: "INVALID_REQUEST", Message: fmt.Sprintf("ttl is seconds from 1 to %d.", MaxTTL),
-			Fix: "Leave ttl out for a day, or give how long the notification stays worth seeing.", Details: map[string]any{"max_ttl": MaxTTL}}
-	}
-	urgency, ok := Urgency(in.Urgency)
-	if !ok {
-		return Send{}, invalid("urgency is very-low, low, normal or high.", "Leave urgency out for normal.")
-	}
-	if e := in.FallbackEmail; e != "" && (!strings.Contains(e, "@") || strings.ContainsAny(e, " \r\n<>,;")) {
-		return Send{}, invalid("fallback_email is not one email address.", "Send the person's address, such as the X-Whisk-Email your app was given, or leave it out.")
-	}
+	urgency, known := Urgency(in.Urgency)
+	ttl := cmp.Or(in.TTL, DefaultTTL)
 	out := Send{Users: to, TTL: ttl, Urgency: urgency, FallbackEmail: in.FallbackEmail,
-		Notification: Notification{Title: title, Body: in.Body, URL: link, Tag: in.Tag, Icon: icon, Data: in.Data}}
+		Notification: Notification{Title: strings.TrimSpace(in.Title), Body: in.Body, URL: url.address(), Tag: in.Tag, Icon: icon.address(), Data: in.Data}}
+	if first := cmp.Or(p, wordsProblem(out.Notification), url.problem(), icon.problem(), ttlProblem(ttl), urgencyProblem(known), emailProblem(in.FallbackEmail)); first != nil {
+		return Send{}, first
+	}
 	b, err := json.Marshal(out.Notification)
 	if err != nil {
 		return Send{}, invalid("data is not JSON.", "Send data as a JSON object.")
@@ -152,25 +138,100 @@ func CheckSend(in apitypes.SendPushRequest) (Send, *Problem) {
 	return out, nil
 }
 
-func openURL(v string) (string, *Problem) {
-	if v == "" {
-		return "", nil
+func wordsProblem(n Notification) *Problem {
+	switch {
+	case n.Title == "":
+		return invalid("The notification has no title.", "Send a short title, such as who it is from or what happened.")
+	case utf8.RuneCountInString(n.Title) > MaxTitle || utf8.RuneCountInString(n.Body) > MaxBody:
+		return &Problem{Code: "INVALID_REQUEST", Message: fmt.Sprintf("A title may hold %d characters and a body %d.", MaxTitle, MaxBody),
+			Fix: "Shorten it; a phone shows two or three lines.", Details: map[string]any{"max_title": MaxTitle, "max_body": MaxBody}}
 	}
-	fix := "Send a path on your app, such as /tickets/42, or a full https:// address."
-	u, err := url.Parse(v)
-	if err != nil {
-		return "", invalid("The notification's link is not a URL.", fix)
+	return nil
+}
+
+func ttlProblem(ttl int) *Problem {
+	if ttl > 0 && ttl <= MaxTTL {
+		return nil
 	}
-	if u.IsAbs() {
-		if u.Scheme != "https" || u.Host == "" {
-			return "", invalid("The notification's link must be https.", fix)
+	return &Problem{Code: "INVALID_REQUEST", Message: fmt.Sprintf("ttl is seconds from 1 to %d.", MaxTTL),
+		Fix: "Leave ttl out for a day, or give how long the notification stays worth seeing.", Details: map[string]any{"max_ttl": MaxTTL}}
+}
+
+func urgencyProblem(known bool) *Problem {
+	if known {
+		return nil
+	}
+	return invalid("urgency is very-low, low, normal or high.", "Leave urgency out for normal.")
+}
+
+func emailProblem(e string) *Problem {
+	if e == "" || (strings.Contains(e, "@") && !strings.ContainsAny(e, " \r\n<>,;")) {
+		return nil
+	}
+	return invalid("fallback_email is not one email address.", "Send the person's address, such as the X-Whisk-Email your app was given, or leave it out.")
+}
+
+func (l link) problem() *Problem {
+	const fix = "Send a path on your app, such as /tickets/42, or a full https:// address."
+	switch {
+	case l.raw == "":
+		return nil
+	case l.err != nil:
+		return invalid("The notification's link is not a URL.", fix)
+	case l.u.IsAbs() && (l.u.Scheme != "https" || l.u.Host == ""):
+		return invalid("The notification's link must be https.", fix)
+	case !l.u.IsAbs() && (!strings.HasPrefix(l.raw, "/") || strings.HasPrefix(l.raw, "//") || strings.HasPrefix(l.raw, "/\\")):
+		return invalid("The notification's link must start with /.", fix)
+	}
+	return nil
+}
+
+func (l link) address() string {
+	if l.err == nil && l.u.IsAbs() {
+		return l.u.String()
+	}
+	return l.raw
+}
+
+func service(u *url.URL, err error) (string, bool) {
+	if err != nil || u.Scheme != "https" || u.User != nil || u.Port() != "" || u.Host == "" {
+		return "", false
+	}
+	host := strings.ToLower(u.Hostname())
+	for _, s := range services {
+		if host == s.suffix || strings.HasSuffix(host, "."+s.suffix) {
+			return s.name, true
 		}
-		return u.String(), nil
 	}
-	if !strings.HasPrefix(v, "/") || strings.HasPrefix(v, "//") || strings.HasPrefix(v, "/\\") {
-		return "", invalid("The notification's link must start with /.", fix)
+	return "", false
+}
+
+type offered struct {
+	endpoint, p256dh, auth  string
+	served                  bool
+	pub, secret             []byte
+	pubErr, keyErr, authErr error
+}
+
+func checkSubscription(o offered) (Subscription, *Problem) {
+	switch {
+	case o.endpoint == "" || o.p256dh == "" || o.auth == "":
+		return badSubscription("The subscription is missing its endpoint or keys.")
+	case !o.served:
+		return badSubscription("The subscription's endpoint is not a browser push service.")
+	case o.pubErr != nil:
+		return badSubscription("The subscription's p256dh key is not base64url.")
+	case o.keyErr != nil:
+		return badSubscription("The subscription's p256dh key is not a P-256 public key.")
+	case o.authErr != nil || len(o.secret) != 16:
+		return badSubscription("The subscription's auth secret is not 16 bytes of base64url.")
 	}
-	return v, nil
+	return Subscription{Endpoint: o.endpoint, P256DH: o.pub, Auth: o.secret}, nil
+}
+
+func badSubscription(message string) (Subscription, *Problem) {
+	return Subscription{}, &Problem{Code: "PUSH_SUBSCRIPTION_INVALID", Message: message,
+		Fix: "Send the subscription PushManager.subscribe answered, as its toJSON() gives it: {endpoint, keys: {p256dh, auth}}."}
 }
 
 func Urgency(v string) (string, bool) {
@@ -191,49 +252,10 @@ var services = []struct{ suffix, name string }{
 	{"notify.windows.com", "microsoft"},
 }
 
-func Service(endpoint string) (string, bool) {
-	u, err := url.Parse(endpoint)
-	if err != nil || u.Scheme != "https" || u.User != nil || u.Port() != "" || u.Host == "" {
-		return "", false
-	}
-	host := strings.ToLower(u.Hostname())
-	for _, s := range services {
-		if host == s.suffix || strings.HasSuffix(host, "."+s.suffix) {
-			return s.name, true
-		}
-	}
-	return "", false
-}
-
 type Subscription struct {
 	Endpoint string
 	P256DH   []byte
 	Auth     []byte
-}
-
-func CheckSubscription(endpoint, p256dh, auth string) (Subscription, *Problem) {
-	bad := func(message string) (Subscription, *Problem) {
-		return Subscription{}, &Problem{Code: "PUSH_SUBSCRIPTION_INVALID", Message: message,
-			Fix: "Send the subscription PushManager.subscribe answered, as its toJSON() gives it: {endpoint, keys: {p256dh, auth}}."}
-	}
-	if endpoint == "" || p256dh == "" || auth == "" {
-		return bad("The subscription is missing its endpoint or keys.")
-	}
-	if _, ok := Service(endpoint); !ok {
-		return bad("The subscription's endpoint is not a browser push service.")
-	}
-	pub, err := unb64(p256dh)
-	if err != nil {
-		return bad("The subscription's p256dh key is not base64url.")
-	}
-	if _, err := ecdh.P256().NewPublicKey(pub); err != nil {
-		return bad("The subscription's p256dh key is not a P-256 public key.")
-	}
-	secret, err := unb64(auth)
-	if err != nil || len(secret) != 16 {
-		return bad("The subscription's auth secret is not 16 bytes of base64url.")
-	}
-	return Subscription{Endpoint: endpoint, P256DH: pub, Auth: secret}, nil
 }
 
 func unb64(s string) ([]byte, error) {

@@ -3,8 +3,6 @@ package whisk
 import (
 	"encoding/json"
 	"fmt"
-	"io"
-	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -18,70 +16,52 @@ import (
 	"github.com/whisk-run/cli/internal/textenc"
 )
 
-func functionsCmd(s *session) *cobra.Command {
-	functions := &cobra.Command{Use: "functions", Short: "Workflow functions the app declares"}
+func functionsCommand() *cobra.Command {
+	return &cobra.Command{Use: "functions", Short: "Workflow functions the app declares"}
+}
 
-	list := &cobra.Command{
+func functionsListCommand(run func(*cobra.Command, []string) error) *cobra.Command {
+	return &cobra.Command{
 		Use:   "list",
 		Short: "List the app's functions with their triggers and drift",
 		Args:  cobra.NoArgs,
-		RunE: func(cmd *cobra.Command, args []string) error {
-			client, org, app, err := s.appClient()
-			if err != nil {
-				return err
-			}
-			fns, err := client.ListFunctions(s.ctx, org, app)
-			if err != nil {
-				return wrap(err)
-			}
-			s.printer.Result(map[string]any{"org": org, "app": app, "functions": fns}, func(w io.Writer) {
-				if len(fns) == 0 {
-					fmt.Fprintln(w, "This app declares no functions. Add one under functions: in whisk.yaml.")
-					return
-				}
-				rows := make([][]string, len(fns))
-				for i, f := range fns {
-					rows[i] = []string{f.Name, triggerText(f.Triggers), ranText(f), driftText(f.Drift)}
-				}
-				s.printer.Table(w, []string{"FUNCTION", "TRIGGER", "RUNS", "DRIFT"}, rows)
-			})
-			return nil
-		},
+		RunE:  run,
 	}
+}
 
-	graph := &cobra.Command{
+func functionsGraphCommand(run func(*cobra.Command, []string) error) *cobra.Command {
+	return &cobra.Command{
 		Use:   "graph <name>",
 		Short: "Show a function's declared steps beside the ones its runs took",
 		Args:  cobra.ExactArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			client, org, app, err := s.appClient()
-			if err != nil {
-				return err
-			}
-			f, err := client.FunctionGraph(s.ctx, org, app, args[0])
-			if err != nil {
-				return wrap(err)
-			}
-			s.printer.Result(map[string]any{"function": f}, func(w io.Writer) {
-				fmt.Fprintf(w, "%s: %s\n", f.Name, triggerText(f.Triggers))
-				fmt.Fprintf(w, "declared: %s\n", orNone(strings.Join(f.Declared, " → ")))
-				fmt.Fprintf(w, "observed: %s\n", orNone(strings.Join(f.Observed, " → ")))
-				if len(f.Drift.Unexpected) > 0 {
-					fmt.Fprintf(w, "ran but not declared: %s\n", strings.Join(f.Drift.Unexpected, ", "))
-				}
-				if len(f.Drift.NeverRan) > 0 {
-					fmt.Fprintf(w, "declared but never ran: %s\n", strings.Join(f.Drift.NeverRan, ", "))
-				}
-				if !api.Drifted(f.Drift) {
-					fmt.Fprintln(w, "No drift: every declared step has run and nothing else has.")
-				}
-			})
-			return nil
-		},
+		RunE:  run,
 	}
+}
 
-	functions.AddCommand(list, graph)
-	return functions
+func eventsCommand() *cobra.Command {
+	return &cobra.Command{Use: "events", Short: "The app's queue"}
+}
+
+func eventsSendCommand(run func(*cobra.Command, []string) error) *cobra.Command {
+	return &cobra.Command{
+		Use:   "send <name>",
+		Short: "Send an event into the app's queue",
+		Args:  cobra.ExactArgs(1),
+		RunE:  run,
+	}
+}
+
+func approvalsCommand() *cobra.Command {
+	return &cobra.Command{Use: "approvals", Short: "Decisions the app's workflows are waiting on"}
+}
+
+func approvalsListCommand(run func(*cobra.Command, []string) error) *cobra.Command {
+	return &cobra.Command{
+		Use:   "list",
+		Short: "List approvals, pending by default",
+		Args:  cobra.NoArgs,
+		RunE:  run,
+	}
 }
 
 func newestRuns(runs []api.Run, n uint) []api.Run {
@@ -115,12 +95,9 @@ func runWhy(r api.Run) string {
 		}
 		return ""
 	}
-	why := r.Error.Code
-	if api.Platform(r.Error) {
-		why += " (Whisk's side)"
-	}
+	why := r.Error.Code + lo.Ternary(api.Platform(r.Error), " (Whisk's side)", "")
 	if r.RerunRunID != "" {
-		why += ", re-run as " + r.RerunRunID
+		return why + ", re-run as " + r.RerunRunID
 	}
 	return why
 }
@@ -129,58 +106,21 @@ func runsOfFunction(runs []api.Run, function string) []api.Run {
 	if function == "" {
 		return runs
 	}
-	out := make([]api.Run, 0, len(runs))
-	for _, r := range runs {
-		if r.Function == function {
-			out = append(out, r)
-		}
-	}
-	return out
-}
-
-func eventsCmd(s *session) *cobra.Command {
-	events := &cobra.Command{Use: "events", Short: "The app's queue"}
-
-	var data, dataFile, dedupe string
-	send := &cobra.Command{
-		Use:   "send <name>",
-		Short: "Send an event into the app's queue",
-		Args:  cobra.ExactArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			payload, err := eventData(data, dataFile, s.readInput)
-			if err != nil {
-				return err
-			}
-			client, org, app, err := s.appClient()
-			if err != nil {
-				return err
-			}
-			id, err := client.SendEvent(s.ctx, org, app, args[0], payload, dedupe)
-			if err != nil {
-				return wrap(err)
-			}
-			s.printer.Result(map[string]any{"id": id, "name": args[0]}, func(w io.Writer) {
-				fmt.Fprintf(w, "Sent %s as %s. See what it started with whisk runs list --event %s.\n", args[0], id, id)
-			})
-			return nil
-		},
-	}
-	send.Flags().StringVar(&data, "data", "", "the event's data as JSON, or @file to read it from a file")
-	send.Flags().StringVar(&dataFile, "data-file", "", "a file holding the event's data as JSON; - reads stdin")
-	send.Flags().StringVar(&dedupe, "dedupe", "", "a key that suppresses a repeat for 24 hours")
-
-	events.AddCommand(send)
-	return events
+	return lo.Filter(runs, func(r api.Run, _ int) bool { return r.Function == function })
 }
 
 func eventData(data, file string, read func(path string) ([]byte, error)) (map[string]any, error) {
-	if path, ok := strings.CutPrefix(data, "@"); ok {
-		if file != "" {
-			return nil, output.New("INVALID_REQUEST", "--data @file and --data-file both name a file.", "Pass one of them.", nil)
-		}
-		data, file = "", path
+	path, fromFile := strings.CutPrefix(data, "@")
+	switch {
+	case fromFile && file != "":
+		return nil, output.New("INVALID_REQUEST", "--data @file and --data-file both name a file.", "Pass one of them.", nil)
+	case fromFile:
+		return eventPayload("", path, read)
 	}
-	payload := map[string]any{}
+	return eventPayload(data, file, read)
+}
+
+func eventPayload(data, file string, read func(path string) ([]byte, error)) (map[string]any, error) {
 	switch {
 	case data != "" && file != "":
 		return nil, output.New("INVALID_REQUEST", "--data and --data-file were both given.", "Pass the JSON inline with --data or in a file with --data-file, not both.", nil)
@@ -189,94 +129,94 @@ func eventData(data, file string, read func(path string) ([]byte, error)) (map[s
 		if err != nil {
 			return nil, output.New("INVALID_REQUEST", "Could not read "+file+": "+err.Error()+".", "Pass the path of a readable file with --data-file, or - for stdin.", map[string]any{"file": file})
 		}
-		if err := json.Unmarshal(decodeText(raw), &payload); err != nil {
+		payload, err := jsonObject(decodeText(raw))
+		if err != nil {
 			return nil, output.New("INVALID_REQUEST", file+" is not a JSON object: "+err.Error()+".", `Write one object to the file, for example {"id":42}.`, map[string]any{"file": file})
 		}
+		return payload, nil
 	case data != "":
-		if err := json.Unmarshal([]byte(data), &payload); err != nil {
+		payload, err := jsonObject([]byte(data))
+		if err != nil {
 			return nil, output.New("INVALID_REQUEST", "--data is not valid JSON.", `Pass an object, for example --data '{"id":42}'. In PowerShell, write it to a file and pass --data-file data.json.`, nil)
 		}
+		return payload, nil
 	}
-	return payload, nil
+	return map[string]any{}, nil
+}
+
+func jsonObject(raw []byte) (map[string]any, error) {
+	var out map[string]any
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 func decodeText(b []byte) []byte { return textenc.Decode(b) }
 
-func (s *session) readInput(path string) ([]byte, error) {
-	if path == "-" {
-		return io.ReadAll(s.env.Stdin)
-	}
-	if !filepath.IsAbs(path) {
-		path = filepath.Join(s.env.Dir, path)
-	}
-	return os.ReadFile(path)
+func functionTriggers(fns []api.Function) []api.Trigger {
+	return lo.FlatMap(fns, func(f api.Function, _ int) []api.Trigger { return f.Triggers })
 }
 
-func approvalsCmd(s *session) *cobra.Command {
-	approvals := &cobra.Command{Use: "approvals", Short: "Decisions the app's workflows are waiting on"}
+func functionBlocks(fns []api.Function, zones map[string]*time.Location) []reportBlock {
+	if len(fns) == 0 {
+		return []reportBlock{{Text: "This app declares no functions. Add one under functions: in whisk.yaml."}}
+	}
+	return []reportBlock{{Header: []string{"FUNCTION", "TRIGGER", "RUNS", "DRIFT"}, Rows: lo.Map(fns, func(f api.Function, _ int) []string {
+		return []string{f.Name, triggerText(f.Triggers, zones), ranText(f), driftText(f.Drift)}
+	})}}
+}
 
-	var status string
-	list := &cobra.Command{
-		Use:   "list",
-		Short: "List approvals, pending by default",
-		Args:  cobra.NoArgs,
-		RunE: func(cmd *cobra.Command, args []string) error {
-			client, org, app, err := s.appClient()
-			if err != nil {
-				return err
-			}
-			list, err := client.ListApprovals(s.ctx, org, app, status)
-			if err != nil {
-				return wrap(err)
-			}
-			s.printer.Result(map[string]any{"org": org, "app": app, "approvals": list}, func(w io.Writer) {
-				if len(list) == 0 {
-					fmt.Fprintln(w, "Nothing is waiting for a decision.")
-					return
-				}
-				rows := make([][]string, len(list))
-				for i, a := range list {
-					rows[i] = []string{a.Title, a.To, string(a.Status), a.URL}
-				}
-				s.printer.Table(w, []string{"WAITING FOR", "WHO DECIDES", "STATUS", "OPEN"}, rows)
-				fmt.Fprintln(w, "\nA person decides an approval; open the link and choose.")
-			})
-			return nil
+func graphBlocks(f api.Function, zones map[string]*time.Location) []reportBlock {
+	lines := slices.Concat(
+		[]string{
+			fmt.Sprintf("%s: %s", f.Name, triggerText(f.Triggers, zones)),
+			"declared: " + orNone(strings.Join(f.Declared, " → ")),
+			"observed: " + orNone(strings.Join(f.Observed, " → ")),
 		},
-	}
-	list.Flags().StringVar(&status, "status", "pending", "pending, approved, rejected or expired; empty for all")
-
-	approvals.AddCommand(list)
-	return approvals
+		lo.Ternary(len(f.Drift.Unexpected) > 0, []string{"ran but not declared: " + strings.Join(f.Drift.Unexpected, ", ")}, nil),
+		lo.Ternary(len(f.Drift.NeverRan) > 0, []string{"declared but never ran: " + strings.Join(f.Drift.NeverRan, ", ")}, nil),
+		lo.Ternary(!api.Drifted(f.Drift), []string{"No drift: every declared step has run and nothing else has."}, nil),
+	)
+	return lo.Map(lines, func(line string, _ int) reportBlock { return reportBlock{Text: line} })
 }
 
-func triggerText(triggers []api.Trigger) string {
-	var out []string
-	for _, t := range triggers {
+func approvalBlocks(list []api.Approval) []reportBlock {
+	if len(list) == 0 {
+		return []reportBlock{{Text: "Nothing is waiting for a decision."}}
+	}
+	return []reportBlock{
+		{Header: []string{"WAITING FOR", "WHO DECIDES", "STATUS", "OPEN"}, Rows: lo.Map(list, func(a api.Approval, _ int) []string {
+			return []string{a.Title, a.To, string(a.Status), a.URL}
+		})},
+		{Text: "\nA person decides an approval; open the link and choose."},
+	}
+}
+
+func triggerText(triggers []api.Trigger, zones map[string]*time.Location) string {
+	return orNone(strings.Join(lo.FilterMap(triggers, func(t api.Trigger, _ int) (string, bool) {
 		switch {
 		case t.Event != "":
-			out = append(out, "on "+t.Event)
+			return "on " + t.Event, true
 		case t.Cron != "":
-			out = append(out, cronText(t))
+			return cronText(t, zones), true
 		}
-	}
-	return orNone(strings.Join(out, ", "))
+		return "", false
+	}), ", "))
 }
 
-func cronText(t api.Trigger) string {
-	zone := t.TZ
-	if zone == "" {
-		zone = "UTC"
-	}
-	text := t.Cron + " " + zone
-	if t.RunsAs != "" {
-		text += " (runs as " + t.RunsAs + " on this plan)"
-	}
+func zoneName(t api.Trigger) string {
+	return lo.CoalesceOrEmpty(t.TZ, "UTC")
+}
+
+func cronText(t api.Trigger, zones map[string]*time.Location) string {
+	zone := zoneName(t)
+	text := t.Cron + " " + zone + lo.Ternary(t.RunsAs != "", " (runs as "+t.RunsAs+" on this plan)", "")
 	if t.NextRun == nil {
 		return text
 	}
-	loc, err := time.LoadLocation(zone)
-	if err != nil {
+	loc, known := zones[zone]
+	if !known {
 		return text + " (next " + t.NextRun.UTC().Format("2006-01-02 15:04Z") + ")"
 	}
 	return text + " (next " + t.NextRun.In(loc).Format("2006-01-02 15:04 MST") + ")"
@@ -384,6 +324,10 @@ func cancelLine(r api.Run) string {
 	return fmt.Sprintf("Cancelled %s (%s).", r.ID, r.Status)
 }
 
+func runsCommand() *cobra.Command {
+	return &cobra.Command{Use: "runs", Short: "Runs of the app's functions"}
+}
+
 func runsListCommand(run func(*cobra.Command, []string) error) *cobra.Command {
 	return &cobra.Command{
 		Use:   "list [<function>] [--status failed|running|parked] [--since 1h] [--event id]",
@@ -394,4 +338,11 @@ func runsListCommand(run func(*cobra.Command, []string) error) *cobra.Command {
 		Args: cobra.MaximumNArgs(1),
 		RunE: run,
 	}
+}
+
+func inputPath(dir, path string) string {
+	if !filepath.IsAbs(path) {
+		return filepath.Join(dir, path)
+	}
+	return path
 }

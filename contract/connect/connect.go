@@ -2,21 +2,24 @@ package connect
 
 import (
 	"bytes"
+	"cmp"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/textproto"
 	"net/url"
 	"regexp"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 
 	"github.com/whisk-run/contract/names"
+	"github.com/whisk-run/contract/over"
 	"github.com/whisk-run/contract/routes"
 )
 
@@ -110,252 +113,364 @@ type Problem struct {
 }
 
 func (c Connection) WithDefaults() Connection {
-	if c.Auth.Token != nil {
-		t := *c.Auth.Token
-		if t.Method == "" {
-			t.Method = http.MethodPost
-		}
-		t.Method = strings.ToUpper(t.Method)
-		if t.Field == "" {
-			t.Field = DefaultTokenField
-		}
-		if t.ExpiresField == "" {
-			t.ExpiresField = DefaultExpiresField
-		}
-		if t.Lifetime == 0 {
-			t.Lifetime = DefaultLifetime
-		}
-		if t.Revoke != nil && len(t.Revoke.Form) == 0 {
-			r := *t.Revoke
-			r.Form = map[string]string{"token": "{token}", "token_type_hint": "access_token"}
-			t.Revoke = &r
-		}
-		if t.Logout != nil {
-			l := *t.Logout
-			if l.Method == "" {
-				l.Method = http.MethodPost
-			}
-			l.Method = strings.ToUpper(l.Method)
-			t.Logout = &l
-		}
-		c.Auth.Token = &t
+	return Connection{
+		URL:     c.URL,
+		Pin:     c.Pin,
+		Keypair: c.Keypair,
+		Auth: Auth{
+			Headers: c.Auth.Headers,
+			Query:   c.Auth.Query,
+			Body:    c.Auth.Body,
+			Token:   tokenWithDefaults(c.Auth.Token),
+			SignIn:  signInWithDefaults(c.Auth.SignIn),
+		},
+		Operations: over.Map(c.Operations, operationWithDefaults),
+		AI:         c.AI,
 	}
-	if c.Auth.SignIn != nil {
-		si := c.Auth.SignIn.withDefaults()
-		c.Auth.SignIn = &si
-	}
-	ops := make([]Operation, len(c.Operations))
-	for i, o := range c.Operations {
-		o.Method = strings.ToUpper(o.Method)
-		ops[i] = o
-	}
-	c.Operations = ops
-	return c
 }
 
-func Check(c Connection) ([]Problem, []string) {
-	var ps []Problem
-	add := func(path, format string, a ...any) { ps = append(ps, Problem{path, fmt.Sprintf(format, a...)}) }
-	if msg := checkURL(c.URL); msg != "" {
-		add("/url", "%s", msg)
+func tokenWithDefaults(t *TokenStep) *TokenStep {
+	if t == nil {
+		return nil
 	}
-	if c.Pin != "" && (!pinForm.MatchString(c.Pin) || !strings.HasPrefix(c.URL, "https://")) {
-		add("/pin", "sha256/ and the base64 SHA-256 of the certificate's public key, on an https address")
+	return &TokenStep{
+		URL:          t.URL,
+		Method:       strings.ToUpper(cmp.Or(t.Method, http.MethodPost)),
+		Headers:      t.Headers,
+		Form:         t.Form,
+		JSON:         t.JSON,
+		Field:        cmp.Or(t.Field, DefaultTokenField),
+		ExpiresField: cmp.Or(t.ExpiresField, DefaultExpiresField),
+		Lifetime:     cmp.Or(t.Lifetime, DefaultLifetime),
+		Revoke:       revokeWithDefaults(t.Revoke),
+		Logout:       logoutWithDefaults(t.Logout),
+		Cookies:      t.Cookies,
 	}
-	var secrets []string
-	tmpl := func(path, src string, ctx Context) {
-		if len(src) > MaxTemplate {
-			add(path, "longer than %d characters", MaxTemplate)
-			return
-		}
-		_, s, err := ParseTemplate(src, ctx)
-		if err != nil {
-			add(path, "%s", err.Error())
-		}
-		secrets = append(secrets, s...)
+}
+
+func revokeWithDefaults(r *RevokeStep) *RevokeStep {
+	if r == nil || len(r.Form) > 0 {
+		return r
 	}
+	return &RevokeStep{URL: r.URL, Headers: r.Headers, Form: map[string]string{"token": "{token}", "token_type_hint": "access_token"}}
+}
+
+func logoutWithDefaults(l *LogoutStep) *LogoutStep {
+	if l == nil {
+		return nil
+	}
+	return &LogoutStep{URL: l.URL, Method: strings.ToUpper(cmp.Or(l.Method, http.MethodPost)), Headers: l.Headers}
+}
+
+func signInWithDefaults(s *SignIn) *SignIn {
+	if s == nil {
+		return nil
+	}
+	out := s.withDefaults()
+	return &out
+}
+
+func operationWithDefaults(o Operation) Operation {
+	return Operation{Name: o.Name, Method: strings.ToUpper(o.Method), Path: o.Path, Body: o.Body}
+}
+
+type checked struct {
+	problems []Problem
+	secrets  []string
+}
+
+func problem(path, format string, a ...any) []Problem {
+	return []Problem{{path, fmt.Sprintf(format, a...)}}
+}
+
+func problemIf(bad bool, path, format string, a ...any) []Problem {
+	if !bad {
+		return nil
+	}
+	return problem(path, format, a...)
+}
+
+func found(problems ...[]Problem) checked { return checked{problems: slices.Concat(problems...)} }
+
+func together(cs ...checked) checked {
+	return checked{
+		problems: over.Flat(cs, func(c checked) []Problem { return c.problems }),
+		secrets:  over.Flat(cs, func(c checked) []string { return c.secrets }),
+	}
+}
+
+func checkedAll[T any](xs []T, check func(T) checked) checked {
+	return together(over.Map(xs, check)...)
+}
+
+func checkTemplate(path, src string, ctx Context) checked {
+	if len(src) > MaxTemplate {
+		return found(problem(path, "longer than %d characters", MaxTemplate))
+	}
+	_, secrets, err := ParseTemplate(src, ctx)
+	if err != nil {
+		return checked{problem(path, "%s", err.Error()), secrets}
+	}
+	return checked{secrets: secrets}
+}
+
+func checkTemplates(prefix string, templates map[string]string, ctx Context) checked {
+	return checkedAll(sortedKeys(templates), func(k string) checked {
+		return checkTemplate(prefix+k, templates[k], ctx)
+	})
+}
+
+func checkHeaders(prefix string, headers map[string]string, ctx Context) checked {
+	return checkedAll(sortedKeys(headers), func(k string) checked {
+		return together(found(checkHeader(prefix+k, k)), checkTemplate(prefix+k, headers[k], ctx))
+	})
+}
+
+func checkRead(c Connection, at urls) ([]Problem, []string) {
+	recipe := together(
+		found(checkAddress(c, at)),
+		checkPlacements(c),
+		checkSignIn(c, at),
+		checkTokenStep(c.Auth.Token, c.Auth.Headers, at),
+	)
+	all := together(recipe, found(
+		checkKeypair(c.Keypair, recipe.secrets),
+		checkOperations(c.Operations),
+		checkAI(c, at),
+	))
+	return all.problems, uniq(all.secrets)
+}
+
+func checkAddress(c Connection, at urls) []Problem {
+	return slices.Concat(checkAddressAt("/url", c.URL, at), pinProblems(c))
+}
+
+func pinProblems(c Connection) []Problem {
+	return problemIf(c.Pin != "" && (!pinForm.MatchString(c.Pin) || !strings.HasPrefix(c.URL, "https://")), "/pin", "sha256/ and the base64 SHA-256 of the certificate's public key, on an https address")
+}
+
+func checkPlacements(c Connection) checked {
 	call := Context{Request: true, Token: c.Auth.HasToken()}
-	if c.Auth.Token != nil && len(c.Auth.Headers) == 0 && len(c.Auth.Query) == 0 && len(c.Auth.Body) == 0 {
-		add("/auth", "the token step's token is never placed; use {token} in a header or query value")
-	}
-	for _, k := range sortedKeys(c.Auth.Headers) {
-		checkHeader("/auth/headers/"+k, k, add)
-		tmpl("/auth/headers/"+k, c.Auth.Headers[k], call)
-	}
-	for _, k := range sortedKeys(c.Auth.Query) {
-		if k == "" || strings.ContainsAny(k, "&=#") {
-			add("/auth/query/"+k, "a query name may not be empty or contain &, = or #")
-		}
-		tmpl("/auth/query/"+k, c.Auth.Query[k], call)
-	}
-	if len(c.Auth.Body) > MaxBodyPlacements {
-		add("/auth/body", "at most %d body placements", MaxBodyPlacements)
-	}
-	if len(c.Auth.Body) > 0 && UsesBody(c) {
-		add("/auth/body", "a recipe that places values in the body cannot also sign the body")
-	}
-	bodyKeys := sortedKeys(c.Auth.Body)
-	for i, k := range bodyKeys {
-		p := "/auth/body/" + strings.NewReplacer("~", "~0", "/", "~1").Replace(k)
-		if _, err := pointer(k); err != nil {
-			add(p, "%s", err.Error())
-		}
-		for _, other := range bodyKeys[:i] {
-			if strings.HasPrefix(k, other+"/") {
-				add(p, "inside the placement at %s", other)
-			}
-		}
-		tmpl(p, c.Auth.Body[k], Context{Token: c.Auth.HasToken()})
-	}
-	checkSignIn(c, add, tmpl)
-	if t := c.Auth.Token; t != nil {
-		step := Context{}
-		if msg := checkURL(t.URL); msg != "" {
-			add("/auth/token/url", "%s", msg)
-		}
-		if t.Method != http.MethodPost && t.Method != http.MethodGet {
-			add("/auth/token/method", "GET or POST")
-		}
-		if len(t.Form) > 0 && len(t.JSON) > 0 {
-			add("/auth/token", "send form or json, not both")
-		}
-		if t.Method == http.MethodGet && (len(t.Form) > 0 || len(t.JSON) > 0) {
-			add("/auth/token", "a GET sends no body; use POST")
-		}
-		for _, k := range sortedKeys(t.Headers) {
-			checkHeader("/auth/token/headers/"+k, k, add)
-			tmpl("/auth/token/headers/"+k, t.Headers[k], step)
-		}
-		for _, k := range sortedKeys(t.Form) {
-			tmpl("/auth/token/form/"+k, t.Form[k], step)
-		}
-		for _, k := range sortedKeys(t.JSON) {
-			tmpl("/auth/token/json/"+k, t.JSON[k], step)
-		}
-		if t.Lifetime < 1 || t.Lifetime > MaxLifetime {
-			add("/auth/token/lifetime", "between 1 and %d seconds", MaxLifetime)
-		}
-		if len(t.Cookies) > MaxKeptCookies {
-			add("/auth/token/cookies", "at most %d cookies", MaxKeptCookies)
-		}
-		for i, n := range t.Cookies {
-			if !cookieName.MatchString(n) {
-				add(fmt.Sprintf("/auth/token/cookies/%d", i), "%q is not a cookie name", n)
-			}
-		}
-		if r := t.Revoke; r != nil {
-			revoke := Context{Token: true}
-			if msg := checkURL(r.URL); msg != "" {
-				add("/auth/token/revoke/url", "%s", msg)
-			} else if hostOf(r.URL) != hostOf(t.URL) {
-				add("/auth/token/revoke/url", "on the token step's own host, %s", hostOf(t.URL))
-			}
-			for _, k := range sortedKeys(r.Headers) {
-				checkHeader("/auth/token/revoke/headers/"+k, k, add)
-				tmpl("/auth/token/revoke/headers/"+k, r.Headers[k], revoke)
-			}
-			for _, k := range sortedKeys(r.Form) {
-				tmpl("/auth/token/revoke/form/"+k, r.Form[k], revoke)
-			}
-		}
-		if l := t.Logout; l != nil {
-			if msg := checkURL(l.URL); msg != "" {
-				add("/auth/token/logout/url", "%s", msg)
-			} else if hostOf(l.URL) != hostOf(t.URL) {
-				add("/auth/token/logout/url", "on the token step's own host, %s", hostOf(t.URL))
-			}
-			if l.Method != http.MethodPost && l.Method != http.MethodGet && l.Method != http.MethodDelete {
-				add("/auth/token/logout/method", "POST, GET or DELETE")
-			}
-			switch {
-			case len(l.Headers) > 0:
-				for _, k := range sortedKeys(l.Headers) {
-					checkHeader("/auth/token/logout/headers/"+k, k, add)
-					tmpl("/auth/token/logout/headers/"+k, l.Headers[k], Context{Token: true})
-				}
-			case len(c.Auth.Headers) == 0:
-				add("/auth/token/logout/headers", "name the headers that carry {token} to the logout")
-			default:
-				for _, k := range sortedKeys(c.Auth.Headers) {
-					if _, _, err := ParseTemplate(c.Auth.Headers[k], Context{Token: true}); err != nil {
-						add("/auth/token/logout/headers", "the call's headers read the call itself, so name the logout's own")
-						break
-					}
-				}
-			}
-		}
-	}
-	if k := c.Keypair; k != nil {
-		switch {
-		case !SecretName.MatchString(k.Secret):
-			add("/keypair/secret", "a secret name such as NETSUITE_PRIVATE_KEY")
-		case !contains(secrets, k.Secret):
-			add("/keypair/secret", "the recipe never reads %s; sign with it, for example jwt('ES256', secret.%s, …)", k.Secret, k.Secret)
-		}
-	}
-	if len(c.Operations) == 0 {
-		add("/operations", "name at least one operation the app needs")
-	}
-	if len(c.Operations) > MaxOperations {
-		add("/operations", "at most %d operations", MaxOperations)
-	}
-	seen := map[string]int{}
-	for i, o := range c.Operations {
-		p := fmt.Sprintf("/operations/%d", i)
-		if !OperationName.MatchString(o.Name) {
-			add(p+"/name", "plain words a person can read, up to 60 characters")
-		}
-		if j, dup := seen[strings.ToLower(o.Name)]; dup {
-			add(p+"/name", "duplicate operation name %s (also /operations/%d)", o.Name, j)
-		}
-		seen[strings.ToLower(o.Name)] = i
-		if !contains(Methods, o.Method) {
-			add(p+"/method", "one of %s", strings.Join(Methods, ", "))
-		}
-		if !strings.HasPrefix(o.Path, "/") || strings.ContainsAny(o.Path, "?# ") || routes.Ambiguous(o.Path) {
-			add(p+"/path", "an absolute path glob without query, spaces or dot segments")
-		}
-		checkBodyMatch(p+"/body", o, add)
-	}
-	checkAI(c, add)
-	return ps, uniq(secrets)
+	unplaced := c.Auth.Token != nil && len(c.Auth.Headers) == 0 && len(c.Auth.Query) == 0 && len(c.Auth.Body) == 0
+	return together(
+		found(problemIf(unplaced, "/auth", "the token step's token is never placed; use {token} in a header or query value")),
+		checkHeaders("/auth/headers/", c.Auth.Headers, call),
+		checkedAll(sortedKeys(c.Auth.Query), func(k string) checked {
+			return together(
+				found(problemIf(k == "" || strings.ContainsAny(k, "&=#"), "/auth/query/"+k, "a query name may not be empty or contain &, = or #")),
+				checkTemplate("/auth/query/"+k, c.Auth.Query[k], call),
+			)
+		}),
+		checkBodyPlacements(c),
+	)
 }
 
-func checkBodyMatch(path string, o Operation, add func(string, string, ...any)) {
+func checkBodyPlacements(c Connection) checked {
+	keys := sortedKeys(c.Auth.Body)
+	return together(
+		found(
+			problemIf(len(c.Auth.Body) > MaxBodyPlacements, "/auth/body", "at most %d body placements", MaxBodyPlacements),
+			problemIf(len(c.Auth.Body) > 0 && UsesBody(c), "/auth/body", "a recipe that places values in the body cannot also sign the body"),
+		),
+		together(over.MapAt(keys, func(i int, k string) checked {
+			return checkBodyPlacement(k, keys[:i], c.Auth.Body[k], Context{Token: c.Auth.HasToken()})
+		})...),
+	)
+}
+
+func checkBodyPlacement(k string, before []string, src string, ctx Context) checked {
+	p := "/auth/body/" + escapePointer(k)
+	return together(
+		found(
+			checkPointer(p, k),
+			over.Flat(before, func(other string) []Problem {
+				return problemIf(strings.HasPrefix(k, other+"/"), p, "inside the placement at %s", other)
+			}),
+		),
+		checkTemplate(p, src, ctx),
+	)
+}
+
+func checkPointer(path, k string) []Problem {
+	if _, err := pointer(k); err != nil {
+		return problem(path, "%s", err.Error())
+	}
+	return nil
+}
+
+func checkTokenStep(t *TokenStep, callHeaders map[string]string, at urls) checked {
+	if t == nil {
+		return checked{}
+	}
+	return together(
+		found(checkTokenRequest(*t, at)),
+		checkHeaders("/auth/token/headers/", t.Headers, Context{}),
+		checkTemplates("/auth/token/form/", t.Form, Context{}),
+		checkTemplates("/auth/token/json/", t.JSON, Context{}),
+		found(checkKept(*t)),
+		checkRevoke(t.Revoke, t.URL, at),
+		checkLogout(t.Logout, t.URL, callHeaders, at),
+	)
+}
+
+func checkTokenRequest(t TokenStep, at urls) []Problem {
+	return slices.Concat(checkAddressAt("/auth/token/url", t.URL, at), tokenSendProblems(t))
+}
+
+func tokenSendProblems(t TokenStep) []Problem {
+	body := len(t.Form) > 0 || len(t.JSON) > 0
+	return slices.Concat(
+		problemIf(t.Method != http.MethodPost && t.Method != http.MethodGet, "/auth/token/method", "GET or POST"),
+		problemIf(len(t.Form) > 0 && len(t.JSON) > 0, "/auth/token", "send form or json, not both"),
+		problemIf(t.Method == http.MethodGet && body, "/auth/token", "a GET sends no body; use POST"),
+	)
+}
+
+func checkKept(t TokenStep) []Problem {
+	return slices.Concat(
+		problemIf(t.Lifetime < 1 || t.Lifetime > MaxLifetime, "/auth/token/lifetime", "between 1 and %d seconds", MaxLifetime),
+		problemIf(len(t.Cookies) > MaxKeptCookies, "/auth/token/cookies", "at most %d cookies", MaxKeptCookies),
+		slices.Concat(over.MapAt(t.Cookies, func(i int, n string) []Problem {
+			return problemIf(!cookieName.MatchString(n), fmt.Sprintf("/auth/token/cookies/%d", i), "%q is not a cookie name", n)
+		})...),
+	)
+}
+
+func checkOwnHost(path, address, tokenURL string, at urls) []Problem {
+	if msg := at.problem(address); msg != "" {
+		return problem(path, "%s", msg)
+	}
+	return problemIf(at.host(address) != at.host(tokenURL), path, "on the token step's own host, %s", at.host(tokenURL))
+}
+
+func checkRevoke(r *RevokeStep, tokenURL string, at urls) checked {
+	if r == nil {
+		return checked{}
+	}
+	ctx := Context{Token: true}
+	return together(
+		found(checkOwnHost("/auth/token/revoke/url", r.URL, tokenURL, at)),
+		checkHeaders("/auth/token/revoke/headers/", r.Headers, ctx),
+		checkTemplates("/auth/token/revoke/form/", r.Form, ctx),
+	)
+}
+
+func checkLogout(l *LogoutStep, tokenURL string, callHeaders map[string]string, at urls) checked {
+	if l == nil {
+		return checked{}
+	}
+	return together(
+		found(
+			checkOwnHost("/auth/token/logout/url", l.URL, tokenURL, at),
+			logoutMethodProblems(l.Method),
+		),
+		checkLogoutHeaders(l.Headers, callHeaders),
+	)
+}
+
+func logoutMethodProblems(method string) []Problem {
+	return problemIf(method != http.MethodPost && method != http.MethodGet && method != http.MethodDelete, "/auth/token/logout/method", "POST, GET or DELETE")
+}
+
+func checkLogoutHeaders(own, callHeaders map[string]string) checked {
+	ctx := Context{Token: true}
+	switch {
+	case len(own) > 0:
+		return checkHeaders("/auth/token/logout/headers/", own, ctx)
+	case len(callHeaders) == 0:
+		return found(problem("/auth/token/logout/headers", "name the headers that carry {token} to the logout"))
+	}
+	readsCall := slices.ContainsFunc(sortedKeys(callHeaders), func(k string) bool {
+		_, _, err := ParseTemplate(callHeaders[k], ctx)
+		return err != nil
+	})
+	return found(problemIf(readsCall, "/auth/token/logout/headers", "the call's headers read the call itself, so name the logout's own"))
+}
+
+func checkKeypair(k *Keypair, secrets []string) []Problem {
+	switch {
+	case k == nil:
+		return nil
+	case !SecretName.MatchString(k.Secret):
+		return problem("/keypair/secret", "a secret name such as NETSUITE_PRIVATE_KEY")
+	case !slices.Contains(secrets, k.Secret):
+		return problem("/keypair/secret", "the recipe never reads %s; sign with it, for example jwt('ES256', secret.%s, …)", k.Secret, k.Secret)
+	}
+	return nil
+}
+
+func checkOperations(ops []Operation) []Problem {
+	twins := earlierTwins(ops)
+	return slices.Concat(
+		problemIf(len(ops) == 0, "/operations", "name at least one operation the app needs"),
+		problemIf(len(ops) > MaxOperations, "/operations", "at most %d operations", MaxOperations),
+		slices.Concat(over.MapAt(ops, func(i int, o Operation) []Problem {
+			j, dup := twins[i]
+			return checkOperation(fmt.Sprintf("/operations/%d", i), o, j, dup)
+		})...),
+	)
+}
+
+func earlierTwins(ops []Operation) map[int]int {
+	names := over.Map(ops, func(o Operation) string { return strings.ToLower(o.Name) })
+	indexes := over.MapAt(names, func(i int, _ string) int { return i })
+	order := slices.SortedStableFunc(slices.Values(indexes), func(a, b int) int { return strings.Compare(names[a], names[b]) })
+	return maps.Collect(func(yield func(int, int) bool) {
+		for n := range max(len(order)-1, 0) {
+			if names[order[n]] == names[order[n+1]] && !yield(order[n+1], order[n]) {
+				return
+			}
+		}
+	})
+}
+
+func checkOperation(p string, o Operation, twin int, dup bool) []Problem {
+	return slices.Concat(
+		problemIf(!OperationName.MatchString(o.Name), p+"/name", "plain words a person can read, up to 60 characters"),
+		problemIf(dup, p+"/name", "duplicate operation name %s (also /operations/%d)", o.Name, twin),
+		problemIf(!slices.Contains(Methods, o.Method), p+"/method", "one of %s", strings.Join(Methods, ", ")),
+		problemIf(!strings.HasPrefix(o.Path, "/") || strings.ContainsAny(o.Path, "?# ") || routes.Ambiguous(o.Path), p+"/path", "an absolute path glob without query, spaces or dot segments"),
+		checkBodyMatch(p+"/body", o),
+	)
+}
+
+func checkBodyMatch(path string, o Operation) []Problem {
 	if len(o.Body) == 0 {
-		return
+		return nil
 	}
-	if o.Method == "GET" || o.Method == "HEAD" || o.Method == "*" {
-		add(path, "a call with a body: POST, PUT, PATCH or DELETE")
-	}
-	if len(o.Body) > MaxBodyMatches {
-		add(path, "at most %d body conditions", MaxBodyMatches)
-	}
-	for _, k := range sortedKeys(o.Body) {
-		if _, err := pointer(k); err != nil {
-			add(path, "%q: %s", k, err.Error())
-		}
-		if v := o.Body[k]; v == "" || len(v) > MaxBodyMatch {
-			add(path+"/"+escapePointer(k), "the string the call must hold there, 1 to %d characters", MaxBodyMatch)
-		}
-	}
+	return slices.Concat(
+		problemIf(o.Method == "GET" || o.Method == "HEAD" || o.Method == "*", path, "a call with a body: POST, PUT, PATCH or DELETE"),
+		problemIf(len(o.Body) > MaxBodyMatches, path, "at most %d body conditions", MaxBodyMatches),
+		over.Flat(sortedKeys(o.Body), func(k string) []Problem { return checkBodyCondition(path, k, o.Body[k]) }),
+	)
 }
 
-func escapePointer(k string) string { return strings.NewReplacer("~", "~0", "/", "~1").Replace(k) }
+func checkBodyCondition(path, k, v string) []Problem {
+	_, err := pointer(k)
+	short := problemIf(v == "" || len(v) > MaxBodyMatch, path+"/"+escapePointer(k), "the string the call must hold there, 1 to %d characters", MaxBodyMatch)
+	if err != nil {
+		return slices.Concat(problem(path, "%q: %s", k, err.Error()), short)
+	}
+	return short
+}
 
-func checkHeader(path, k string, add func(string, string, ...any)) {
+func escapePointer(k string) string {
+	return strings.ReplaceAll(strings.ReplaceAll(k, "~", "~0"), "/", "~1")
+}
+
+func checkHeader(path, k string) []Problem {
 	switch {
 	case !headerName.MatchString(k):
-		add(path, "%q is not a header name", k)
+		return problem(path, "%q is not a header name", k)
 	case forbiddenHeaders[textproto.CanonicalMIMEHeaderKey(k)]:
-		add(path, "the broker sets %s itself", k)
+		return problem(path, "the broker sets %s itself", k)
 	case strings.HasPrefix(strings.ToLower(k), "x-whisk-"):
-		add(path, "X-Whisk- headers are the platform's")
+		return problem(path, "X-Whisk- headers are the platform's")
 	}
+	return nil
 }
 
-func checkURL(raw string) string {
-	u, err := url.Parse(raw)
+func urlProblem(u *url.URL, err error) string {
 	switch {
 	case err != nil || u.Host == "" || !u.IsAbs():
 		return "an absolute URL such as https://api.example.com/v1"
@@ -387,12 +502,15 @@ func Secrets(c Connection) []string {
 }
 
 func Canonical(c Connection) string {
-	c = c.WithDefaults()
-	c.AI = c.AI.WithoutCap()
-	ops := append([]Operation(nil), c.Operations...)
-	sort.Slice(ops, func(i, j int) bool { return opKey(ops[i]) < opKey(ops[j]) })
-	c.Operations = ops
-	b, _ := json.Marshal(c)
+	d := c.WithDefaults()
+	b, _ := json.Marshal(Connection{
+		URL:        d.URL,
+		Pin:        d.Pin,
+		Keypair:    d.Keypair,
+		Auth:       d.Auth,
+		Operations: slices.SortedFunc(slices.Values(d.Operations), func(a, b Operation) int { return strings.Compare(opKey(a), opKey(b)) }),
+		AI:         d.AI.WithoutCap(),
+	})
 	return string(b)
 }
 
@@ -402,23 +520,17 @@ func Hash(c Connection) string {
 }
 
 func Gaps(granted *Connection, wanted Connection) (recipeChanged bool, newOps []Operation) {
-	wanted = wanted.WithDefaults()
+	want := wanted.WithDefaults()
 	if granted == nil {
-		return true, wanted.Operations
+		return true, want.Operations
 	}
 	g := granted.WithDefaults()
-	recipeChanged = g.URL != wanted.URL || !sameAuth(g.Auth, wanted.Auth) || !sameAI(g.AI, wanted.AI)
-	have := map[string]bool{}
-	for _, o := range g.Operations {
-		have[opKey(o)] = true
-	}
-	for _, o := range wanted.Operations {
-		if !have[opKey(o)] {
-			newOps = append(newOps, o)
-		}
-	}
-	return recipeChanged, newOps
+	have := operationKeys(g.Operations)
+	changed := g.URL != want.URL || !sameAuth(g.Auth, want.Auth) || !sameAI(g.AI, want.AI)
+	return changed, over.Keep(want.Operations, func(o Operation) bool { return !have[opKey(o)] })
 }
+
+func operationKeys(ops []Operation) map[string]bool { return over.Set(over.Map(ops, opKey)) }
 
 func Covers(granted *Connection, wanted Connection) bool {
 	changed, ops := Gaps(granted, wanted)
@@ -433,22 +545,12 @@ func Effective(granted *Connection, running Connection) *Connection {
 	if g.URL != r.URL || !sameAuth(g.Auth, r.Auth) || !sameAI(g.AI, r.AI) {
 		return nil
 	}
-	have := map[string]bool{}
-	for _, o := range g.Operations {
-		have[opKey(o)] = true
-	}
-	var ops []Operation
-	for _, o := range r.Operations {
-		if have[opKey(o)] {
-			ops = append(ops, o)
-		}
-	}
+	have := operationKeys(g.Operations)
+	ops := over.Keep(r.Operations, func(o Operation) bool { return have[opKey(o)] })
 	if len(ops) == 0 {
 		return nil
 	}
-	r.Operations = ops
-	r.AI = g.AI
-	return &r
+	return &Connection{URL: r.URL, Pin: r.Pin, Keypair: r.Keypair, Auth: r.Auth, Operations: ops, AI: g.AI}
 }
 
 func sameAI(a, b *AI) bool {
@@ -464,11 +566,8 @@ func sameAuth(a, b Auth) bool {
 }
 
 func opKey(o Operation) string {
-	k := o.Method + " " + o.Path + " " + o.Name
-	for _, p := range sortedKeys(o.Body) {
-		k += " " + p + "=" + o.Body[p]
-	}
-	return k
+	body := over.Map(sortedKeys(o.Body), func(p string) string { return " " + p + "=" + o.Body[p] })
+	return o.Method + " " + o.Path + " " + o.Name + strings.Join(body, "")
 }
 
 func Match(ops []Operation, method, path string, doc any) (Operation, bool) {
@@ -487,13 +586,8 @@ func MatchScanned(ops []Operation, method, path string, found map[string]string)
 }
 
 func BodyPointers(ops []Operation) []string {
-	set := map[string]string{}
-	for _, o := range ops {
-		for k := range o.Body {
-			set[k] = ""
-		}
-	}
-	return sortedKeys(set)
+	keys := over.Flat(ops, func(o Operation) []string { return sortedKeys(o.Body) })
+	return sortedKeys(over.Table(keys, func(k string) (string, bool) { return k, true }))
 }
 
 func match(ops []Operation, method, path string, holds func(Operation) bool) (Operation, bool) {
@@ -538,21 +632,62 @@ func bodyHolds(o Operation, doc any) bool {
 }
 
 func valueAt(doc any, toks []string) any {
-	for _, t := range toks {
-		switch d := doc.(type) {
-		case map[string]any:
-			doc = d[t]
-		case []any:
-			i, err := strconv.Atoi(t)
-			if err != nil || i < 0 || i >= len(d) || strconv.Itoa(i) != t {
-				return nil
-			}
-			doc = d[i]
-		default:
+	return over.Fold(toks, doc, childAt)
+}
+
+func childAt(doc any, t string) any {
+	switch d := doc.(type) {
+	case map[string]any:
+		return d[t]
+	case []any:
+		i, ok := elementAt(d, t)
+		if !ok {
 			return nil
 		}
+		return d[i]
 	}
-	return doc
+	return nil
+}
+
+func elementAt(d []any, t string) (int, bool) {
+	i, err := strconv.Atoi(t)
+	if err != nil || i < 0 || i >= len(d) || strconv.Itoa(i) != t {
+		return 0, false
+	}
+	return i, true
+}
+
+type rendered struct {
+	key   string
+	value string
+}
+
+func headerOf(values []rendered) http.Header {
+	return over.Table(values, func(r rendered) (string, []string) {
+		return textproto.CanonicalMIMEHeaderKey(r.key), []string{r.value}
+	})
+}
+
+func valuesOf(values []rendered) url.Values {
+	return over.Table(values, func(r rendered) (string, []string) { return r.key, []string{r.value} })
+}
+
+func overlaid(base, top map[string][]string) map[string][]string {
+	return maps.Collect(func(yield func(string, []string) bool) {
+		for _, m := range []map[string][]string{base, top} {
+			for _, k := range sortedKeys(m) {
+				if !yield(k, m[k]) {
+					return
+				}
+			}
+		}
+	})
+}
+
+func (e Env) withoutRequest() Env { return e.withToken(e.Token) }
+
+func (e Env) withToken(token string) Env {
+	return Env{Secrets: e.Secrets, Token: token, Now: e.Now, Nonce: e.Nonce, UUID: e.UUID}
 }
 
 func DecodeBody(body []byte) (any, error) {
@@ -583,26 +718,6 @@ type Placed struct {
 	Query   url.Values
 }
 
-func Apply(c Connection, env Env) (Placed, error) {
-	ctx := Context{Request: true, Token: c.Auth.HasToken()}
-	out := Placed{Headers: http.Header{}, Query: url.Values{}}
-	for _, k := range sortedKeys(c.Auth.Headers) {
-		v, err := render(c.Auth.Headers[k], ctx, env)
-		if err != nil {
-			return Placed{}, err
-		}
-		out.Headers.Set(k, v)
-	}
-	for _, k := range sortedKeys(c.Auth.Query) {
-		v, err := render(c.Auth.Query[k], ctx, env)
-		if err != nil {
-			return Placed{}, err
-		}
-		out.Query.Set(k, v)
-	}
-	return out, nil
-}
-
 var ErrBodyNotJSON = errors.New("the body is not a JSON document")
 
 type MissingPlacementError struct{ Pointer string }
@@ -613,76 +728,152 @@ func (e *MissingPlacementError) Error() string {
 
 func PlacesBody(c Connection) bool { return len(c.Auth.Body) > 0 }
 
-func PlaceBody(c Connection, env Env, body []byte) ([]byte, error) {
-	if !PlacesBody(c) && !MatchesBody(c) {
-		return body, nil
-	}
-	doc, err := DecodeBody(body)
-	if err != nil {
-		return nil, err
-	}
-	env.Request = nil
-	ctx := Context{Token: c.Auth.HasToken()}
-	for _, k := range sortedKeys(c.Auth.Body) {
-		v, err := render(c.Auth.Body[k], ctx, env)
-		if err != nil {
-			return nil, err
-		}
-		toks, err := pointer(k)
-		if err != nil {
-			return nil, err
-		}
-		if !setAt(doc, toks, v) {
-			return nil, &MissingPlacementError{Pointer: k}
-		}
-	}
-	return EncodeBody(doc)
-}
-
 func pointer(p string) ([]string, error) {
 	if !strings.HasPrefix(p, "/") || len(p) > 200 {
 		return nil, errors.New("a JSON pointer such as /params/args/2, up to 200 characters")
 	}
 	toks := strings.Split(p[1:], "/")
-	for i, t := range toks {
-		if strings.Contains(strings.NewReplacer("~0", "", "~1", "").Replace(t), "~") {
-			return nil, errors.New("~ is written ~0 and / is written ~1 in a JSON pointer")
-		}
-		toks[i] = strings.NewReplacer("~1", "/", "~0", "~").Replace(t)
+	if slices.ContainsFunc(toks, strayTilde) {
+		return nil, errors.New("~ is written ~0 and / is written ~1 in a JSON pointer")
 	}
-	return toks, nil
+	return over.Map(toks, unescapeToken), nil
 }
 
-func setAt(doc any, toks []string, v string) bool {
-	for i, t := range toks {
-		last := i == len(toks)-1
-		switch d := doc.(type) {
-		case map[string]any:
-			cur, ok := d[t]
-			if !ok {
-				return false
-			}
-			if last {
-				d[t] = v
-				return true
-			}
-			doc = cur
-		case []any:
-			n, err := strconv.Atoi(t)
-			if err != nil || n < 0 || n >= len(d) || strconv.Itoa(n) != t {
-				return false
-			}
-			if last {
-				d[n] = v
-				return true
-			}
-			doc = d[n]
-		default:
-			return false
-		}
-	}
-	return false
+func strayTilde(t string) bool {
+	return strings.Count(t, "~") != strings.Count(t, "~0")+strings.Count(t, "~1")
 }
+
+func unescapeToken(t string) string {
+	return strings.ReplaceAll(strings.ReplaceAll(t, "~1", "/"), "~0", "~")
+}
+
+func setAt(doc any, toks []string, v string) (any, bool) {
+	if len(toks) == 0 {
+		return nil, false
+	}
+	t, rest := toks[0], toks[1:]
+	switch d := doc.(type) {
+	case map[string]any:
+		cur, present := d[t]
+		if !present {
+			return nil, false
+		}
+		next, ok := setBelow(cur, rest, v)
+		return withField(d, t, next), ok
+	case []any:
+		n, within := elementAt(d, t)
+		if !within {
+			return nil, false
+		}
+		next, ok := setBelow(d[n], rest, v)
+		return withElement(d, n, next), ok
+	}
+	return nil, false
+}
+
+func setBelow(doc any, toks []string, v string) (any, bool) {
+	if len(toks) == 0 {
+		return v, true
+	}
+	return setAt(doc, toks, v)
+}
+
+func withField(d map[string]any, k string, v any) map[string]any {
+	return maps.Collect(func(yield func(string, any) bool) {
+		for _, key := range sortedKeys(d) {
+			if !yield(key, pick(key == k, v, d[key])) {
+				return
+			}
+		}
+	})
+}
+
+func withElement(d []any, n int, v any) []any {
+	return over.MapAt(d, func(i int, old any) any { return pick(i == n, v, old) })
+}
+
+func pick(first bool, a, b any) any {
+	if first {
+		return a
+	}
+	return b
+}
+
+func placed(doc any, done []rendered) (any, error) {
+	out := over.Fold(done, placing{doc: doc}, func(p placing, r rendered) placing {
+		if p.err != nil {
+			return p
+		}
+		next, err := placeOne(p.doc, r.key, r.value)
+		return placing{next, err}
+	})
+	return out.doc, out.err
+}
+
+type placing struct {
+	doc any
+	err error
+}
+
+func placeOne(doc any, k, v string) (any, error) {
+	toks, malformed := pointer(k)
+	if malformed != nil {
+		return nil, malformed
+	}
+	out, ok := setAt(doc, toks, v)
+	if !ok {
+		return nil, &MissingPlacementError{Pointer: k}
+	}
+	return out, nil
+}
+
+func oneLine(v string) (string, error) {
+	if strings.ContainsAny(v, "\r\n") {
+		return "", errors.New("a rendered value contains a line break")
+	}
+	return v, nil
+}
+
+type renderAttempt struct {
+	rendered
+	err error
+}
+
+func upToFailure(tried []renderAttempt) ([]rendered, error) {
+	n := slices.IndexFunc(tried, func(a renderAttempt) bool { return a.err != nil })
+	if n < 0 {
+		return over.Map(tried, func(a renderAttempt) rendered { return a.rendered }), nil
+	}
+	return over.Map(tried[:n], func(a renderAttempt) rendered { return a.rendered }), tried[n].err
+}
+
+type tokenForm struct {
+	templates map[string]string
+	kind      string
+}
+
+func tokenFormOf(t TokenStep) tokenForm {
+	switch {
+	case len(t.Form) > 0:
+		return tokenForm{t.Form, formType}
+	case len(t.JSON) > 0:
+		return tokenForm{t.JSON, jsonType}
+	}
+	return tokenForm{}
+}
+
+func (f tokenForm) body(values []rendered) []byte {
+	switch f.kind {
+	case formType:
+		return []byte(valuesOf(values).Encode())
+	case jsonType:
+		body, _ := json.Marshal(over.Table(values, func(r rendered) (string, string) { return r.key, r.value }))
+		return body
+	}
+	return nil
+}
+
+func leavesBodyAlone(c Connection) bool { return !PlacesBody(c) && !MatchesBody(c) }
 
 type TokenRequest struct {
 	Method  string
@@ -691,143 +882,55 @@ type TokenRequest struct {
 	Body    []byte
 }
 
-func RenderToken(t TokenStep, env Env) (TokenRequest, error) {
-	env.Request, env.Token = nil, ""
-	ctx := Context{}
-	out := TokenRequest{Method: t.Method, URL: t.URL, Headers: http.Header{}}
-	for _, k := range sortedKeys(t.Headers) {
-		v, err := render(t.Headers[k], ctx, env)
-		if err != nil {
-			return TokenRequest{}, err
-		}
-		out.Headers.Set(k, v)
+const (
+	formType = "application/x-www-form-urlencoded"
+	jsonType = "application/json"
+)
+
+func tokenHeaders(h http.Header, contentType string) http.Header {
+	typed := withContentType(h, contentType)
+	if typed.Get("Accept") != "" {
+		return typed
 	}
-	switch {
-	case len(t.Form) > 0:
-		f := url.Values{}
-		for _, k := range sortedKeys(t.Form) {
-			v, err := render(t.Form[k], ctx, env)
-			if err != nil {
-				return TokenRequest{}, err
-			}
-			f.Set(k, v)
-		}
-		out.Body = []byte(f.Encode())
-		out.Headers.Set("Content-Type", "application/x-www-form-urlencoded")
-	case len(t.JSON) > 0:
-		m := map[string]string{}
-		for _, k := range sortedKeys(t.JSON) {
-			v, err := render(t.JSON[k], ctx, env)
-			if err != nil {
-				return TokenRequest{}, err
-			}
-			m[k] = v
-		}
-		out.Body, _ = json.Marshal(m)
-		out.Headers.Set("Content-Type", "application/json")
-	}
-	if out.Headers.Get("Accept") == "" {
-		out.Headers.Set("Accept", "application/json")
-	}
-	return out, nil
+	return overlaid(typed, map[string][]string{"Accept": {"application/json"}})
 }
 
-func RenderRevoke(r RevokeStep, env Env, token string) (TokenRequest, error) {
-	env.Request, env.Token = nil, token
-	ctx := Context{Token: true}
-	out := TokenRequest{Method: http.MethodPost, URL: r.URL, Headers: http.Header{}}
-	for _, k := range sortedKeys(r.Headers) {
-		v, err := render(r.Headers[k], ctx, env)
-		if err != nil {
-			return TokenRequest{}, err
-		}
-		out.Headers.Set(k, v)
+func withContentType(h http.Header, contentType string) http.Header {
+	if contentType == "" {
+		return h
 	}
-	f := url.Values{}
-	for _, k := range sortedKeys(r.Form) {
-		v, err := render(r.Form[k], ctx, env)
-		if err != nil {
-			return TokenRequest{}, err
-		}
-		f.Set(k, v)
-	}
-	out.Body = []byte(f.Encode())
-	out.Headers.Set("Content-Type", "application/x-www-form-urlencoded")
-	return out, nil
+	return overlaid(h, map[string][]string{"Content-Type": {contentType}})
 }
 
-func RenderLogout(c Connection, env Env, token string) (TokenRequest, error) {
-	l := *c.Auth.Token.Logout
-	env.Request, env.Token = nil, token
-	headers := l.Headers
-	if len(headers) == 0 {
-		headers = c.Auth.Headers
+func logoutHeaders(l LogoutStep, a Auth) map[string]string {
+	if len(l.Headers) == 0 {
+		return a.Headers
 	}
-	out := TokenRequest{Method: l.Method, URL: l.URL, Headers: http.Header{}}
-	for _, k := range sortedKeys(headers) {
-		v, err := render(headers[k], Context{Token: true}, env)
-		if err != nil {
-			return TokenRequest{}, err
-		}
-		out.Headers.Set(k, v)
-	}
-	return out, nil
+	return l.Headers
 }
 
 var ErrNoToken = errors.New("the token answer has no token at the named field")
 
-func ReadToken(t TokenStep, body []byte) (string, int, error) {
-	var doc any
-	if err := json.Unmarshal(body, &doc); err != nil {
-		return "", 0, errors.New("the token answer is not JSON")
-	}
-	tok, ok := dig(doc, t.Field).(string)
-	if !ok || tok == "" {
-		return "", 0, ErrNoToken
-	}
-	life := t.Lifetime
-	switch e := dig(doc, t.ExpiresField).(type) {
-	case float64:
-		life = int(e)
-	case string:
-		var n int
-		if _, err := fmt.Sscanf(e, "%d", &n); err == nil {
-			life = n
-		}
-	}
+func tokenIn(doc any, field string) string {
+	tok, _ := dig(doc, field).(string)
+	return tok
+}
+
+func keptLifetime(life, fallback int) int {
 	if life < 1 {
-		life = t.Lifetime
+		return min(fallback, MaxLifetime)
 	}
-	if life > MaxLifetime {
-		life = MaxLifetime
-	}
-	return tok, life, nil
+	return min(life, MaxLifetime)
 }
 
 func dig(doc any, path string) any {
-	for _, k := range strings.Split(path, ".") {
-		m, ok := doc.(map[string]any)
+	return over.Fold(strings.Split(path, "."), doc, func(d any, k string) any {
+		m, ok := d.(map[string]any)
 		if !ok {
 			return nil
 		}
-		doc = m[k]
-	}
-	return doc
-}
-
-func render(src string, ctx Context, env Env) (string, error) {
-	t, _, err := ParseTemplate(src, ctx)
-	if err != nil {
-		return "", err
-	}
-	v, err := t.Eval(env)
-	if err != nil {
-		return "", err
-	}
-	if strings.ContainsAny(v, "\r\n") {
-		return "", errors.New("a rendered value contains a line break")
-	}
-	return v, nil
+		return m[k]
+	})
 }
 
 func UsesBody(c Connection) bool {
@@ -853,20 +956,6 @@ func PinFor(c Connection, rawURL string) string {
 
 func EnvName(name string) string { return "WHISK_CONNECTION_" + strings.ToUpper(name) + "_URL" }
 
-func sortedKeys(m map[string]string) []string {
-	ks := make([]string, 0, len(m))
-	for k := range m {
-		ks = append(ks, k)
-	}
-	sort.Strings(ks)
-	return ks
-}
-
-func contains(xs []string, s string) bool {
-	for _, x := range xs {
-		if x == s {
-			return true
-		}
-	}
-	return false
+func sortedKeys[V any](m map[string]V) []string {
+	return append([]string{}, slices.Sorted(maps.Keys(m))...)
 }

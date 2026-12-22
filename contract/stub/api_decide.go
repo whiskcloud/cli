@@ -8,6 +8,7 @@ import (
 	"time"
 
 	werrors "github.com/whisk-run/contract/errors"
+	"github.com/whisk-run/contract/over"
 )
 
 func hasName(req enqueueRequest) bool { return req.Name != "" }
@@ -28,11 +29,10 @@ func engineRefusedBody(err error) werrors.Body {
 }
 
 func inngestEvent(name string, data json.RawMessage, dedupe string, at time.Time) map[string]any {
-	evt := map[string]any{"name": name, "data": data, "ts": at.UnixMilli()}
-	if dedupe != "" {
-		evt["id"] = dedupe
+	if dedupe == "" {
+		return map[string]any{"name": name, "data": data, "ts": at.UnixMilli()}
 	}
-	return evt
+	return map[string]any{"name": name, "data": data, "ts": at.UnixMilli(), "id": dedupe}
 }
 
 func eventIDFrom(status int, raw []byte, dedupe string) (string, error) {
@@ -91,23 +91,28 @@ func eventsIn(body []byte) []map[string]any {
 }
 
 func requestedApprovals(body []byte, at time.Time) []approval {
-	out := []approval{}
-	for _, evt := range eventsIn(body) {
-		if evt["name"] != approvalRequested {
-			continue
-		}
-		data, _ := evt["data"].(map[string]any)
-		id, _ := data["approval_id"].(string)
-		if id == "" {
-			continue
-		}
-		to, _ := data["to"].(string)
-		title, _ := data["title"].(string)
-		fn, _ := data["function"].(string)
-		run, _ := data["run_id"].(string)
-		out = append(out, approval{ID: id, To: to, Title: title, Data: data["data"], Function: fn, RunID: run, RequestedAt: at, Status: "pending"})
-	}
-	return out
+	requests := over.Keep(eventsIn(body), func(evt map[string]any) bool {
+		return evt["name"] == approvalRequested && approvalID(evt) != ""
+	})
+	return over.Map(requests, func(evt map[string]any) approval { return pendingApproval(evt, at) })
+}
+
+func eventData(evt map[string]any) map[string]any {
+	data, _ := evt["data"].(map[string]any)
+	return data
+}
+
+func textField(data map[string]any, name string) string {
+	text, _ := data[name].(string)
+	return text
+}
+
+func approvalID(evt map[string]any) string { return textField(eventData(evt), "approval_id") }
+
+func pendingApproval(evt map[string]any, at time.Time) approval {
+	data := eventData(evt)
+	return approval{ID: approvalID(evt), To: textField(data, "to"), Title: textField(data, "title"), Data: data["data"],
+		Function: textField(data, "function"), RunID: textField(data, "run_id"), RequestedAt: at, Status: "pending"}
 }
 
 func approvalLine(ap approval, apiURL string) string {

@@ -36,19 +36,17 @@ func (s *session) unsharedOf(src string, checked bool) (int, bool, error) {
 }
 
 func (s *session) abandonRebase(b behind, rebased gitcmd.Result) error {
-	quiet := []string{"GIT_EDITOR=true"}
 	conflicted, derr := s.gitRun(nil, "diff", "--name-only", "--diff-filter=U")
 	diffOK := derr == nil && conflicted.OK()
 	failed := rebaseFailure(b, diffOK, conflicted.Out(), gitcmd.LastLines(rebased.Stderr+rebased.Stdout, 10))
-	if _, err := s.gitRun(quiet, "rebase", "--abort"); err != nil {
+	if _, err := s.gitRun([]string{"GIT_EDITOR=true"}, "rebase", "--abort"); err != nil {
 		return err
 	}
 	return pushBehind(failed)
 }
 
 func (s *session) rebasedOnto(b behind, tracking, branch string) (string, error) {
-	quiet := []string{"GIT_EDITOR=true"}
-	rebased, err := s.gitRun(quiet, rebaseArgs(s.identityArgs(), tracking)...)
+	rebased, err := s.gitRun([]string{"GIT_EDITOR=true"}, rebaseArgs(s.identityArgs(), tracking)...)
 	if err != nil {
 		return "", err
 	}

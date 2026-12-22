@@ -111,15 +111,19 @@ func problemLines(a api.App, bad func(string) string, loc *time.Location) []stri
 }
 
 func openTarget(args []string) (string, string, *output.Error) {
-	target := "dashboard"
-	if len(args) == 1 {
-		target = strings.ToLower(args[0])
-	}
+	target := openWord(args)
 	page, ok := openTargets[target]
 	if !ok {
 		return "", "", output.New("INVALID_REQUEST", fmt.Sprintf("%q is not something whisk open knows.", args[0]), "Pass one of: "+strings.Join(output.SortedKeys(openTargets), ", ")+".", nil)
 	}
 	return target, page, nil
+}
+
+func openWord(args []string) string {
+	if len(args) == 1 {
+		return strings.ToLower(args[0])
+	}
+	return "dashboard"
 }
 
 func openURL(target, appURL, pageURL string) string {

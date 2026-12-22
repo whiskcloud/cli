@@ -87,15 +87,16 @@ func (s *session) pollForDeploy(client *api.Client, org, app, sha, environment s
 }
 
 func (s *session) locateDeploy(client *api.Client, org, app string, sb gitcmd.Sideband, outcome gitcmd.PushOutcome, sha, environment string) (api.Deploy, error) {
-	kind := locateKindOf(sb.DeployID, sb.Error != nil, outcome)
+	kind := locateKindFrom(sb, outcome)
+	if err := hookRefusal(kind, sb.Error); err != nil {
+		return api.Deploy{}, err
+	}
 	switch kind {
 	case locateByID:
 		return s.locateByID(client, org, app, sb.DeployID, sha, environment)
-	case locateHookError:
-		return api.Deploy{}, hookError(sb.Error)
 	case locateUpToDate:
 		return s.locateUpToDate(client, org, app, sha, environment)
-	case locatePoll:
+	case locatePoll, locateHookError:
 	}
-	return s.pollForDeploy(client, org, app, sha, environment, time.Now().Add(30*time.Second))
+	return s.pollForDeploy(client, org, app, sha, environment, time.Now().Add(deployAppearWait))
 }

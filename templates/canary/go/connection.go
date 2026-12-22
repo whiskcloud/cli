@@ -6,10 +6,12 @@ import (
 	"context"
 	"errors"
 	"io"
+	"iter"
+	"maps"
 	"net/http"
 	"net/url"
-	"os"
 	"regexp"
+	"slices"
 	"strings"
 )
 
@@ -34,22 +36,32 @@ func connectionTarget(lookup func(string) string, name, path string) (string, er
 }
 
 func envPresence(names string, lookup func(string) (string, bool)) (map[string]bool, error) {
-	out := map[string]bool{}
-	for _, n := range strings.Split(names, ",") {
-		n = strings.TrimSpace(n)
-		if n == "" {
-			continue
-		}
-		if !envName.MatchString(n) {
-			return nil, errors.New("names are upper-case variable names separated by commas")
-		}
-		_, set := lookup(n)
-		out[n] = set
-	}
-	if len(out) == 0 {
+	wanted := slices.Collect(listedNames(names))
+	switch {
+	case slices.ContainsFunc(wanted, func(n string) bool { return !envName.MatchString(n) }):
+		return nil, errors.New("names are upper-case variable names separated by commas")
+	case len(wanted) == 0:
 		return nil, errors.New("names is required: the variables to look for, separated by commas")
 	}
-	return out, nil
+	return maps.Collect(func(yield func(string, bool) bool) {
+		for _, n := range wanted {
+			_, set := lookup(n)
+			if !yield(n, set) {
+				return
+			}
+		}
+	}), nil
+}
+
+func listedNames(names string) iter.Seq[string] {
+	return func(yield func(string) bool) {
+		for _, n := range strings.Split(names, ",") {
+			trimmed := strings.TrimSpace(n)
+			if trimmed != "" && !yield(trimmed) {
+				return
+			}
+		}
+	}
 }
 
 var noRedirects = &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
@@ -161,13 +173,4 @@ func connectionRequest(ctx context.Context, ask connectionAsk, u *url.URL) *http
 
 func connectionAnswer(status int, header http.Header, answer []byte) map[string]any {
 	return map[string]any{"status": status, "broker": header.Get("Whisk-Broker"), "location": header.Get("Location"), "code": errorCode(answer), "body": string(answer)}
-}
-
-func diagEnv(w http.ResponseWriter, req *http.Request) {
-	set, err := envPresence(req.URL.Query().Get("names"), os.LookupEnv)
-	if err != nil {
-		writeJSON(w, 400, map[string]string{"error": err.Error()})
-		return
-	}
-	writeJSON(w, 200, map[string]any{"set": set})
 }

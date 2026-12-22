@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/whisk-run/cli/internal/api"
 	"github.com/whisk-run/contract/apitypes"
@@ -281,14 +282,14 @@ func TestForkUpdateOutcome(t *testing.T) {
 }
 
 func TestRehearsalLines(t *testing.T) {
-	if got := rehearsalLines(nil); got != nil {
+	if got := rehearsalLines(time.Local, nil); got != nil {
 		t.Errorf("no rehearsal = %v", got)
 	}
-	clean := rehearsalLines(&apitypes.Rehearsal{Status: apitypes.RehearsalClean, Release: 2, FromRelease: 1, Tables: 3, Rows: 9, Changes: []string{}})
+	clean := rehearsalLines(time.Local, &apitypes.Rehearsal{Status: apitypes.RehearsalClean, Release: 2, FromRelease: 1, Tables: 3, Rows: 9, Changes: []string{}})
 	if !slices.Equal(clean, []string{"rehearsal clean: release 2 from 1, a copy of 3 tables and 9 rows"}) {
 		t.Errorf("a clean rehearsal = %q", clean)
 	}
-	failed := rehearsalLines(&apitypes.Rehearsal{Status: apitypes.RehearsalFailed, Release: 4})
+	failed := rehearsalLines(time.Local, &apitypes.Rehearsal{Status: apitypes.RehearsalFailed, Release: 4})
 	if !slices.Equal(failed, []string{"rehearsal failed: release 4"}) {
 		t.Errorf("a failed rehearsal = %q", failed)
 	}

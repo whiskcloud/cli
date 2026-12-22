@@ -37,7 +37,7 @@ func TestMovedRule(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var got []found
-			for _, f := range w174(tc.repo, Context{}).findings {
+			for _, f := range w174(withParsed(tc.repo), Context{}).findings {
 				got = append(got, found{f.File, f.Line, f.Message})
 				if f.Rule != "W174" || f.Fix == "" || f.Level != "error" {
 					t.Errorf("finding %+v", f)

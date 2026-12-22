@@ -50,8 +50,12 @@ func running(pid int) bool {
 
 func TestOutputIsCappedAndCarriesStderr(t *testing.T) {
 	out, err := Command(context.Background(), 10*time.Second, "sh", "-c", "head -c 3000000 /dev/zero").Output()
-	if err != nil || len(out) != MaxOutput {
+	if !errors.Is(err, ErrOutputCut) || len(out) != MaxOutput {
 		t.Fatalf("len %d err %v", len(out), err)
+	}
+	logged, err := Command(context.Background(), 10*time.Second, "sh", "-c", "head -c 3000000 /dev/zero").CombinedOutput()
+	if err != nil || len(logged) != MaxOutput {
+		t.Fatalf("a log is cut without failing the command: len %d err %v", len(logged), err)
 	}
 	_, err = Command(context.Background(), 10*time.Second, "sh", "-c", "echo oops >&2; exit 3").Output()
 	var exit *exec.ExitError

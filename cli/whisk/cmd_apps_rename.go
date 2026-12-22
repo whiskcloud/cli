@@ -19,7 +19,7 @@ const manifestPath = "whisk.yaml"
 
 var manifestName = regexp.MustCompile(`(?m)^name:([ \t]*)("[^"\n]*"|'[^'\n]*'|[^#\n]*?)([ \t]*(?:#[^\n]*)?)$`)
 
-func renameManifest(src []byte, slug, next string) ([]byte, bool) {
+func renamedManifest(src []byte, slug, named string) ([]byte, bool) {
 	loc := manifestName.FindSubmatchIndex(src)
 	if loc == nil {
 		return src, false
@@ -28,9 +28,7 @@ func renameManifest(src []byte, slug, next string) ([]byte, bool) {
 	if value != slug {
 		return src, false
 	}
-	out := append([]byte{}, src[:loc[4]]...)
-	out = append(out, scaffold.ManifestName(next)...)
-	return append(out, src[loc[5]:]...), true
+	return slices.Concat(src[:loc[4]], []byte(named), src[loc[5]:]), true
 }
 
 func renameCommand(run func(*cobra.Command, []string) error) *cobra.Command {

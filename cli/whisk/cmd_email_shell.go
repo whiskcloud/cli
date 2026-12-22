@@ -12,7 +12,7 @@ import (
 )
 
 func emailCmd(s *session) *cobra.Command {
-	email := &cobra.Command{Use: "email", Short: "The mail the app sends"}
+	email := emailCommand()
 	status := emailStatusCommand(func(cmd *cobra.Command, args []string) error { return s.emailStatus(args[0]) })
 	email.AddCommand(status, emailHeldCmd(s), emailDomainsCmd(s))
 	return email

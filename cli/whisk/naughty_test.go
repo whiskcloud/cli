@@ -108,12 +108,12 @@ func TestNaughtyToolArgv(t *testing.T) {
 func TestNaughtyParseSince(t *testing.T) {
 	now := time.Date(2026, 9, 7, 12, 0, 0, 0, time.UTC)
 	for _, s := range append(naughty.Strings(), "-5m", "-7d", "9223372036854775807d", "106752d", "-9223372036854775808d") {
-		got, err := parseSince(s, now)
+		got, err := parseSince(time.Local, s, now)
 		if err != nil {
 			continue
 		}
 		if _, rfc := time.Parse(time.RFC3339, strings.TrimSpace(s)); rfc != nil && got.After(now) {
-			t.Errorf("parseSince(%q) = %s, after now", s, got)
+			t.Errorf("parseSince(time.Local, %q) = %s, after now", s, got)
 		}
 	}
 }

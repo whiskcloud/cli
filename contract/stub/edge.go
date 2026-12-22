@@ -4,14 +4,16 @@ import (
 	"encoding/json"
 	"fmt"
 	"html"
+	"maps"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
+	"slices"
 	"strings"
-	"time"
 	"unicode"
 
 	werrors "github.com/whisk-run/contract/errors"
+	"github.com/whisk-run/contract/over"
 	"github.com/whisk-run/contract/platformpage"
 )
 
@@ -31,38 +33,6 @@ type edge struct {
 	proxy *httputil.ReverseProxy
 }
 
-func newEdge(s *stub) *edge {
-	p := httputil.NewSingleHostReverseProxy(s.upstream)
-	p.ErrorHandler = func(w http.ResponseWriter, r *http.Request, err error) {
-		s.logf("upstream error: %v", err)
-		writeError(w, r, http.StatusBadGateway, werrors.New("PLATFORM_UNAVAILABLE", "The app did not answer: "+err.Error(), "Check that the app is listening on PORT (8080) and that its log shows no crash.", nil))
-	}
-	p.ModifyResponse = func(resp *http.Response) error {
-		bindCookies(resp.Header)
-		keepSiteDataLocal(resp.Header)
-		return nil
-	}
-	return &edge{stub: s, proxy: p}
-}
-
-func (e *edge) signedIn(r *http.Request) bool {
-	if e.stub.identity == nil {
-		return false
-	}
-	c, err := r.Cookie(sessionCookie)
-	return err == nil && c.Value == e.stub.sessionValue
-}
-
-func (e *edge) challengePassed(r *http.Request) bool {
-	payload := r.Header.Get("X-Altcha")
-	if payload == "" && strings.HasPrefix(r.Header.Get("Content-Type"), "application/x-www-form-urlencoded") {
-		if err := r.ParseForm(); err == nil {
-			payload = r.PostForm.Get("altcha")
-		}
-	}
-	return payload != "" && e.stub.altcha.verify(payload, time.Now())
-}
-
 func safeReturn(ret string) string {
 	if ret == "" || !strings.HasPrefix(ret, "/") || strings.HasPrefix(ret, "//") || strings.HasPrefix(ret, `/\`) || strings.ContainsFunc(ret, unicode.IsControl) {
 		return "/"
@@ -70,117 +40,7 @@ func safeReturn(ret string) string {
 	return ret
 }
 
-func stripWhiskHeaders(h http.Header) {
-	for name := range h {
-		if strings.HasPrefix(strings.ToLower(name), "x-whisk-") {
-			h.Del(name)
-		}
-	}
-}
-
 const hostPrefix = "__Host-"
-
-func keepSiteDataLocal(h http.Header) {
-	values := h.Values("Clear-Site-Data")
-	if len(values) == 0 {
-		return
-	}
-	h.Del("Clear-Site-Data")
-	var kept []string
-	seen := map[string]bool{}
-	for _, v := range values {
-		for _, d := range strings.Split(v, ",") {
-			d = strings.TrimSpace(d)
-			adds := []string{d}
-			switch strings.ToLower(strings.Trim(d, `"`)) {
-			case "", "cookies":
-				adds = nil
-			case "*":
-				adds = []string{`"cache"`, `"storage"`, `"executionContexts"`}
-			}
-			for _, a := range adds {
-				if !seen[a] {
-					seen[a] = true
-					kept = append(kept, a)
-				}
-			}
-		}
-	}
-	if len(kept) > 0 {
-		h.Set("Clear-Site-Data", strings.Join(kept, ", "))
-	}
-}
-
-func bindCookies(h http.Header) {
-	cookies := h.Values("Set-Cookie")
-	if len(cookies) == 0 {
-		return
-	}
-	h.Del("Set-Cookie")
-	for _, c := range cookies {
-		parts := strings.Split(c, ";")
-		name, value, ok := strings.Cut(parts[0], "=")
-		name = strings.TrimSpace(name)
-		if !ok || name == "" || strings.EqualFold(hostPrefix+name, "__Host-whisk_session") || strings.EqualFold(name, "__Host-whisk_session") {
-			continue
-		}
-		kept := []string{hostPrefix + name + "=" + value}
-		secure, priority := false, false
-		for _, p := range parts[1:] {
-			an, _, _ := strings.Cut(p, "=")
-			switch strings.ToLower(strings.TrimSpace(an)) {
-			case "domain", "path":
-				continue
-			case "secure":
-				secure = true
-			case "priority":
-				priority = true
-			}
-			kept = append(kept, p)
-		}
-		out := strings.Join(kept, ";") + "; Path=/"
-		if !secure {
-			out += "; Secure"
-		}
-		if !priority {
-			out += "; Priority=High"
-		}
-		h.Add("Set-Cookie", out)
-	}
-}
-
-func quarantineCookies(h http.Header) []string {
-	values := h.Values("Cookie")
-	if len(values) == 0 {
-		return nil
-	}
-	var kept, clear []string
-	seen := map[string]bool{}
-	for _, v := range values {
-		for _, pair := range strings.Split(v, ";") {
-			pair = strings.TrimSpace(pair)
-			name, value, _ := strings.Cut(pair, "=")
-			name = strings.TrimSpace(name)
-			switch {
-			case pair == "":
-			case name == sessionCookie:
-				kept = append(kept, pair)
-			case strings.HasPrefix(name, hostPrefix):
-				if len(name) > len(hostPrefix) {
-					kept = append(kept, name[len(hostPrefix):]+"="+value)
-				}
-			case cookieToken(name) && !seen[name]:
-				seen[name] = true
-				clear = append(clear, name+"=; Max-Age=0; Path=/; Secure")
-			}
-		}
-	}
-	h.Del("Cookie")
-	if len(kept) > 0 {
-		h.Set("Cookie", strings.Join(kept, "; "))
-	}
-	return clear
-}
 
 func foreignRead(method, site, mode string) bool {
 	if mutating(method) {
@@ -189,20 +49,100 @@ func foreignRead(method, site, mode string) bool {
 	return (site == "same-site" || site == "cross-site") && mode != "" && mode != "navigate"
 }
 
-func appCookies(r *http.Request) bool {
-	for _, c := range r.Cookies() {
-		if c.Name != sessionCookie {
-			return true
-		}
+func postsForm(header, contentType string) bool {
+	return header == "" && strings.HasPrefix(contentType, "application/x-www-form-urlencoded")
+}
+
+func whiskHeaderNames(h http.Header) []string {
+	return over.Keep(slices.Sorted(maps.Keys(h)), func(name string) bool { return strings.HasPrefix(strings.ToLower(name), "x-whisk-") })
+}
+
+func siteDataKept(values []string) string {
+	return strings.Join(over.Unique(over.Flat(values, func(v string) []string {
+		return over.Flat(strings.Split(v, ","), siteDataDirectives)
+	})), ", ")
+}
+
+func siteDataDirectives(raw string) []string {
+	d := strings.TrimSpace(raw)
+	switch strings.ToLower(strings.Trim(d, `"`)) {
+	case "", "cookies":
+		return nil
+	case "*":
+		return []string{`"cache"`, `"storage"`, `"executionContexts"`}
 	}
-	return false
+	return []string{d}
+}
+
+func boundCookies(cookies []string) []string {
+	return over.Keep(over.Map(cookies, boundCookie), func(c string) bool { return c != "" })
+}
+
+func boundCookie(c string) string {
+	parts := strings.Split(c, ";")
+	written, value, ok := strings.Cut(parts[0], "=")
+	name := strings.TrimSpace(written)
+	if !ok || name == "" || strings.EqualFold(hostPrefix+name, "__Host-whisk_session") || strings.EqualFold(name, "__Host-whisk_session") {
+		return ""
+	}
+	attributes := over.Keep(parts[1:], func(p string) bool { a := attributeName(p); return a != "domain" && a != "path" })
+	out := strings.Join(slices.Concat([]string{hostPrefix + name + "=" + value}, attributes), ";") + "; Path=/"
+	return out + unlessAttribute(parts[1:], "secure", "; Secure") + unlessAttribute(parts[1:], "priority", "; Priority=High")
+}
+
+func attributeName(attribute string) string {
+	name, _, _ := strings.Cut(attribute, "=")
+	return strings.ToLower(strings.TrimSpace(name))
+}
+
+func unlessAttribute(attributes []string, name, added string) string {
+	if slices.ContainsFunc(attributes, func(p string) bool { return attributeName(p) == name }) {
+		return ""
+	}
+	return added
+}
+
+func quarantined(values []string) (string, []string) {
+	pairs := over.Flat(values, func(v string) []string { return over.Map(strings.Split(v, ";"), strings.TrimSpace) })
+	kept := over.Keep(over.Map(pairs, keptCookie), func(c string) bool { return c != "" })
+	cleared := over.Unique(over.Keep(over.Map(pairs, clearedCookie), func(c string) bool { return c != "" }))
+	return strings.Join(kept, "; "), cleared
+}
+
+func cookiePair(pair string) (string, string) {
+	name, value, _ := strings.Cut(pair, "=")
+	return strings.TrimSpace(name), value
+}
+
+func keptCookie(pair string) string {
+	name, value := cookiePair(pair)
+	switch {
+	case pair == "":
+	case name == sessionCookie:
+		return pair
+	case strings.HasPrefix(name, hostPrefix) && len(name) > len(hostPrefix):
+		return name[len(hostPrefix):] + "=" + value
+	}
+	return ""
+}
+
+func clearedCookie(pair string) string {
+	name, _ := cookiePair(pair)
+	if pair == "" || name == sessionCookie || strings.HasPrefix(name, hostPrefix) || !cookieToken(name) {
+		return ""
+	}
+	return name + "=; Max-Age=0; Path=/; Secure"
+}
+
+func hasAppCookie(cookies []*http.Cookie) bool {
+	return slices.ContainsFunc(cookies, func(c *http.Cookie) bool { return c.Name != sessionCookie })
 }
 
 func cookieToken(s string) bool {
 	if s == "" {
 		return false
 	}
-	for i := 0; i < len(s); i++ {
+	for i := range len(s) {
 		if c := s[i]; c <= ' ' || c >= 0x7f || strings.IndexByte("()<>@,;:\\\"/[]?={}", c) >= 0 {
 			return false
 		}
@@ -210,18 +150,21 @@ func cookieToken(s string) bool {
 	return true
 }
 
-func securityHeaders(h http.Header, preview bool) {
-	h.Set("Strict-Transport-Security", "max-age=31536000")
-	h.Set("X-Content-Type-Options", "nosniff")
-	h.Set("Referrer-Policy", "strict-origin-when-cross-origin")
-	h.Set("X-Frame-Options", "SAMEORIGIN")
-	h.Set("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
-	h.Set("Cross-Origin-Opener-Policy", "same-origin")
-	h.Set("Origin-Agent-Cluster", "?1")
-	h.Set("Server", "whisk")
-	if preview {
-		h.Set("X-Robots-Tag", "noindex, nofollow")
+func securityHeaderPairs(preview bool) [][2]string {
+	base := [][2]string{
+		{"Strict-Transport-Security", "max-age=31536000"},
+		{"X-Content-Type-Options", "nosniff"},
+		{"Referrer-Policy", "strict-origin-when-cross-origin"},
+		{"X-Frame-Options", "SAMEORIGIN"},
+		{"Permissions-Policy", "camera=(), microphone=(), geolocation=()"},
+		{"Cross-Origin-Opener-Policy", "same-origin"},
+		{"Origin-Agent-Cluster", "?1"},
+		{"Server", "whisk"},
 	}
+	if !preview {
+		return base
+	}
+	return slices.Concat(base, [][2]string{{"X-Robots-Tag", "noindex, nofollow"}})
 }
 
 func mutating(method string) bool {
@@ -250,17 +193,6 @@ func isNavigation(r *http.Request) bool {
 type statusRecorder struct {
 	http.ResponseWriter
 	status int
-}
-
-func (s *statusRecorder) WriteHeader(code int) {
-	s.status = code
-	s.ResponseWriter.WriteHeader(code)
-}
-
-func (s *statusRecorder) Flush() {
-	if f, ok := s.ResponseWriter.(http.Flusher); ok {
-		f.Flush()
-	}
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {

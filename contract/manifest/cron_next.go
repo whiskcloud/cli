@@ -1,9 +1,13 @@
 package manifest
 
 import (
+	"cmp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/whisk-run/contract/over"
 )
 
 type cronSets struct {
@@ -16,45 +20,55 @@ func parseCronSets(expr string) (cronSets, bool) {
 		return cronSets{}, false
 	}
 	fields := strings.Fields(expr)
-	var s cronSets
-	s.minute = fieldSet(cronFields[0], fields[0])
-	s.hour = fieldSet(cronFields[1], fields[1])
-	s.dom = fieldSet(cronFields[2], fields[2])
-	s.month = fieldSet(cronFields[3], fields[3])
-	s.dow = fieldSet(cronFields[4], fields[4])
-	if s.dow[7] {
-		s.dow[0] = true
-	}
-	s.domStar = fields[2] == "*"
-	s.dowStar = fields[4] == "*"
-	return s, true
+	days := fieldSet(cronFields[4], fields[4])
+	return cronSets{
+		minute:  fieldSet(cronFields[0], fields[0]),
+		hour:    fieldSet(cronFields[1], fields[1]),
+		dom:     fieldSet(cronFields[2], fields[2]),
+		month:   fieldSet(cronFields[3], fields[3]),
+		dow:     cronSet(func(v int) bool { return days[v] || v == 0 && days[7] }),
+		domStar: fields[2] == "*",
+		dowStar: fields[4] == "*",
+	}, true
 }
 
+func cronSet(has func(int) bool) [64]bool {
+	return [64]bool(over.MapAt(make([]struct{}, 64), func(v int, _ struct{}) bool { return has(v) }))
+}
+
+type cronSteps struct{ from, to, step int }
+
+func (r cronSteps) holds(v int) bool { return v >= r.from && v <= r.to && (v-r.from)%r.step == 0 }
+
 func fieldSet(spec cronField, field string) [64]bool {
-	var set [64]bool
-	for _, part := range strings.Split(field, ",") {
-		rangePart, stepText, hasStep := strings.Cut(part, "/")
-		step := 1
-		if hasStep {
-			step, _ = strconv.Atoi(stepText)
-			step = min(step, spec.max+1)
-		}
-		lo, hi := spec.min, spec.max
-		if rangePart != "*" {
-			a, b, isRange := strings.Cut(rangePart, "-")
-			lo, _ = strconv.Atoi(a)
-			hi = lo
-			if isRange {
-				hi, _ = strconv.Atoi(b)
-			} else if hasStep {
-				hi = spec.max
-			}
-		}
-		for v := lo; v <= hi; v += step {
-			set[v] = true
-		}
+	parts := over.Map(strings.Split(field, ","), func(part string) cronSteps { return fieldSteps(spec, part) })
+	return cronSet(func(v int) bool { return slices.ContainsFunc(parts, func(r cronSteps) bool { return r.holds(v) }) })
+}
+
+func fieldSteps(spec cronField, part string) cronSteps {
+	rangePart, stepText, hasStep := strings.Cut(part, "/")
+	step := stepSize(spec, stepText, hasStep)
+	if rangePart == "*" {
+		return cronSteps{spec.min, spec.max, step}
 	}
-	return set
+	a, b, isRange := strings.Cut(rangePart, "-")
+	lo, _ := strconv.Atoi(a)
+	switch {
+	case isRange:
+		hi, _ := strconv.Atoi(b)
+		return cronSteps{lo, hi, step}
+	case hasStep:
+		return cronSteps{lo, spec.max, step}
+	}
+	return cronSteps{lo, lo, step}
+}
+
+func stepSize(spec cronField, text string, given bool) int {
+	if !given {
+		return 1
+	}
+	n, _ := strconv.Atoi(text)
+	return min(n, spec.max+1)
 }
 
 func (s cronSets) dayMatches(t time.Time) bool {
@@ -77,64 +91,74 @@ func NextCron(expr string, loc *time.Location, after time.Time) (time.Time, bool
 	if !ok {
 		return time.Time{}, false
 	}
-	if loc == nil {
-		loc = time.UTC
-	}
-	t := after.In(loc).Truncate(time.Minute).Add(time.Minute)
-	limit := t.AddDate(5, 0, 0)
-	for t.Before(limit) {
-		switch {
-		case !sets.month[int(t.Month())]:
-			t = time.Date(t.Year(), t.Month()+1, 1, 0, 0, 0, 0, loc)
-		case !sets.dayMatches(t):
-			t = time.Date(t.Year(), t.Month(), t.Day()+1, 0, 0, 0, 0, loc)
-		case !sets.hour[t.Hour()]:
-			t = time.Date(t.Year(), t.Month(), t.Day(), t.Hour()+1, 0, 0, 0, loc)
-		case !sets.minute[t.Minute()]:
-			t = t.Add(time.Minute)
-		default:
-			return t, true
-		}
+	zone := cmp.Or(loc, time.UTC)
+	start := after.In(zone).Truncate(time.Minute).Add(time.Minute)
+	limit := start.AddDate(5, 0, 0)
+	found := over.While(start,
+		func(t time.Time) bool { return t.Before(limit) && !sets.names(t) },
+		func(t time.Time) time.Time { return onward(t, sets.later(t, zone)) })
+	if found.Before(limit) {
+		return found, true
 	}
 	return time.Time{}, false
+}
+
+func (s cronSets) names(t time.Time) bool {
+	return s.month[int(t.Month())] && s.dayMatches(t) && s.hour[t.Hour()] && s.minute[t.Minute()]
+}
+
+func onward(t, next time.Time) time.Time {
+	if next.After(t) {
+		return next
+	}
+	return t.Add(time.Minute)
+}
+
+func (s cronSets) later(t time.Time, loc *time.Location) time.Time {
+	switch {
+	case !s.month[int(t.Month())]:
+		return time.Date(t.Year(), t.Month()+1, 1, 0, 0, 0, 0, loc)
+	case !s.dayMatches(t):
+		return time.Date(t.Year(), t.Month(), t.Day()+1, 0, 0, 0, 0, loc)
+	case !s.hour[t.Hour()]:
+		return time.Date(t.Year(), t.Month(), t.Day(), t.Hour()+1, 0, 0, 0, loc)
+	}
+	return t.Add(time.Minute)
 }
 
 func SpacedCron(expr string, minMinutes int) (spaced string, changed bool) {
 	if minMinutes <= 1 {
 		return expr, false
 	}
-	if minMinutes > 60 {
-		minMinutes = 60
-	}
-	prefix, rest := "", strings.TrimSpace(expr)
-	if first, after, ok := strings.Cut(rest, " "); ok && (strings.HasPrefix(first, "TZ=") || strings.HasPrefix(first, "CRON_TZ=")) {
-		prefix, rest = first+" ", strings.TrimSpace(after)
-	}
+	prefix, rest := splitZone(strings.TrimSpace(expr))
 	sets, ok := parseCronSets(rest)
 	if !ok {
 		return expr, false
 	}
-	var all, kept []int
-	for m := 0; m < 60; m++ {
-		if !sets.minute[m] {
-			continue
-		}
-		all = append(all, m)
-		if len(kept) == 0 || m-kept[len(kept)-1] >= minMinutes {
-			kept = append(kept, m)
-		}
-	}
-	for len(kept) > 1 && kept[0]+60-kept[len(kept)-1] < minMinutes {
-		kept = kept[:len(kept)-1]
-	}
+	all := over.Keep(over.MapAt(make([]struct{}, 60), func(m int, _ struct{}) int { return m }), func(m int) bool { return sets.minute[m] })
+	kept := spacedMinutes(all, min(minMinutes, 60))
 	if len(kept) == len(all) {
 		return expr, false
 	}
-	minutes := make([]string, len(kept))
-	for i, m := range kept {
-		minutes[i] = strconv.Itoa(m)
+	minutes := strings.Join(over.Map(kept, strconv.Itoa), ",")
+	return prefix + strings.Join(slices.Concat([]string{minutes}, strings.Fields(rest)[1:]), " "), true
+}
+
+func splitZone(expr string) (string, string) {
+	if first, after, ok := strings.Cut(expr, " "); ok && (strings.HasPrefix(first, "TZ=") || strings.HasPrefix(first, "CRON_TZ=")) {
+		return first + " ", strings.TrimSpace(after)
 	}
-	fields := strings.Fields(rest)
-	fields[0] = strings.Join(minutes, ",")
-	return prefix + strings.Join(fields, " "), true
+	return "", expr
+}
+
+func spacedMinutes(all []int, gap int) []int {
+	apart := over.Fold(all, []int(nil), func(kept []int, m int) []int {
+		if len(kept) == 0 || m-kept[len(kept)-1] >= gap {
+			return slices.Concat(kept, []int{m})
+		}
+		return kept
+	})
+	return over.While(apart,
+		func(kept []int) bool { return len(kept) > 1 && kept[0]+60-kept[len(kept)-1] < gap },
+		func(kept []int) []int { return kept[:len(kept)-1] })
 }

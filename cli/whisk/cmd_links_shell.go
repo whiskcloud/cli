@@ -14,30 +14,10 @@ import (
 )
 
 func linkCmds(s *session) []*cobra.Command {
-	link := &cobra.Command{
-		Use:   "link <caller> <target> [why]",
-		Short: "Let one of the business's apps call another, with no deploy; why is shown to the person who approves it",
-		Args:  cobra.RangeArgs(2, 3),
-		RunE:  func(_ *cobra.Command, args []string) error { return s.link(args[0], args[1], linkReason(args)) },
-	}
-	links := &cobra.Command{
-		Use:   "links",
-		Short: "List the links between the business's apps",
-		Args:  cobra.NoArgs,
-		RunE:  func(*cobra.Command, []string) error { return s.listLinks() },
-	}
-	links.AddCommand(&cobra.Command{
-		Use:   "approve <id>",
-		Short: "Approve a proposed link, so its calls pass",
-		Args:  cobra.ExactArgs(1),
-		RunE:  func(_ *cobra.Command, args []string) error { return s.approveLink(args[0]) },
-	})
-	unlink := &cobra.Command{
-		Use:   "unlink <id>",
-		Short: "Remove a link; its calls are refused at once",
-		Args:  cobra.ExactArgs(1),
-		RunE:  func(_ *cobra.Command, args []string) error { return s.unlink(args[0]) },
-	}
+	link := linkCmdsLinkCommand(func(_ *cobra.Command, args []string) error { return s.link(args[0], args[1], linkReason(args)) })
+	links := linkCmdsLinksCommand(func(*cobra.Command, []string) error { return s.listLinks() })
+	links.AddCommand(linkCmdsApproveCommand(func(_ *cobra.Command, args []string) error { return s.approveLink(args[0]) }))
+	unlink := linkCmdsUnlinkCommand(func(_ *cobra.Command, args []string) error { return s.unlink(args[0]) })
 	return []*cobra.Command{link, links, unlink}
 }
 

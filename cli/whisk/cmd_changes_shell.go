@@ -3,6 +3,7 @@
 package whisk
 
 import (
+	"bytes"
 	"fmt"
 	"io"
 	"os"
@@ -10,6 +11,7 @@ import (
 
 	"github.com/samber/lo"
 	"github.com/spf13/cobra"
+	"gopkg.in/yaml.v3"
 
 	"github.com/whisk-run/contract/custom"
 
@@ -73,9 +75,9 @@ func (s *session) runChangesDraft(name, rawAsked string, checks []string) error 
 		return err
 	}
 	file := custom.RecordPath(name)
-	c, refused := planDraft(name, asked, checks, findChange(ch.Changes, name), ch.Uncovered, ch.Problems[file], ch.Fork.Release)
-	if refused != nil {
-		return refused
+	c, unplanned := planDraft(name, asked, checks, findChange(ch.Changes, name), ch.Uncovered, ch.Problems[file], ch.Fork.Release)
+	if unplanned != nil {
+		return unplanned
 	}
 	src, err := recordYAML(c)
 	if err != nil {
@@ -91,4 +93,19 @@ func (s *session) runChangesDraft(name, rawAsked string, checks []string) error 
 		}
 	})
 	return nil
+}
+
+func recordYAML(c custom.Change) ([]byte, error) {
+	var b bytes.Buffer
+	enc := yaml.NewEncoder(&b)
+	enc.SetIndent(2)
+	if err := enc.Encode(struct {
+		Asked   string   `yaml:"asked"`
+		Touches []string `yaml:"touches"`
+		Checks  []string `yaml:"checks"`
+	}{c.Asked, nonNilStrings(c.Touches), nonNilStrings(c.Checks)}); err != nil {
+		return b.Bytes(), err
+	}
+	err := enc.Close()
+	return b.Bytes(), err
 }

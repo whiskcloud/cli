@@ -7,6 +7,8 @@ import (
 	"net/http"
 	"slices"
 
+	"github.com/samber/lo"
+
 	"github.com/whisk-run/contract/manifest"
 )
 
@@ -27,47 +29,31 @@ func setupLeft(body []byte) (ready bool, left []setupItem, ok bool) {
 	if json.Unmarshal(body, &list) != nil || list.Ready == nil {
 		return false, nil, false
 	}
-	left = []setupItem{}
-	for _, it := range list.Items {
-		if it.Label != "" && (it.Done == nil || !*it.Done) {
-			left = append(left, it)
-		}
-	}
-	slices.SortStableFunc(left, func(a, b setupItem) int {
-		switch {
-		case a.Required == b.Required:
-			return 0
-		case a.Required:
-			return -1
-		}
-		return 1
-	})
-	return *list.Ready, left, true
+	open := lo.Filter(list.Items, func(it setupItem, _ int) bool { return it.Label != "" && (it.Done == nil || !*it.Done) })
+	required := func(it setupItem, _ int) bool { return it.Required }
+	return *list.Ready, lo.Flatten([][]setupItem{lo.Filter(open, required), lo.Reject(open, required)}), true
 }
 
 func setupLines(path string, ready bool, left []setupItem) []string {
 	if len(left) == 0 {
 		return nil
 	}
-	head := "Setup: the app needs these from the business before it works for its customers."
-	if ready {
-		head = "Setup: recommended, for the business to finish."
+	head := lo.Ternary(ready, "Setup: recommended, for the business to finish.", "Setup: the app needs these from the business before it works for its customers.")
+	items := lo.FlatMap(left, func(it setupItem, _ int) []string {
+		return slices.Concat([]string{fmt.Sprintf("  [%s] %s: %s", setupMark(it), it.Label, it.Fix)},
+			lo.Map(it.Steps, func(step string, _ int) string { return "      - " + step }))
+	})
+	return slices.Concat([]string{head}, items, []string{"Walk the person through each, required ones first; whisk call GET " + path + " shows the list again."})
+}
+
+func setupMark(it setupItem) string {
+	switch {
+	case it.Required:
+		return "required"
+	case it.Done == nil:
+		return "check"
 	}
-	out := []string{head}
-	for _, it := range left {
-		mark := "recommended"
-		switch {
-		case it.Required:
-			mark = "required"
-		case it.Done == nil:
-			mark = "check"
-		}
-		out = append(out, fmt.Sprintf("  [%s] %s: %s", mark, it.Label, it.Fix))
-		for _, step := range it.Steps {
-			out = append(out, "      - "+step)
-		}
-	}
-	return append(out, "Walk the person through each, required ones first; whisk call GET "+path+" shows the list again.")
+	return "recommended"
 }
 
 func setupPathOf(m manifest.Manifest, loadErr error, appURL string) string {

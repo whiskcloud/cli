@@ -34,19 +34,23 @@ func changedString(changed bool, value string) *string {
 }
 
 func patchUploadRequest(public, private bool, canonical, path *string, id string) (apitypes.PatchUploadRequest, *output.Error) {
-	visibility := ""
-	switch {
-	case public:
-		visibility = "public"
-	case private:
-		visibility = "private"
-	}
+	visibility := chosenVisibility(public, private)
 	req := apitypes.PatchUploadRequest{Visibility: visibility, Canonical: canonical, Path: path}
 	if visibility == "" && canonical == nil && path == nil {
 		return req, &output.Error{Code: "INVALID_REQUEST", Message: "Nothing to change.",
 			Fix: "Pass --public, --private, --path <path> or --canonical <url>, such as: whisk uploads set " + id + " --canonical https://example.com/spec-sheet.pdf"}
 	}
 	return req, nil
+}
+
+func chosenVisibility(public, private bool) string {
+	switch {
+	case public:
+		return "public"
+	case private:
+		return "private"
+	}
+	return ""
 }
 
 func setText(u api.Upload) string {

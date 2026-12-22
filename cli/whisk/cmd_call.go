@@ -2,18 +2,10 @@ package whisk
 
 import (
 	"bytes"
-	"context"
-	"crypto/ed25519"
-	"crypto/tls"
-	"crypto/x509"
 	"encoding/json"
-	"errors"
 	"fmt"
-	"io"
-	"net"
 	"net/http"
 	"net/url"
-	"os"
 	"path/filepath"
 	"strings"
 	"time"
@@ -24,7 +16,6 @@ import (
 
 	"github.com/whisk-run/contract/apitypes"
 	werrors "github.com/whisk-run/contract/errors"
-	"github.com/whisk-run/contract/run/runhttp"
 	"github.com/whisk-run/contract/tokensig"
 
 	"github.com/whisk-run/cli/internal/config"
@@ -37,55 +28,77 @@ const agentCredentialPrefix = "whsk_agent_"
 
 var callMethods = map[string]bool{"GET": true, "HEAD": true, "OPTIONS": true, "POST": true, "PUT": true, "PATCH": true, "DELETE": true}
 
-func callTarget(base, path string) (*url.URL, error) {
-	invalid := func(why string) error {
-		return output.New("INVALID_REQUEST", why, "Pass a path on the app that starts with /, such as /cms/api/pages?limit=5.", map[string]any{"path": path})
-	}
+func invalidPath(path, why string) error {
+	return output.New("INVALID_REQUEST", why, "Pass a path on the app that starts with /, such as /cms/api/pages?limit=5.", map[string]any{"path": path})
+}
+
+func targetOf(base, path string, b *url.URL, baseErr error, p *url.URL, pathErr error) (*url.URL, error) {
 	if !strings.HasPrefix(path, "/") || strings.HasPrefix(path, "//") || strings.Contains(path, `\`) {
-		return nil, invalid(fmt.Sprintf("%q is not a path on the app: whisk call reaches only the app's own address.", path))
+		return nil, invalidPath(path, fmt.Sprintf("%q is not a path on the app: whisk call reaches only the app's own address.", path))
 	}
-	b, err := url.Parse(base)
-	if err != nil || b.Host == "" || (b.Scheme != "https" && b.Scheme != "http") {
+	if baseErr != nil || b.Host == "" || (b.Scheme != "https" && b.Scheme != "http") {
 		return nil, output.New("PLATFORM_UNAVAILABLE", fmt.Sprintf("The platform gave the app no usable address (%q).", base), "Retry; run whisk status to see the app's address.", map[string]any{"url": base})
 	}
-	p, err := url.Parse(path)
-	if err != nil {
-		return nil, invalid(fmt.Sprintf("%q is not a path the CLI can send: %s.", path, err.Error()))
+	if pathErr != nil {
+		return nil, invalidPath(path, fmt.Sprintf("%q is not a path the CLI can send: %s.", path, pathErr.Error()))
 	}
 	origin := &url.URL{Scheme: b.Scheme, Host: b.Host}
 	u := origin.ResolveReference(p)
 	if u.Scheme != b.Scheme || u.Host != b.Host {
-		return nil, invalid(fmt.Sprintf("%q leaves the app's address.", path))
+		return nil, invalidPath(path, fmt.Sprintf("%q leaves the app's address.", path))
 	}
-	if prefix := strings.TrimRight(b.Path, "/"); prefix != "" {
-		u.Path, u.RawPath = prefix+u.Path, ""
-		if p.RawPath != "" {
-			u.RawPath = strings.TrimRight(b.EscapedPath(), "/") + u.EscapedPath()
-		}
+	prefix := strings.TrimRight(b.Path, "/")
+	if prefix == "" {
+		return u, nil
 	}
-	return u, nil
+	return underPrefix(prefix, b, p, u), nil
+}
+
+func underPrefix(prefix string, b, p, u *url.URL) *url.URL {
+	joined := prefix + u.Path
+	return &url.URL{Scheme: u.Scheme, Opaque: u.Opaque, User: u.User, Host: u.Host, Path: joined, RawPath: rawUnder(b, p, joined), OmitHost: u.OmitHost,
+		ForceQuery: u.ForceQuery, RawQuery: u.RawQuery, Fragment: u.Fragment, RawFragment: u.RawFragment}
+}
+
+func rawUnder(b, p *url.URL, joined string) string {
+	if p.RawPath == "" {
+		return ""
+	}
+	plain := &url.URL{Path: joined}
+	return strings.TrimRight(b.EscapedPath(), "/") + plain.EscapedPath()
+}
+
+type headerLine struct {
+	name, value string
+	err         error
+}
+
+func headerLineOf(line string) headerLine {
+	before, value, ok := strings.Cut(line, ":")
+	name := strings.TrimSpace(before)
+	if !ok || name == "" || strings.ContainsAny(name, " \t") {
+		return headerLine{err: output.New("INVALID_REQUEST", fmt.Sprintf("%q is not a header.", line), `Pass each header as --header "Name: value".`, map[string]any{"header": line})}
+	}
+	switch strings.ToLower(name) {
+	case "authorization", "cookie", "host":
+		return headerLine{err: output.New("INVALID_REQUEST", "whisk call sets "+name+" itself.", "Drop the --header for "+name+"; the CLI sends your Whisk credential.", map[string]any{"header": name})}
+	}
+	return headerLine{name: http.CanonicalHeaderKey(name), value: strings.TrimSpace(value)}
 }
 
 func callHeaders(raw []string) (http.Header, error) {
-	h := http.Header{}
-	for _, line := range raw {
-		name, value, ok := strings.Cut(line, ":")
-		name = strings.TrimSpace(name)
-		if !ok || name == "" || strings.ContainsAny(name, " \t") {
-			return nil, output.New("INVALID_REQUEST", fmt.Sprintf("%q is not a header.", line), `Pass each header as --header "Name: value".`, map[string]any{"header": line})
-		}
-		switch strings.ToLower(name) {
-		case "authorization", "cookie", "host":
-			return nil, output.New("INVALID_REQUEST", "whisk call sets "+name+" itself.", "Drop the --header for "+name+"; the CLI sends your Whisk credential.", map[string]any{"header": name})
-		}
-		h.Add(name, strings.TrimSpace(value))
+	lines := lo.Map(raw, func(line string, _ int) headerLine { return headerLineOf(line) })
+	if bad, failed := lo.Find(lines, func(l headerLine) bool { return l.err != nil }); failed {
+		return nil, bad.err
 	}
-	return h, nil
+	return http.Header(lo.SliceToMap(lines, func(l headerLine) (string, []string) {
+		return l.name, lo.FilterMap(lines, func(o headerLine, _ int) (string, bool) { return o.value, o.name == l.name })
+	})), nil
 }
 
 func isJSONType(ct string) bool {
-	ct = strings.ToLower(strings.TrimSpace(strings.SplitN(ct, ";", 2)[0]))
-	return ct == "application/json" || strings.HasSuffix(ct, "+json")
+	media := strings.ToLower(strings.TrimSpace(strings.SplitN(ct, ";", 2)[0]))
+	return media == "application/json" || strings.HasSuffix(media, "+json")
 }
 
 type callAnswer struct {
@@ -128,19 +141,27 @@ func callOutcome(method string, u *url.URL, a callAnswer) error {
 	if e := platformRefusal(a); e != nil {
 		return e
 	}
-	details := map[string]any{"status": a.Status, "method": method, "url": u.String(), "body": a.bodyValue()}
-	if a.RequestID != "" {
-		details["request_id"] = a.RequestID
-	}
-	if a.Location != "" {
-		details["location"] = a.Location
-	}
-	fix := "Read the app's answer in details.body, correct the request and send it again. whisk logs --since 10m shows the app's side of it."
-	if a.Status >= 300 && a.Status < 400 {
-		fix = "The app answered with a redirect, which whisk call does not follow. Send the request to the path in details.location if it is the app's own."
-	}
+	details := lo.Assign(
+		map[string]any{"status": a.Status, "method": method, "url": u.String(), "body": a.bodyValue()},
+		filled("request_id", a.RequestID),
+		filled("location", a.Location),
+	)
 	return &output.Error{Code: "CALL_FAILED", Message: fmt.Sprintf("The app answered %s %s with %d %s.", method, u.Path, a.Status, http.StatusText(a.Status)),
-		Fix: fix, Docs: werrors.DocsBase + "CALL_FAILED", Details: details, Status: a.Status}
+		Fix: callFix(a.Status), Docs: werrors.DocsBase + "CALL_FAILED", Details: details, Status: a.Status}
+}
+
+func filled(key, value string) map[string]any {
+	if value == "" {
+		return nil
+	}
+	return map[string]any{key: value}
+}
+
+func callFix(status int) string {
+	if status >= 300 && status < 400 {
+		return "The app answered with a redirect, which whisk call does not follow. Send the request to the path in details.location if it is the app's own."
+	}
+	return "Read the app's answer in details.body, correct the request and send it again. whisk logs --since 10m shows the app's side of it."
 }
 
 func bodyReadError(data string, err error) *output.Error {
@@ -158,122 +179,83 @@ func callBodyPlan(data string, raw []byte, header http.Header) ([]byte, http.Hea
 	return raw, h, nil
 }
 
-func (s *session) sendCall(hc *http.Client, method string, u *url.URL, header http.Header, body []byte, token string, key ed25519.PrivateKey, timeout time.Duration) (callAnswer, bool, error) {
-	ctx, cancel := context.WithTimeout(s.ctx, timeout)
-	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, method, u.String(), bytes.NewReader(body))
-	if err != nil {
-		return callAnswer{}, false, output.New("INVALID_REQUEST", "The request could not be made: "+err.Error(), "Check the path.", nil)
-	}
-	req.Header = header.Clone()
-	if req.Header.Get("Accept") == "" {
-		req.Header.Set("Accept", "application/json")
-	}
-	req.Header.Set("Authorization", "Bearer "+token)
-	if key != nil {
-		req.Header.Set(tokensig.Header, tokensig.Sign(key, method, req.URL.RequestURI(), time.Now(), body, token))
-	}
-	req.Header.Set("User-Agent", "whisk-cli/"+Version)
-	resp, err := hc.Do(req)
-	if err != nil {
-		var ne net.Error
-		if errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &ne) && ne.Timeout()) {
-			return callAnswer{}, false, output.New("PLATFORM_UNAVAILABLE", fmt.Sprintf("%s %s had no answer within %s.", method, u.Path, timeout),
-				"Check whether it was made before sending it again (a GET of the same record); raise --timeout for a slow route, or read whisk logs --since 10m.", map[string]any{"url": u.String(), "timeout": timeout.String()})
-		}
-		return callAnswer{}, unreached(err), output.New("PLATFORM_UNAVAILABLE", "The app's address could not be reached: "+err.Error(), "Retry with backoff; run whisk status to see the app.", map[string]any{"url": u.String()})
-	}
-	defer resp.Body.Close()
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, callAnswerLimit+1))
-	if err != nil {
-		return callAnswer{}, false, output.New("PLATFORM_UNAVAILABLE", "The app's answer was cut off: "+err.Error(), "Send the request again; check first whether a change was made.", map[string]any{"url": u.String(), "status": resp.StatusCode})
-	}
-	a := callAnswer{Status: resp.StatusCode, ContentType: resp.Header.Get("Content-Type"), RequestID: resp.Header.Get("X-Whisk-Request-Id"), Location: resp.Header.Get("Location"), Body: raw}
-	if len(raw) > callAnswerLimit {
-		a.Body, a.Truncated = raw[:callAnswerLimit], true
-	}
-	return a, false, nil
+func signedHeader(header http.Header, token, signature string) http.Header {
+	accept := lo.Ternary(header.Get("Accept") == "", map[string][]string{"Accept": {"application/json"}}, nil)
+	signed := lo.Ternary(signature == "", nil, map[string][]string{http.CanonicalHeaderKey(tokensig.Header): {signature}})
+	return http.Header(lo.Assign(map[string][]string(header.Clone()), accept, signed,
+		map[string][]string{"Authorization": {"Bearer " + token}, "User-Agent": {"whisk-cli/" + Version}}))
 }
 
-func callHTTPClient(timeout time.Duration) *http.Client {
-	hc := runhttp.Client(timeout)
-	hc.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-	return hc
+func unmadeCall(err error) error {
+	return output.New("INVALID_REQUEST", "The request could not be made: "+err.Error(), "Check the path.", nil)
 }
 
-func unreached(err error) bool {
-	var dns *net.DNSError
-	var op *net.OpError
-	var host x509.HostnameError
-	var unknown x509.UnknownAuthorityError
-	var verify *tls.CertificateVerificationError
-	return errors.As(err, &dns) || (errors.As(err, &op) && op.Op == "dial") ||
-		errors.As(err, &host) || errors.As(err, &unknown) || errors.As(err, &verify)
+func unansweredCall(method string, u *url.URL, timeout time.Duration, late bool, err error) error {
+	if late {
+		return output.New("PLATFORM_UNAVAILABLE", fmt.Sprintf("%s %s had no answer within %s.", method, u.Path, timeout),
+			"Check whether it was made before sending it again (a GET of the same record); raise --timeout for a slow route, or read whisk logs --since 10m.", map[string]any{"url": u.String(), "timeout": timeout.String()})
+	}
+	return output.New("PLATFORM_UNAVAILABLE", "The app's address could not be reached: "+err.Error(), "Retry with backoff; run whisk status to see the app.", map[string]any{"url": u.String()})
 }
 
-func printCallBody(w io.Writer, a callAnswer) {
+func cutOffAnswer(u *url.URL, status int, err error) error {
+	return output.New("PLATFORM_UNAVAILABLE", "The app's answer was cut off: "+err.Error(), "Send the request again; check first whether a change was made.", map[string]any{"url": u.String(), "status": status})
+}
+
+func answerOf(status int, header http.Header, raw []byte) callAnswer {
+	kept := raw[:min(len(raw), callAnswerLimit)]
+	return callAnswer{Status: status, ContentType: header.Get("Content-Type"), RequestID: header.Get("X-Whisk-Request-Id"), Location: header.Get("Location"), Body: kept, Truncated: len(raw) > callAnswerLimit}
+}
+
+func callBodyText(a callAnswer, indented string, indentErr error) string {
 	if len(a.Body) == 0 {
-		return
+		return ""
 	}
-	var out bytes.Buffer
-	if isJSONType(a.ContentType) && json.Indent(&out, a.Body, "", "  ") == nil {
-		fmt.Fprintln(w, out.String())
-	} else {
-		_, _ = w.Write(a.Body)
-		if !bytes.HasSuffix(a.Body, []byte("\n")) {
-			fmt.Fprintln(w)
-		}
+	cut := lo.Ternary(a.Truncated, fmt.Sprintf("(answer cut at %d MB)\n", callAnswerLimit>>20), "")
+	if isJSONType(a.ContentType) && indentErr == nil {
+		return indented + "\n" + cut
 	}
-	if a.Truncated {
-		fmt.Fprintf(w, "(answer cut at %d MB)\n", callAnswerLimit>>20)
-	}
+	end := lo.Ternary(bytes.HasSuffix(a.Body, []byte("\n")), "", "\n")
+	return string(a.Body) + end + cut
 }
 
-func (s *session) saveCallAnswer(path, org, app, envName, method, url string, a callAnswer) error {
-	full := path
-	if !filepath.IsAbs(full) {
-		full = filepath.Join(s.env.Dir, full)
+func underDir(dir, path string) string {
+	if filepath.IsAbs(path) {
+		return path
 	}
-	if err := os.WriteFile(full, a.Body, 0o600); err != nil {
-		return output.New("CLI_ERROR", "The answer could not be saved: "+err.Error(), "Check the folder in --output exists and can be written.", map[string]any{"output": path})
+	return filepath.Join(dir, path)
+}
+
+func unsavedAnswer(path string, err error) error {
+	return output.New("CLI_ERROR", "The answer could not be saved: "+err.Error(), "Check the folder in --output exists and can be written.", map[string]any{"output": path})
+}
+
+func truncatedSave(path string, a callAnswer) *output.Error {
+	if !a.Truncated {
+		return nil
 	}
-	if a.Truncated {
-		return output.New("CLI_ERROR", fmt.Sprintf("The answer was over %d MB; %s holds only its first %d MB.", callAnswerLimit>>20, path, callAnswerLimit>>20),
-			"Ask the app for less at a time, such as a page of the list.", map[string]any{"output": path, "bytes": len(a.Body)})
-	}
-	res := map[string]any{"org": org, "app": app, "environment": envName, "method": method, "url": url, "status": a.Status,
-		"content_type": a.ContentType, "output": path, "bytes": len(a.Body)}
-	if a.RequestID != "" {
-		res["request_id"] = a.RequestID
-	}
-	s.printer.Result(res, func(w io.Writer) { fmt.Fprintf(w, "Saved %d bytes to %s.\n", len(a.Body), path) })
-	if !s.printer.Quiet {
-		fmt.Fprintf(s.env.Stderr, "%d %s from %s %s\n", a.Status, http.StatusText(a.Status), method, url)
-	}
-	return nil
+	return output.New("CLI_ERROR", fmt.Sprintf("The answer was over %d MB; %s holds only its first %d MB.", callAnswerLimit>>20, path, callAnswerLimit>>20),
+		"Ask the app for less at a time, such as a page of the list.", map[string]any{"output": path, "bytes": len(a.Body)})
+}
+
+type callSite struct {
+	org, app, envName, method, url string
+}
+
+func (c callSite) result(a callAnswer, rest map[string]any) map[string]any {
+	return lo.Assign(
+		map[string]any{"org": c.org, "app": c.app, "environment": c.envName, "method": c.method, "url": c.url, "status": a.Status, "content_type": a.ContentType},
+		rest,
+		filled("request_id", a.RequestID),
+	)
+}
+
+func (c callSite) line(a callAnswer) string {
+	return fmt.Sprintf("%d %s from %s %s\n", a.Status, http.StatusText(a.Status), c.method, c.url)
 }
 
 func bodyIsData(_ *pflag.FlagSet, name string) pflag.NormalizedName {
-	if name == "body" {
-		name = "data"
-	}
-	return pflag.NormalizedName(name)
-}
-
-func (s *session) callAnswered(outFile, org, app, envName, method, url string, a callAnswer) error {
-	if outFile != "" {
-		return s.saveCallAnswer(outFile, org, app, envName, method, url, a)
-	}
-	res := map[string]any{"org": org, "app": app, "environment": envName, "method": method, "url": url, "status": a.Status,
-		"content_type": a.ContentType, "body": a.bodyValue(), "truncated": a.Truncated}
-	if a.RequestID != "" {
-		res["request_id"] = a.RequestID
-	}
-	s.printer.Result(res, func(w io.Writer) { printCallBody(w, a) })
-	if !s.printer.Quiet {
-		fmt.Fprintf(s.env.Stderr, "%d %s from %s %s\n", a.Status, http.StatusText(a.Status), method, url)
-	}
-	return nil
+	return pflag.NormalizedName(lo.Ternary(name == "body", "data", name))
 }
 
 func callCommand(run func(*cobra.Command, []string) error) *cobra.Command {

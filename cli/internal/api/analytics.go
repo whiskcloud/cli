@@ -1,7 +1,6 @@
 package api
 
 import (
-	"context"
 	"strconv"
 
 	"github.com/samber/lo"
@@ -38,17 +37,17 @@ type AnalyticsQuery struct {
 	Limit                int
 }
 
-func (q AnalyticsQuery) reading() AnalyticsQuery {
+func (q AnalyticsQuery) period() string {
 	if q.Period == "" && q.From == "" && q.To == "" {
-		q.Period = "7d"
+		return "7d"
 	}
-	return q
+	return q.Period
 }
 
 func (q TrafficQuery) declared(list bool) endpoints.TrafficQuery {
-	r := q.Reading.reading()
+	r := q.Reading
 	f := q.Filters
-	return endpoints.TrafficQuery{Period: r.Period, From: r.From, To: r.To, Tz: r.TZ, By: lo.Ternary(list, "", q.By), Cached: q.Cached,
+	return endpoints.TrafficQuery{Period: r.period(), From: r.From, To: r.To, Tz: r.TZ, By: lo.Ternary(list, "", q.By), Cached: q.Cached,
 		Status: q.Status, Limit: max(q.Limit, 0),
 		Address: f["address"], Agent: f["agent"], Country: f["country"], EdgeCache: f["edge_cache"], Host: f["host"], Kind: f["kind"],
 		Method: f["method"], Network: f["network"], Path: f["path"], Query: f["query"], Referer: f["referer"], Source: f["source"],
@@ -66,11 +65,6 @@ func visitorsCursor(cursor string) (int, error) {
 	return n, nil
 }
 
-func (c *Client) VisitorSteps(ctx context.Context, org, app, id string, q AnalyticsQuery) (AnalyticsVisitorSteps, error) {
-	r := q.reading()
-	return Send(ctx, c, endpoints.GetAnalyticsVisitor, endpoints.GetAnalyticsVisitorQuery{Period: r.Period, From: r.From, To: r.To, Tz: r.TZ}, org, app, id)
-}
-
 type AppCrawlers = apitypes.AppCrawlers
 
 type CrawlerSummary = apitypes.CrawlerSummary
@@ -80,10 +74,6 @@ type CrawlerPage = apitypes.CrawlerPage
 type CrawlerJourney = apitypes.CrawlerJourney
 
 type CrawlerJourneyDetail = apitypes.CrawlerJourneyDetail
-
-func (c *Client) Crawlers(ctx context.Context, org, app, period, crawler, status string) (AppCrawlers, error) {
-	return Send(ctx, c, endpoints.GetCrawlers, endpoints.GetCrawlersQuery{Period: period, Crawler: crawler, Status: status}, org, app)
-}
 
 type AppTraffic = apitypes.AppTraffic
 

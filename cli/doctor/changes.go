@@ -4,11 +4,13 @@ import (
 	"fmt"
 	"maps"
 	"slices"
-	"sort"
 	"strings"
+
+	"github.com/samber/lo"
 
 	"github.com/whisk-run/cli/internal/stack"
 	"github.com/whisk-run/contract/custom"
+	"github.com/whisk-run/contract/over"
 )
 
 func forkOf(r Repo, id string) (*Fork, outcome) {
@@ -28,7 +30,7 @@ func w170(r Repo, _ Context) outcome {
 	if f == nil {
 		return out
 	}
-	changes, _ := forkRecords(r)
+	changes := r.parsed.changes
 	missing := custom.Uncovered(f.Changed, changes)
 	switch len(missing) {
 	case 0:
@@ -43,24 +45,26 @@ func w171(r Repo, _ Context) outcome {
 	if f, out := forkOf(r, "W171"); f == nil {
 		return out
 	}
-	changes, problems := forkRecords(r)
-	var out outcome
-	for _, p := range slices.Sorted(maps.Keys(problems)) {
-		for _, pr := range problems[p] {
-			out = out.add("W171", p, pr.Line, p+" "+pr.Message+".")
-		}
+	changes, problems := r.parsed.changes, r.parsed.changeProblems
+	wrong := lo.Map(slices.Sorted(maps.Keys(problems)), func(p string, _ int) outcome { return problemsAt("W171", p, problems[p]) })
+	unchecked := lo.Map(changes, func(c custom.Change, _ int) outcome {
+		return gathered(lo.Map(c.Checks, func(check string, _ int) outcome { return badCheck(r, c.Name, check) }))
+	})
+	return gathered(slices.Concat(wrong, unchecked))
+}
+
+func problemsAt(id, p string, problems []custom.Problem) outcome {
+	return gathered(lo.Map(problems, func(pr custom.Problem, _ int) outcome { return one(id, p, pr.Line, p+" "+pr.Message+".") }))
+}
+
+func badCheck(r Repo, name, check string) outcome {
+	switch {
+	case !r.Has(check):
+		return one("W171", custom.RecordPath(name), 0, fmt.Sprintf("%s names the check %s, which is not in the repository.", custom.RecordPath(name), check))
+	case !stack.IsTest(check):
+		return one("W171", custom.RecordPath(name), 0, fmt.Sprintf("%s names the check %s, which doctor does not read as a test: a check is a test the app's tests run.", custom.RecordPath(name), check))
 	}
-	for _, c := range changes {
-		for _, check := range c.Checks {
-			switch {
-			case !r.Has(check):
-				out = out.add("W171", custom.RecordPath(c.Name), 0, fmt.Sprintf("%s names the check %s, which is not in the repository.", custom.RecordPath(c.Name), check))
-			case !stack.IsTest(check):
-				out = out.add("W171", custom.RecordPath(c.Name), 0, fmt.Sprintf("%s names the check %s, which doctor does not read as a test: a check is a test the app's tests run.", custom.RecordPath(c.Name), check))
-			}
-		}
-	}
-	return out
+	return outcome{}
 }
 
 func w172(r Repo, _ Context) outcome {
@@ -68,20 +72,17 @@ func w172(r Repo, _ Context) outcome {
 	if f == nil {
 		return out
 	}
-	for _, p := range sortedUnique(f.Changed) {
-		if !custom.WhiskSQL(p) {
-			continue
-		}
-		switch {
-		case !r.Has(p):
-			out = out.add("W172", p, 0, fmt.Sprintf("%s is Whisk's SQL and is gone from this copy; git checkout %s -- %s gives it back as %s has it.", p, short(f.Base), p, f.Release))
-		case slices.Contains(f.Added, p):
-			out = out.add("W172", p, 0, fmt.Sprintf("%s is SQL of the business's own outside custom/, which %s does not have; git rm %s takes it out once what it does is in custom/migrations or custom/views.", p, f.Release, p))
-		default:
-			out = out.add("W172", p, 0, fmt.Sprintf("%s is Whisk's SQL and differs from %s; git checkout %s -- %s gives it back as the release has it.", p, f.Release, short(f.Base), p))
-		}
+	return gathered(lo.Map(over.Keep(sortedUnique(f.Changed), custom.WhiskSQL), func(p string, _ int) outcome { return changedSQL(r, f, p) }))
+}
+
+func changedSQL(r Repo, f *Fork, p string) outcome {
+	switch {
+	case !r.Has(p):
+		return one("W172", p, 0, fmt.Sprintf("%s is Whisk's SQL and is gone from this copy; git checkout %s -- %s gives it back as %s has it.", p, short(f.Base), p, f.Release))
+	case slices.Contains(f.Added, p):
+		return one("W172", p, 0, fmt.Sprintf("%s is SQL of the business's own outside custom/, which %s does not have; git rm %s takes it out once what it does is in custom/migrations or custom/views.", p, f.Release, p))
 	}
-	return out
+	return one("W172", p, 0, fmt.Sprintf("%s is Whisk's SQL and differs from %s; git checkout %s -- %s gives it back as the release has it.", p, f.Release, short(f.Base), p))
 }
 
 func w173(r Repo, _ Context) outcome {
@@ -89,23 +90,26 @@ func w173(r Repo, _ Context) outcome {
 	if f == nil {
 		return out
 	}
-	changes, _ := forkRecords(r)
-	for _, c := range changes {
-		same := custom.Unchanged(f.Changed, c)
-		switch {
-		case len(same) == 0:
-			continue
-		case len(same) == len(c.Touches):
-			out = out.add("W173", custom.RecordPath(c.Name), 0, fmt.Sprintf("Everything %s names is as %s has it, so the release holds the change now or it was undone.", custom.RecordPath(c.Name), f.Release))
-		default:
-			which := "which is as " + f.Release + " has it"
-			if len(same) > 1 {
-				which = "which are as " + f.Release + " has them"
-			}
-			out = out.add("W173", custom.RecordPath(c.Name), 0, fmt.Sprintf("%s names %s, %s.", custom.RecordPath(c.Name), few(same, 10), which))
-		}
+	changes := r.parsed.changes
+	return gathered(lo.Map(changes, func(c custom.Change, _ int) outcome { return keptAlready(f, c) }))
+}
+
+func keptAlready(f *Fork, c custom.Change) outcome {
+	same := custom.Unchanged(f.Changed, c)
+	switch {
+	case len(same) == 0:
+		return outcome{}
+	case len(same) == len(c.Touches):
+		return one("W173", custom.RecordPath(c.Name), 0, fmt.Sprintf("Everything %s names is as %s has it, so the release holds the change now or it was undone.", custom.RecordPath(c.Name), f.Release))
 	}
-	return out
+	return one("W173", custom.RecordPath(c.Name), 0, fmt.Sprintf("%s names %s, %s.", custom.RecordPath(c.Name), few(same, 10), asReleased(f.Release, len(same))))
+}
+
+func asReleased(release string, n int) string {
+	if n > 1 {
+		return "which are as " + release + " has them"
+	}
+	return "which is as " + release + " has it"
 }
 
 func few(paths []string, n int) string {
@@ -123,14 +127,5 @@ func short(sha string) string {
 }
 
 func sortedUnique(ps []string) []string {
-	out := append([]string(nil), ps...)
-	sort.Strings(out)
-	n := 0
-	for i, p := range out {
-		if i == 0 || p != out[n-1] {
-			out[n] = p
-			n++
-		}
-	}
-	return out[:n]
+	return over.Unique(slices.Sorted(slices.Values(ps)))
 }

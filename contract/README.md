@@ -37,6 +37,7 @@ edgetune/              the edge modules' tunables: keys, defaults and bounds, an
 wakewindow/            the edge's wake confirmation and grace spans and the node's subnet
                        quarantine, which must nest
 doctor/                the rule table as data, parsed from doctor-rules.md
+over/                  loops as pure functions over values: map, keep, fold, scan, unfold
 stub/                  a local stand-in for the platform, to run an app before any platform exists
 cmd/whisk-stub/        the stub as a command; the CLI's whisk dev embeds the package instead
 ```

@@ -11,7 +11,7 @@ import (
 )
 
 func dbCmd(s *session) *cobra.Command {
-	db := &cobra.Command{Use: "db", Short: "The app's database: SQL, the schema, a read-only tunnel, a restore point"}
+	db := dbCommand()
 	url := dbUrlCommand(func(cmd *cobra.Command, _ []string) error {
 		environment, _ := cmd.Flags().GetString("env")
 		private, _ := cmd.Flags().GetBool("private")

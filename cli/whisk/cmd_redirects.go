@@ -3,42 +3,27 @@ package whisk
 import (
 	"encoding/json"
 	"fmt"
-	"io"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 
-	"github.com/whisk-run/cli/internal/api"
-
+	"github.com/samber/lo"
 	"github.com/spf13/cobra"
+
+	"github.com/whisk-run/cli/internal/api"
 
 	"github.com/whisk-run/cli/doctor"
 	"github.com/whisk-run/cli/internal/output"
-	"github.com/whisk-run/contract/endpoints"
 	"github.com/whisk-run/contract/redirects"
 )
 
-func redirectsCmd(s *session) *cobra.Command {
-	cmd := &cobra.Command{Use: "redirects", Short: "Old addresses the edge redirects (whisk.yaml redirects and redirects_file)"}
+func redirectsCommand() *cobra.Command {
+	return &cobra.Command{Use: "redirects", Short: "Old addresses the edge redirects (whisk.yaml redirects and redirects_file)"}
+}
 
-	load := func() (doctor.RedirectSet, error) {
-		set, findings, err := doctor.LoadRedirects(s.ctx, s.env.Dir)
-		if err != nil {
-			return set, err
-		}
-		if len(findings) > 0 {
-			if !s.printer.JSON {
-				printReport(s.printer, s.env.Stdout, doctor.Report{Findings: findings})
-			}
-			e := output.New("DOCTOR_FAILED", strconv.Itoa(len(findings))+" error(s) in the redirects must be fixed before deploying.",
-				"Fix each finding (details.findings, or the list above; the fix says how).", map[string]any{"findings": findings})
-			e.Exit = output.ExitValidation
-			return set, e
-		}
-		return set, nil
-	}
-
-	check := &cobra.Command{
+func redirectsCheckCommand(run func(*cobra.Command, []string) error) *cobra.Command {
+	return &cobra.Command{
 		Use:   "check",
 		Short: "Check the redirects as the push will, and list chains",
 		Long: `Reads whisk.yaml's redirects and the file redirects_file names, and checks them together as the
@@ -46,121 +31,48 @@ push does: each line, duplicates, loops and the limit of 10,000. Exit 3 when one
 (a rule whose target another rule redirects again) is listed but does not fail: point the first
 rule straight at the final address.`,
 		Args: cobra.NoArgs,
-		RunE: func(cmd *cobra.Command, args []string) error {
-			set, err := load()
-			if err != nil {
-				return err
-			}
-			chains := set.Chains()
-			s.printer.Result(map[string]any{"ok": true, "rules": len(set.Rules), "limit": redirects.MaxRules, "chains": nonNil(chains)}, func(w io.Writer) {
-				fmt.Fprintf(w, "%d redirects, at most %d.\n", len(set.Rules), redirects.MaxRules)
-				if len(chains) > 0 {
-					printReport(s.printer, w, doctor.Report{Findings: chains, Warnings: len(chains)})
-				}
-			})
-			return nil
-		},
+		RunE: run,
 	}
+}
 
-	var method string
-	test := &cobra.Command{
+func redirectsTestCommand(run func(*cobra.Command, []string) error) *cobra.Command {
+	return &cobra.Command{
 		Use:   "test <path or URL>",
 		Short: "Show what the edge answers a request for an old address",
 		Args:  cobra.ExactArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			set, err := load()
-			if err != nil {
-				return err
-			}
-			path, query := splitTarget(args[0])
-			a, ok := redirects.Compile(set.Rules).Match(path, query, "")
-			if !ok {
-				s.printer.Result(map[string]any{"path": path, "query": query, "matched": false}, func(w io.Writer) {
-					fmt.Fprintf(w, "No redirect: the app answers %s.\n", args[0])
-				})
-				return nil
-			}
-			status := redirects.ForMethod(a.Status, strings.ToUpper(method))
-			rule := map[string]any{"from": set.Rules[a.Rule].From, "file": set.File[a.Rule], "line": set.Line[a.Rule]}
-			s.printer.Result(map[string]any{"path": path, "query": query, "matched": true, "status": status, "location": a.Location, "rule": rule}, func(w io.Writer) {
-				if status == 410 {
-					fmt.Fprintf(w, "410 Gone, by %s line %d.\n", set.File[a.Rule], set.Line[a.Rule])
-					return
-				}
-				fmt.Fprintf(w, "%d to %s, by %s line %d.\n", status, a.Location, set.File[a.Rule], set.Line[a.Rule])
-			})
-			return nil
-		},
+		RunE:  run,
 	}
-	test.Flags().StringVar(&method, "method", "GET", "the request's method: a 301 or 302 answers anything but GET and HEAD with 308 or 307")
+}
 
-	list := &cobra.Command{
+func redirectsListCommand(run func(*cobra.Command, []string) error) *cobra.Command {
+	return &cobra.Command{
 		Use:   "list",
 		Short: "List the redirects live in production, and the domains that redirect",
 		Args:  cobra.NoArgs,
-		RunE: func(cmd *cobra.Command, args []string) error {
-			client, org, app, err := s.appClient()
-			if err != nil {
-				return err
-			}
-			m, err := api.Call(s.ctx, client, endpoints.GetManifest, org, app)
-			if err != nil {
-				return wrap(err)
-			}
-			live := []redirects.Rule{}
-			if raw, err := json.Marshal(m.Content["redirects"]); err == nil {
-				_ = json.Unmarshal(raw, &live)
-			}
-			if live == nil {
-				live = []redirects.Rule{}
-			}
-			all, err := api.All(s.ctx, client, endpoints.ListDomains, org, app)
-			if err != nil {
-				return wrap(err)
-			}
-			domains := []map[string]string{}
-			for _, d := range all {
-				if d.RedirectTo != "" {
-					domains = append(domains, map[string]string{"hostname": d.Hostname, "redirect_to": d.RedirectTo})
-				}
-			}
-			s.printer.Result(map[string]any{"org": org, "app": app, "commit": m.CommitSHA, "rules": live, "domains": domains}, func(w io.Writer) {
-				fmt.Fprintf(w, "%d redirects live, from commit %s.\n", len(live), shortSHA(m.CommitSHA))
-				rows := make([][]string, len(live))
-				for i, r := range live {
-					r = r.Normal()
-					rows[i] = []string{r.From, orDash(r.To), strconv.Itoa(r.Status), r.Query}
-				}
-				if len(rows) > 0 {
-					s.printer.Table(w, []string{"FROM", "TO", "STATUS", "QUERY"}, rows)
-				}
-				for _, d := range domains {
-					fmt.Fprintf(w, "%s redirects to %s.\n", d["hostname"], d["redirect_to"])
-				}
-			})
-			return nil
-		},
+		RunE:  run,
 	}
-	cmd.AddCommand(check, test, list)
-	return cmd
 }
 
-func splitTarget(arg string) (string, string) {
-	if u, err := url.Parse(arg); err == nil && u.Scheme != "" {
-		p := u.Path
-		if p == "" {
-			p = "/"
-		}
-		return p, u.RawQuery
+func splitTarget(arg string, parsed *url.URL, parseErr error) (string, string) {
+	if parseErr == nil && parsed.Scheme != "" {
+		return lo.CoalesceOrEmpty(parsed.Path, "/"), parsed.RawQuery
 	}
 	p, q, _ := strings.Cut(arg, "?")
+	return unescapedPath(rooted(p)), q
+}
+
+func rooted(p string) string {
 	if !strings.HasPrefix(p, "/") {
-		p = "/" + p
+		return "/" + p
 	}
+	return p
+}
+
+func unescapedPath(p string) string {
 	if u, err := url.PathUnescape(p); err == nil {
-		p = u
+		return u
 	}
-	return p, q
+	return p
 }
 
 func shortSHA(sha string) string {
@@ -168,4 +80,63 @@ func shortSHA(sha string) string {
 		return sha[:7]
 	}
 	return orDash(sha)
+}
+
+func redirectsRefused(findings []doctor.Finding) *output.Error {
+	return &output.Error{
+		Code:    "DOCTOR_FAILED",
+		Message: strconv.Itoa(len(findings)) + " error(s) in the redirects must be fixed before deploying.",
+		Fix:     "Fix each finding (details.findings, or the list above; the fix says how).",
+		Docs:    output.New("DOCTOR_FAILED", "", "", nil).Docs,
+		Details: map[string]any{"findings": findings},
+		Exit:    output.ExitValidation,
+	}
+}
+
+func matchedBlocks(status int, location, file string, line int) []reportBlock {
+	if status == 410 {
+		return []reportBlock{{Text: fmt.Sprintf("410 Gone, by %s line %d.", file, line)}}
+	}
+	return []reportBlock{{Text: fmt.Sprintf("%d to %s, by %s line %d.", status, location, file, line)}}
+}
+
+func liveRules(content any) []redirects.Rule {
+	raw, err := json.Marshal(content)
+	if err != nil {
+		return []redirects.Rule{}
+	}
+	return orEmpty(decodedRules(raw))
+}
+
+func decodedRules(raw []byte) []redirects.Rule {
+	var live []redirects.Rule
+	_ = json.Unmarshal(raw, &live)
+	return live
+}
+
+func redirectingDomains(all []api.Domain) []map[string]string {
+	return lo.FilterMap(all, func(d api.Domain, _ int) (map[string]string, bool) {
+		return map[string]string{"hostname": d.Hostname, "redirect_to": d.RedirectTo}, d.RedirectTo != ""
+	})
+}
+
+func ruleTable(rows [][]string) []reportBlock {
+	if len(rows) == 0 {
+		return nil
+	}
+	return []reportBlock{{Header: []string{"FROM", "TO", "STATUS", "QUERY"}, Rows: rows}}
+}
+
+func liveRedirectBlocks(live []redirects.Rule, commit string, domains []map[string]string) []reportBlock {
+	rows := lo.Map(live, func(r redirects.Rule, _ int) []string {
+		n := r.Normal()
+		return []string{n.From, orDash(n.To), strconv.Itoa(n.Status), n.Query}
+	})
+	return slices.Concat(
+		[]reportBlock{{Text: fmt.Sprintf("%d redirects live, from commit %s.", len(live), shortSHA(commit))}},
+		ruleTable(rows),
+		lo.Map(domains, func(d map[string]string, _ int) reportBlock {
+			return reportBlock{Text: fmt.Sprintf("%s redirects to %s.", d["hostname"], d["redirect_to"])}
+		}),
+	)
 }

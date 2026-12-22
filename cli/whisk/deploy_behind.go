@@ -7,6 +7,8 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/samber/lo"
+
 	"github.com/whisk-run/cli/internal/output"
 )
 
@@ -24,48 +26,46 @@ type behind struct {
 const neverForce = " Never force-push: it deletes the other person's work."
 
 func pushBehind(b behind) *output.Error {
+	msg, fix := pushBehindWords(b)
+	details := lo.Assign(
+		map[string]any{"branch": b.Branch, "reason": b.Reason, "behind": b.Behind, "ahead": b.Ahead},
+		entry("remote_commit", b.Remote != "", b.Remote),
+		entry("conflicts", len(b.Conflicts) > 0, b.Conflicts),
+		entry("git", len(b.Git) > 0, b.Git),
+	)
+	return output.New("PUSH_BEHIND", msg, fix+neverForce, details)
+}
+
+func behindLead(b behind) string {
 	msg := fmt.Sprintf("Someone else pushed to %s on Whisk since this copy last pulled", b.Branch)
-	if b.Remote != "" {
-		msg += fmt.Sprintf(": it is at %s, with %d commit(s) this copy does not have", short(b.Remote), b.Behind)
+	if b.Remote == "" {
+		return msg + "."
 	}
-	msg += "."
+	return msg + fmt.Sprintf(": it is at %s, with %d commit(s) this copy does not have.", short(b.Remote), b.Behind)
+}
+
+func pushBehindWords(b behind) (string, string) {
+	msg := behindLead(b)
 	tracking := "whisk/" + b.Branch
-	var fix string
 	switch b.Reason {
 	case "conflict":
 		files := listPreview(b.Conflicts, 5)
-		msg += fmt.Sprintf(" Rebasing this copy's %d commit(s) onto them conflicts in %s, so nothing here was changed.", b.Ahead, files)
-		fix = fmt.Sprintf("Run git rebase %s, resolve the conflicts in %s so both changes still do what they were meant to, git add them and run git rebase --continue, run the tests, then run whisk deploy again.", tracking, files)
+		return msg + fmt.Sprintf(" Rebasing this copy's %d commit(s) onto them conflicts in %s, so nothing here was changed.", b.Ahead, files),
+			fmt.Sprintf("Run git rebase %s, resolve the conflicts in %s so both changes still do what they were meant to, git add them and run git rebase --continue, run the tests, then run whisk deploy again.", tracking, files)
 	case "shared":
-		msg += " This copy's commits are already on another remote, so whisk deploy did not rebase them."
-		fix = fmt.Sprintf("Run git merge %s, resolve any conflicts so both changes still do what they were meant to, run the tests, then run whisk deploy again.", tracking)
+		return msg + " This copy's commits are already on another remote, so whisk deploy did not rebase them.",
+			fmt.Sprintf("Run git merge %s, resolve any conflicts so both changes still do what they were meant to, run the tests, then run whisk deploy again.", tracking)
 	case "not_checked_out":
-		want := b.Src
-		if want == "HEAD" {
-			want = "main"
-		}
-		msg += fmt.Sprintf(" whisk deploy brings only the checked-out branch up to date, and %s is not checked out.", want)
-		fix = fmt.Sprintf("Run git switch %s, then whisk deploy again; it brings the branch up to date itself.", want)
+		want := lo.Ternary(b.Src == "HEAD", "main", b.Src)
+		return msg + fmt.Sprintf(" whisk deploy brings only the checked-out branch up to date, and %s is not checked out.", want),
+			fmt.Sprintf("Run git switch %s, then whisk deploy again; it brings the branch up to date itself.", want)
 	case "raced":
-		msg += " It moved again while whisk deploy was catching up."
-		fix = "Run whisk deploy again; it brings this copy up to date itself."
+		return msg + " It moved again while whisk deploy was catching up.", "Run whisk deploy again; it brings this copy up to date itself."
 	case "fetch_failed":
-		fix = fmt.Sprintf("Run git pull --rebase whisk %s, resolve any conflicts so both changes still do what they were meant to, run the tests, then run whisk deploy again.", b.Branch)
-	default:
-		msg += " Rebasing onto them stopped before it finished, so nothing here was changed."
-		fix = fmt.Sprintf("Run git rebase %s and follow what git says, run the tests, then run whisk deploy again.", tracking)
+		return msg, fmt.Sprintf("Run git pull --rebase whisk %s, resolve any conflicts so both changes still do what they were meant to, run the tests, then run whisk deploy again.", b.Branch)
 	}
-	details := map[string]any{"branch": b.Branch, "reason": b.Reason, "behind": b.Behind, "ahead": b.Ahead}
-	if b.Remote != "" {
-		details["remote_commit"] = b.Remote
-	}
-	if len(b.Conflicts) > 0 {
-		details["conflicts"] = b.Conflicts
-	}
-	if len(b.Git) > 0 {
-		details["git"] = b.Git
-	}
-	return output.New("PUSH_BEHIND", msg, fix+neverForce, details)
+	return msg + " Rebasing onto them stopped before it finished, so nothing here was changed.",
+		fmt.Sprintf("Run git rebase %s and follow what git says, run the tests, then run whisk deploy again.", tracking)
 }
 
 func isBehind(err error) *output.Error {
@@ -122,14 +122,8 @@ func withGit(b behind, git []string) behind {
 
 func withCounts(b behind, remoteOK bool, remote, counts string) behind {
 	l, r, ok := parseLeftRight(counts)
-	out := behind{Branch: b.Branch, Src: b.Src, Reason: b.Reason, Conflicts: b.Conflicts, Git: b.Git}
-	if remoteOK {
-		out.Remote = remote
-	}
-	if ok {
-		out.Behind, out.Ahead = l, r
-	}
-	return out
+	return behind{Branch: b.Branch, Src: b.Src, Reason: b.Reason, Conflicts: b.Conflicts, Git: b.Git,
+		Remote: lo.Ternary(remoteOK, remote, ""), Behind: lo.Ternary(ok, l, 0), Ahead: lo.Ternary(ok, r, 0)}
 }
 
 func unsharedCount(out string, ok bool) (int, bool) {

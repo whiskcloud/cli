@@ -31,7 +31,7 @@ func auditOptionsOf(flags *pflag.FlagSet) auditOptions {
 }
 
 func (s *session) audit(o auditOptions) error {
-	since, sinceErr := parseSince(o.Since, time.Now())
+	since, sinceErr := parseSince(localZone(), o.Since, time.Now())
 	q, refused := auditQueryOf(o, since, sinceErr)
 	if refused != nil {
 		return refused

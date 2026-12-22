@@ -4,10 +4,14 @@ import (
 	"fmt"
 	"path"
 	"regexp"
+	"slices"
 	"strings"
+
+	"github.com/samber/lo"
 
 	"github.com/whisk-run/cli/internal/stack"
 	"github.com/whisk-run/contract/manifest"
+	"github.com/whisk-run/contract/over"
 )
 
 var (
@@ -22,40 +26,25 @@ func tableName(ref string) string {
 }
 
 func migrationSources(r Repo) []File {
-	out := r.Code(stack.PY)
-	for _, f := range r.Files {
-		if f.Content != nil && strings.EqualFold(path.Ext(f.Path), ".sql") && !stack.IsTest(f.Path) && !stack.IsVendored(f.Path) {
-			out = append(out, f)
-		}
-	}
-	return out
+	return slices.Concat(r.Code(stack.PY), over.Keep(r.Files, func(f File) bool {
+		return f.Content != nil && strings.EqualFold(path.Ext(f.Path), ".sql") && !stack.IsTest(f.Path) && !stack.IsVendored(f.Path)
+	}))
 }
 
 func unprotectedTables(files []File) []hit {
-	forced := map[string]bool{}
-	for _, h := range matchesAll(files, []*regexp.Regexp{reForceRLS}, 1) {
-		forced[tableName(h.Name)] = true
-	}
-	seen := map[string]bool{}
-	var out []hit
-	for _, h := range matchesAll(files, []*regexp.Regexp{reCreateTable, reAlembicTable}, 1) {
-		name := tableName(h.Name)
-		if forced[name] || seen[name] {
-			continue
-		}
-		seen[name] = true
-		out = append(out, hit{Name: name, File: h.File, Line: h.Line})
-	}
-	return out
+	forced := over.Set(lo.Map(matchesAll(files, []*regexp.Regexp{reForceRLS}, 1), func(h hit, _ int) string { return tableName(h.Name) }))
+	created := lo.Map(matchesAll(files, []*regexp.Regexp{reCreateTable, reAlembicTable}, 1), func(h hit, _ int) hit {
+		return hit{Name: tableName(h.Name), File: h.File, Line: h.Line}
+	})
+	open := over.Keep(created, func(h hit) bool { return !forced[h.Name] })
+	return slices.Concat(lo.UniqBy(open, func(h hit) string { return h.Name }))
 }
 
 func w095(r Repo, _ Context) outcome {
 	if r.Manifest.CustomerIdentity != manifest.CustomerIdentityApp && r.Manifest.CustomerIdentity != manifest.CustomerIdentityOrg {
 		return outcome{}
 	}
-	var out outcome
-	for _, h := range unprotectedTables(migrationSources(r)) {
-		out = out.add("W095", h.File, h.Line, fmt.Sprintf("Table %s is created in %s without row-level security, so a query that forgets its filter can show one customer another's rows.", h.Name, h.File))
-	}
-	return out
+	return gathered(lo.Map(unprotectedTables(migrationSources(r)), func(h hit, _ int) outcome {
+		return one("W095", h.File, h.Line, fmt.Sprintf("Table %s is created in %s without row-level security, so a query that forgets its filter can show one customer another's rows.", h.Name, h.File))
+	}))
 }

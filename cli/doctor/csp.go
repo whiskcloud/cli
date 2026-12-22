@@ -2,14 +2,18 @@ package doctor
 
 import (
 	"bytes"
+	"cmp"
 	"fmt"
+	"maps"
 	"path"
 	"regexp"
 	"slices"
-	"sort"
 	"strings"
 
+	"github.com/samber/lo"
+
 	"github.com/whisk-run/cli/internal/stack"
+	"github.com/whisk-run/contract/over"
 )
 
 type tracker struct {
@@ -66,29 +70,17 @@ var cspFallback = map[string][]string{
 type policy map[string][]string
 
 func parsePolicy(text string) policy {
-	p := policy{}
-	for _, part := range strings.Split(text, ";") {
-		f := strings.Fields(part)
-		if len(f) == 0 {
-			continue
-		}
-		name := strings.ToLower(f[0])
-		if _, seen := p[name]; !seen {
-			p[name] = f[1:]
-		}
-	}
-	return p
+	parts := strings.Split(text, ";")
+	backwards := over.MapAt(parts, func(i int, _ string) []string { return strings.Fields(parts[len(parts)-1-i]) })
+	return over.Table(over.Keep(backwards, func(f []string) bool { return len(f) > 0 }), func(f []string) (string, []string) {
+		return strings.ToLower(f[0]), f[1:]
+	})
 }
 
 func (p policy) allows(d, scheme, host string) bool {
 	for _, name := range cspFallback[d] {
 		if sources, ok := p[name]; ok {
-			for _, s := range sources {
-				if sourceAllows(s, scheme, host) {
-					return true
-				}
-			}
-			return false
+			return slices.ContainsFunc(sources, func(s string) bool { return sourceAllows(s, scheme, host) })
 		}
 	}
 	return true
@@ -96,68 +88,77 @@ func (p policy) allows(d, scheme, host string) bool {
 
 func sourceAllows(src, scheme, host string) bool {
 	s := strings.ToLower(strings.TrimSpace(src))
-	schemeOK := func(want string) bool {
-		switch want {
-		case scheme:
-			return true
-		case "http":
-			return scheme == "https"
-		case "https":
-			return scheme == "wss"
-		case "ws":
-			return scheme == "wss"
-		}
-		return false
-	}
 	switch {
 	case s == "" || strings.HasPrefix(s, "'"):
 		return false
 	case s == "*":
 		return scheme == "https" || scheme == "http" || scheme == "wss" || scheme == "ws"
 	case strings.HasSuffix(s, ":") && !strings.Contains(s, "/"):
-		return schemeOK(strings.TrimSuffix(s, ":"))
+		return schemeAllows(strings.TrimSuffix(s, ":"), scheme)
 	}
+	address, ok := pastScheme(s, scheme)
+	return ok && hostMatches(address, host)
+}
+
+func schemeAllows(want, scheme string) bool {
+	switch want {
+	case scheme:
+		return true
+	case "http":
+		return scheme == "https"
+	case "https", "ws":
+		return scheme == "wss"
+	}
+	return false
+}
+
+func pastScheme(s, scheme string) (string, bool) {
 	if i := strings.Index(s, "://"); i >= 0 {
-		if !schemeOK(s[:i]) {
-			return false
-		}
-		s = s[i+3:]
-	} else if scheme != "https" && scheme != "wss" {
-		return false
+		return s[i+3:], schemeAllows(s[:i], scheme)
 	}
-	if i := strings.IndexAny(s, "/"); i >= 0 {
-		s = s[:i]
-	}
-	if i := strings.LastIndex(s, ":"); i >= 0 {
-		s = s[:i]
-	}
-	if rest, ok := strings.CutPrefix(s, "*."); ok {
+	return s, scheme == "https" || scheme == "wss"
+}
+
+func hostMatches(address, host string) bool {
+	authority, _, _ := strings.Cut(address, "/")
+	named := beforePort(authority)
+	if rest, ok := strings.CutPrefix(named, "*."); ok {
 		return strings.HasSuffix(host, "."+rest)
 	}
-	return s == host
+	return named == host
+}
+
+func beforePort(authority string) string {
+	if i := strings.LastIndex(authority, ":"); i >= 0 {
+		return authority[:i]
+	}
+	return authority
 }
 
 var cspText = regexp.MustCompile("[\"'`]([^\"'`]*(?:default-src|script-src|connect-src|img-src)[^\"'`]*)[\"'`]")
 
 func policyIn(content []byte) (string, int) {
-	if !bytes.Contains(bytes.ToLower(content), []byte("content-security-policy")) {
-		return "", 0
-	}
 	lower := bytes.ToLower(content)
-	if bytes.Count(lower, []byte("content-security-policy-report-only")) == bytes.Count(lower, []byte("content-security-policy")) {
+	enforced := bytes.Count(lower, []byte("content-security-policy"))
+	if enforced == 0 || bytes.Count(lower, []byte("content-security-policy-report-only")) == enforced {
 		return "", 0
 	}
-	var parts []string
-	first := 0
-	for i, line := range bytes.Split(content, []byte("\n")) {
-		for _, m := range cspText.FindAllSubmatch(line, -1) {
-			parts = append(parts, string(m[1]))
-			if first == 0 {
-				first = i + 1
-			}
-		}
+	found := slices.Concat(lo.Map(bytes.Split(content, []byte("\n")), func(line []byte, i int) []policyPart { return policyParts(line, i+1) })...)
+	if len(found) == 0 {
+		return "", 0
 	}
-	return strings.Join(parts, ";"), first
+	return strings.Join(lo.Map(found, func(p policyPart, _ int) string { return p.text }), ";"), found[0].line
+}
+
+type policyPart struct {
+	text string
+	line int
+}
+
+func policyParts(line []byte, number int) []policyPart {
+	return lo.Map(cspText.FindAllSubmatch(line, -1), func(m [][]byte, _ int) policyPart {
+		return policyPart{text: string(m[1]), line: number}
+	})
 }
 
 var cspFiles = map[string]bool{
@@ -166,60 +167,35 @@ var cspFiles = map[string]bool{
 }
 
 func blocked(p policy, used []tracker) []string {
-	var out []string
-	for _, t := range used {
-		add := map[string][]string{}
-		var order []string
-		for _, n := range t.Needs {
-			scheme := n.Scheme
-			if scheme == "" {
-				scheme = "https"
-			}
-			if p.allows(n.Directive, scheme, n.Host) {
-				continue
-			}
-			if _, ok := add[n.Directive]; !ok {
-				order = append(order, n.Directive)
-			}
-			if !slices.Contains(add[n.Directive], n.Source) {
-				add[n.Directive] = append(add[n.Directive], n.Source)
-			}
-		}
-		if len(order) == 0 {
-			continue
-		}
-		var parts []string
-		for _, d := range order {
-			parts = append(parts, strings.Join(add[d], " ")+" to "+d)
-		}
-		out = append(out, t.Name+" needs "+strings.Join(parts, ", "))
+	return slices.Concat(lo.Map(used, func(t tracker, _ int) []string { return blockedFor(p, t) })...)
+}
+
+func blockedFor(p policy, t tracker) []string {
+	lacking := over.Keep(t.Needs, func(n cspNeed) bool { return !p.allows(n.Directive, cmp.Or(n.Scheme, "https"), n.Host) })
+	if len(lacking) == 0 {
+		return nil
 	}
-	return out
+	order := lo.Uniq(lo.Map(lacking, func(n cspNeed, _ int) string { return n.Directive }))
+	parts := lo.Map(order, func(d string, _ int) string { return strings.Join(sourcesFor(lacking, d), " ") + " to " + d })
+	return []string{t.Name + " needs " + strings.Join(parts, ", ")}
+}
+
+func sourcesFor(needs []cspNeed, directive string) []string {
+	return lo.Uniq(lo.FilterMap(needs, func(n cspNeed, _ int) (string, bool) { return n.Source, n.Directive == directive }))
 }
 
 func trackersIn(files []File) []tracker {
-	var used []tracker
-	for _, t := range trackers {
-		for _, f := range files {
-			if f.Content == nil || !cspFiles[strings.ToLower(path.Ext(f.Path))] || stack.IsVendored(f.Path) || stack.IsTest(f.Path) {
-				continue
-			}
-			if containsAny(f.Content, t.Signs) {
-				used = append(used, t)
-				break
-			}
-		}
-	}
-	return used
+	return over.Keep(trackers, func(t tracker) bool {
+		return slices.ContainsFunc(files, func(f File) bool { return mayLoad(f) && containsAny(f.Content, t.Signs) })
+	})
+}
+
+func mayLoad(f File) bool {
+	return f.Content != nil && cspFiles[strings.ToLower(path.Ext(f.Path))] && !stack.IsVendored(f.Path) && !stack.IsTest(f.Path)
 }
 
 func containsAny(b []byte, signs []string) bool {
-	for _, s := range signs {
-		if bytes.Contains(b, []byte(s)) {
-			return true
-		}
-	}
-	return false
+	return slices.ContainsFunc(signs, func(s string) bool { return bytes.Contains(b, []byte(s)) })
 }
 
 func w178(r Repo, _ Context) outcome {
@@ -227,31 +203,30 @@ func w178(r Repo, _ Context) outcome {
 	if len(used) == 0 {
 		return outcome{}
 	}
-	var out outcome
-	report := func(file string, line int, text string) {
-		if lacks := blocked(parsePolicy(text), used); len(lacks) > 0 {
-			out = out.add("W178", file, line, fmt.Sprintf("The Content-Security-Policy in %s blocks the app's analytics, which then records no visits: %s.", file, strings.Join(lacks, "; ")))
+	served := lo.Map(over.Keep(r.Files, mayLoad), func(f File, _ int) outcome {
+		text, line := policyIn(f.Content)
+		if text == "" {
+			return outcome{}
 		}
+		return blocksAnalytics(f.Path, line, text, used)
+	})
+	return gathered(slices.Concat(manifestPolicies(r, used), served))
+}
+
+func manifestPolicies(r Repo, used []tracker) []outcome {
+	if !r.HasManifest {
+		return nil
 	}
-	if r.HasManifest {
-		keys := make([]string, 0, len(r.Manifest.Routes.Headers))
-		for k := range r.Manifest.Routes.Headers {
-			keys = append(keys, k)
-		}
-		sort.Strings(keys)
-		for _, k := range keys {
-			if strings.EqualFold(k, "Content-Security-Policy") {
-				report(manifestFile, yamlLine(r.ManifestNode, "/routes/headers"), r.Manifest.Routes.Headers[k])
-			}
-		}
+	named := over.Keep(slices.Sorted(maps.Keys(r.Manifest.Routes.Headers)), func(k string) bool { return strings.EqualFold(k, "Content-Security-Policy") })
+	return lo.Map(named, func(k string, _ int) outcome {
+		return blocksAnalytics(manifestFile, yamlLine(r.ManifestNode, "/routes/headers"), r.Manifest.Routes.Headers[k], used)
+	})
+}
+
+func blocksAnalytics(file string, line int, text string, used []tracker) outcome {
+	lacks := blocked(parsePolicy(text), used)
+	if len(lacks) == 0 {
+		return outcome{}
 	}
-	for _, f := range r.Files {
-		if f.Content == nil || !cspFiles[strings.ToLower(path.Ext(f.Path))] || stack.IsVendored(f.Path) || stack.IsTest(f.Path) {
-			continue
-		}
-		if text, line := policyIn(f.Content); text != "" {
-			report(f.Path, line, text)
-		}
-	}
-	return out
+	return one("W178", file, line, fmt.Sprintf("The Content-Security-Policy in %s blocks the app's analytics, which then records no visits: %s.", file, strings.Join(lacks, "; ")))
 }

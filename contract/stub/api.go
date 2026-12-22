@@ -1,10 +1,8 @@
 package stub
 
 import (
-	"bytes"
 	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
 	"net/http/httputil"
 	"strings"
@@ -47,31 +45,7 @@ type enqueueRequest struct {
 	DedupeKey string          `json:"dedupe_key,omitempty"`
 }
 
-func (a *api) flagsOn(w http.ResponseWriter, r *http.Request) {
-	if !a.bearerOK(r) {
-		writeError(w, r, 401, authRequired("The flags endpoint needs the service token.", "Send Authorization: Bearer $WHISK_SERVICE_TOKEN."))
-		return
-	}
-	writeJSON(w, 200, map[string]any{"flags": a.stub.flags})
-}
-
 const eventTimeout = 30 * time.Second
-
-func (a *api) proxyInngest(w http.ResponseWriter, r *http.Request) {
-	if a.inngest == nil {
-		writeError(w, r, 404, werrors.New("NOT_FOUND", fmt.Sprintf("The stub does not serve %s %s and no workflow engine is configured.", r.Method, r.URL.Path), "See GET /v1/stub for the endpoints this stub serves. Start without --no-inngest to serve the workflow API here.", nil))
-		return
-	}
-	if r.Method == http.MethodPost && strings.HasPrefix(r.URL.Path, "/e/") {
-		body, err := io.ReadAll(io.LimitReader(r.Body, 8<<20))
-		if err == nil {
-			a.stub.observeEvents(body)
-			r.Body = io.NopCloser(bytes.NewReader(body))
-			r.ContentLength = int64(len(body))
-		}
-	}
-	a.inngest.ServeHTTP(w, r)
-}
 
 const (
 	approvalRequested = "whisk/approval.requested"
@@ -80,4 +54,12 @@ const (
 
 func authRequired(message, fix string) werrors.Body {
 	return werrors.New("AUTH_REQUIRED", message, fix, nil)
+}
+
+func noEngineRouteBody(method, path string) werrors.Body {
+	return werrors.New("NOT_FOUND", fmt.Sprintf("The stub does not serve %s %s and no workflow engine is configured.", method, path), "See GET /v1/stub for the endpoints this stub serves. Start without --no-inngest to serve the workflow API here.", nil)
+}
+
+func sendsEvents(method, path string) bool {
+	return method == http.MethodPost && strings.HasPrefix(path, "/e/")
 }

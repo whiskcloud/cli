@@ -2,16 +2,48 @@ package whisk
 
 import (
 	"fmt"
-	"io"
+	"slices"
 	"strings"
+	"time"
+
+	"github.com/samber/lo"
 
 	"github.com/spf13/cobra"
 
 	"github.com/whisk-run/cli/internal/api"
 	"github.com/whisk-run/cli/internal/output"
-	"github.com/whisk-run/contract/apitypes"
-	"github.com/whisk-run/contract/endpoints"
 )
+
+func customersCommand() *cobra.Command {
+	return &cobra.Command{Use: "customers", Short: "Customers of an app that declares customer_identity"}
+}
+
+func customersListCommand(run func(*cobra.Command, []string) error) *cobra.Command {
+	return &cobra.Command{
+		Use:   "list",
+		Short: "List the app's customers and whether strangers may register",
+		Args:  cobra.NoArgs,
+		RunE:  run,
+	}
+}
+
+func customersInviteCommand(run func(*cobra.Command, []string) error) *cobra.Command {
+	return &cobra.Command{
+		Use:   "invite <email> [--name n] [--email]",
+		Short: "Invite a customer; prints the invite_url, and with --email Whisk emails it to them",
+		Args:  cobra.ExactArgs(1),
+		RunE:  run,
+	}
+}
+
+func customersRemoveCommand(run func(*cobra.Command, []string) error) *cobra.Command {
+	return &cobra.Command{
+		Use:   "remove <email>",
+		Short: "Remove a customer and their access to the app",
+		Args:  cobra.ExactArgs(1),
+		RunE:  run,
+	}
+}
 
 func findCustomer(list []api.Customer, email string) (api.Customer, bool) {
 	for _, c := range list {
@@ -22,142 +54,46 @@ func findCustomer(list []api.Customer, email string) (api.Customer, bool) {
 	return api.Customer{}, false
 }
 
-func customersCmd(s *session) *cobra.Command {
-	customers := &cobra.Command{Use: "customers", Short: "Customers of an app that declares customer_identity"}
-
-	list := &cobra.Command{
-		Use:   "list",
-		Short: "List the app's customers and whether strangers may register",
-		Args:  cobra.NoArgs,
-		RunE: func(cmd *cobra.Command, args []string) error {
-			client, org, app, err := s.appClient()
-			if err != nil {
-				return err
-			}
-			pool, err := client.ListCustomers(s.ctx, org, app)
-			if err != nil {
-				return wrap(err)
-			}
-			s.printer.Result(map[string]any{"org": org, "app": app, "customers": pool.Items, "signup": pool.Signup}, func(w io.Writer) {
-				if len(pool.Items) == 0 {
-					fmt.Fprintln(w, "No customers yet. Invite one with whisk customers invite <email>.")
-				} else {
-					rows := make([][]string, len(pool.Items))
-					for i, c := range pool.Items {
-						rows[i] = []string{c.Email, orDash(c.Name), string(c.Status), at(c.LastSeenAt)}
-					}
-					s.printer.Table(w, []string{"EMAIL", "NAME", "STATUS", "LAST SEEN"}, rows)
-				}
-				if pool.Signup {
-					fmt.Fprintln(w, "Strangers may register themselves; switch that off in the dashboard.")
-				} else {
-					fmt.Fprintln(w, "Invitation only; the dashboard switch opens self-registration.")
-				}
-			})
-			return nil
-		},
-	}
-
-	var name string
-	var sendEmail bool
-	invite := &cobra.Command{
-		Use:   "invite <email> [--name n] [--email]",
-		Short: "Invite a customer; prints the invite_url, and with --email Whisk emails it to them",
-		Args:  cobra.ExactArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			client, org, app, err := s.appClient()
-			if err != nil {
-				return err
-			}
-			c, err := api.Send(s.ctx, client, endpoints.InviteCustomer, apitypes.InviteCustomerRequest{Email: strings.TrimSpace(args[0]), Name: name}, org, app)
-			if err != nil {
-				return wrap(err)
-			}
-			if sendEmail {
-				if _, err := api.Call(s.ctx, client, endpoints.EmailCustomerInvite, org, app, c.ID); err != nil {
-					return wrap(err)
-				}
-			}
-			s.printer.Result(map[string]any{"org": org, "app": app, "customer": c, "invite_url": c.InviteURL, "emailed": sendEmail}, func(w io.Writer) {
-				fmt.Fprintf(w, "Invited %s (%s).\n", c.Email, c.Status)
-				switch {
-				case sendEmail:
-					fmt.Fprintf(w, "Emailed them the invitation: %s\n", c.InviteURL)
-				case c.InviteURL != "":
-					fmt.Fprintf(w, "Send them this link: %s\n", c.InviteURL)
-				}
-			})
-			return nil
-		},
-	}
-	invite.Flags().StringVar(&name, "name", "", "the person's name")
-	invite.Flags().BoolVar(&sendEmail, "email", false, "Whisk emails them the invitation (once a day at most)")
-
-	status := func(use, short, status, verb string) *cobra.Command {
-		return &cobra.Command{
-			Use:   use + " <email>",
-			Short: short,
-			Args:  cobra.ExactArgs(1),
-			RunE: func(cmd *cobra.Command, args []string) error {
-				org, app, client, c, err := s.customerByEmail(args[0])
-				if err != nil {
-					return err
-				}
-				c, err = api.Send(s.ctx, client, endpoints.PatchCustomer, apitypes.PatchCustomerRequest{Status: status}, org, app, c.ID)
-				if err != nil {
-					return wrap(err)
-				}
-				s.printer.Result(map[string]any{"org": org, "app": app, "customer": c}, func(w io.Writer) {
-					fmt.Fprintf(w, "%s %s (%s). It takes effect on their next request.\n", verb, c.Email, c.Status)
-				})
-				return nil
-			},
-		}
-	}
-
-	remove := &cobra.Command{
-		Use:   "remove <email>",
-		Short: "Remove a customer and their access to the app",
-		Args:  cobra.ExactArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			org, app, client, c, err := s.customerByEmail(args[0])
-			if err != nil {
-				return err
-			}
-			if err := api.Exec(s.ctx, client, endpoints.DeleteCustomer, org, app, c.ID); err != nil {
-				return wrap(err)
-			}
-			s.printer.Result(map[string]any{"org": org, "app": app, "email": c.Email, "removed": true}, func(w io.Writer) {
-				fmt.Fprintf(w, "Removed %s from %s.\n", c.Email, app)
-			})
-			return nil
-		},
-	}
-
-	customers.AddCommand(list, invite,
-		status("block", "Block a customer; they are signed out on their next request", "blocked", "Blocked"),
-		status("unblock", "Let a blocked customer in again", "active", "Unblocked"),
-		remove)
-	return customers
+func customerBlocks(items []api.Customer, signup bool, loc *time.Location) []reportBlock {
+	return slices.Concat(customerList(items, loc), []reportBlock{{Text: signupLine(signup)}})
 }
 
-func (s *session) customerByEmail(email string) (org, app string, client *api.Client, c api.Customer, err error) {
-	org, app, err = s.target()
-	if err != nil {
-		return
+func customerList(items []api.Customer, loc *time.Location) []reportBlock {
+	if len(items) == 0 {
+		return []reportBlock{{Text: "No customers yet. Invite one with whisk customers invite <email>."}}
 	}
-	client, _, err = s.client()
-	if err != nil {
-		return
+	return []reportBlock{{Header: []string{"EMAIL", "NAME", "STATUS", "LAST SEEN"}, Rows: lo.Map(items, func(c api.Customer, _ int) []string {
+		return []string{c.Email, orDash(c.Name), string(c.Status), atIn(loc, c.LastSeenAt)}
+	})}}
+}
+
+func signupLine(signup bool) string {
+	if signup {
+		return "Strangers may register themselves; switch that off in the dashboard."
 	}
-	pool, err := client.ListCustomers(s.ctx, org, app)
-	if err != nil {
-		err = wrap(err)
-		return
+	return "Invitation only; the dashboard switch opens self-registration."
+}
+
+func customerInvitedBlocks(c api.Customer, emailed bool) []reportBlock {
+	invited := reportBlock{Text: fmt.Sprintf("Invited %s (%s).", c.Email, c.Status)}
+	switch {
+	case emailed:
+		return []reportBlock{invited, {Text: "Emailed them the invitation: " + c.InviteURL}}
+	case c.InviteURL != "":
+		return []reportBlock{invited, {Text: "Send them this link: " + c.InviteURL}}
 	}
-	c, ok := findCustomer(pool.Items, email)
-	if !ok {
-		err = output.New("NOT_FOUND", fmt.Sprintf("%s is not a customer of %s.", email, app), "whisk customers list shows who is.", map[string]any{"email": email, "app": app})
+	return []reportBlock{invited}
+}
+
+func notACustomer(email, app string) error {
+	return output.New("NOT_FOUND", fmt.Sprintf("%s is not a customer of %s.", email, app), "whisk customers list shows who is.", map[string]any{"email": email, "app": app})
+}
+
+func customerStatusCommand(use, short string, run func(*cobra.Command, []string) error) *cobra.Command {
+	return &cobra.Command{
+		Use:   use + " <email>",
+		Short: short,
+		Args:  cobra.ExactArgs(1),
+		RunE:  run,
 	}
-	return
 }

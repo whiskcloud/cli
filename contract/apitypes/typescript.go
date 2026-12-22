@@ -1,47 +1,28 @@
 package apitypes
 
 import (
-	"encoding/json"
+	"cmp"
 	"fmt"
-	"maps"
 	"reflect"
 	"slices"
 	"strings"
 	"sync"
-	"time"
 
 	"github.com/whisk-run/contract/connect"
 	werrors "github.com/whisk-run/contract/errors"
 	"github.com/whisk-run/contract/graph"
+	"github.com/whisk-run/contract/over"
 	"github.com/whisk-run/contract/status"
 )
-
-func TypeScript() (string, error) { return render(wireTypes(), enumSets(), "") }
 
 type Enum struct {
 	typ reflect.Type
 	set enumSet
 }
 
-func EnumOf[T ~string](name, list string, values ...T) Enum {
-	t, e := enumOf(name, list, values...)
-	return Enum{typ: t, set: e}
-}
-
 func (e Enum) Type() reflect.Type { return e.typ }
 
-func (e Enum) Values() []string { return append([]string(nil), e.set.values...) }
-
-func TypeScriptWith(regen string, types []any, extra []Enum) (string, error) {
-	all := enumSets()
-	for _, e := range extra {
-		if _, dup := all[e.typ]; dup {
-			return "", fmt.Errorf("%s is listed twice", e.typ)
-		}
-		all[e.typ] = e.set
-	}
-	return render(append(wireTypes(), types...), all, regen)
-}
+func (e Enum) Values() []string { return slices.Concat(e.set.values) }
 
 type typeParam struct{}
 
@@ -53,14 +34,6 @@ type generic struct {
 type enumSet struct {
 	name, list string
 	values     []string
-}
-
-func enumOf[T ~string](name, list string, values ...T) (reflect.Type, enumSet) {
-	out := make([]string, len(values))
-	for i, v := range values {
-		out[i] = string(v)
-	}
-	return reflect.TypeFor[T](), enumSet{name: name, list: list, values: out}
 }
 
 var baseEnums = func() map[reflect.Type]enumSet {
@@ -203,110 +176,148 @@ type named struct {
 	sample any
 }
 
-func render(types []any, enums map[reflect.Type]enumSet, regen string) (string, error) {
-	r := renderer{enums: enums, names: map[reflect.Type]string{}}
-	for _, t := range types {
-		switch v := t.(type) {
-		case generic:
-			r.names[reflect.TypeOf(v.sample)] = v.name
-		case named:
-			r.names[reflect.TypeOf(v.sample)] = v.name
-		default:
-			r.names[reflect.TypeOf(v)] = reflect.TypeOf(v).Name()
-		}
+type declaration struct {
+	name   string
+	param  string
+	sample any
+}
+
+func declared(t any) declaration {
+	switch v := t.(type) {
+	case generic:
+		return declaration{name: v.name, param: v.param, sample: v.sample}
+	case named:
+		return declaration{name: v.name, sample: v.sample}
 	}
-	var b strings.Builder
-	b.WriteString(headerFor(regen))
-	used := r.enumsUsed(types)
-	for _, e := range used {
-		quoted := make([]string, len(e.values))
-		for i, v := range e.values {
-			quoted[i] = fmt.Sprintf("%q", v)
-		}
-		fmt.Fprintf(&b, "\nexport const %s = [%s] as const;\nexport type %s = (typeof %s)[number];\n",
-			e.list, strings.Join(quoted, ", "), e.name, e.list)
-		if e.name == "DeployStatus" {
-			b.WriteString(deploySets())
-		}
+	return declaration{sample: t}
+}
+
+type shape struct {
+	kind    reflect.Kind
+	keyKind reflect.Kind
+	name    string
+	pkg     string
+	text    string
+	length  int
+	elem    int
+	members []member
+	instant bool
+	raw     bool
+	param   bool
+	isEnum  bool
+	enum    enumSet
+	aliased bool
+	alias   string
+}
+
+type member struct {
+	name      string
+	exported  bool
+	anonymous bool
+	json      string
+	of        int
+}
+
+type written struct {
+	label string
+	param string
+	at    int
+}
+
+type describer struct {
+	names  map[reflect.Type]string
+	enums  map[reflect.Type]enumSet
+	shapes []shape
+	seen   map[reflect.Type]int
+}
+
+func labelled(name, param string) string {
+	if param == "" {
+		return name
 	}
-	for _, t := range types {
-		var name, param string
-		var rt reflect.Type
-		switch v := t.(type) {
-		case generic:
-			name, param, rt = v.name+"<"+v.param+">", v.param, reflect.TypeOf(v.sample)
-		case named:
-			name, rt = v.name, reflect.TypeOf(v.sample)
-		default:
-			rt = reflect.TypeOf(v)
-			name = rt.Name()
-		}
-		body, err := r.object(rt, param)
-		if err != nil {
-			return "", fmt.Errorf("%s: %w", name, err)
-		}
-		fmt.Fprintf(&b, "\nexport type %s = %s;\n", name, body)
+	return name + "<" + param + ">"
+}
+
+func typescript(shapes []shape, decls []written, regen string) (string, error) {
+	r := renderer{shapes: shapes}
+	enums := over.Map(r.enumsUsed(decls), enumText)
+	bodies := over.Map(decls, r.declaration)
+	failed := slices.IndexFunc(bodies, func(b rendered) bool { return b.err != nil })
+	if failed >= 0 {
+		return "", bodies[failed].err
 	}
-	return b.String(), nil
+	types := over.Map(bodies, func(b rendered) string { return b.text })
+	return strings.Join(slices.Concat([]string{headerFor(regen)}, enums, types), ""), nil
+}
+
+type rendered struct {
+	text string
+	err  error
+}
+
+func (r renderer) declaration(d written) rendered {
+	body, err := r.object(d.at, d.param)
+	if err != nil {
+		return rendered{err: fmt.Errorf("%s: %w", d.label, err)}
+	}
+	return rendered{text: fmt.Sprintf("\nexport type %s = %s;\n", d.label, body)}
+}
+
+func quotedList(values []string) string {
+	return strings.Join(over.Map(values, func(v string) string { return fmt.Sprintf("%q", v) }), ", ")
+}
+
+func enumText(e enumSet) string {
+	text := fmt.Sprintf("\nexport const %s = [%s] as const;\nexport type %s = (typeof %s)[number];\n",
+		e.list, quotedList(e.values), e.name, e.list)
+	if e.name == "DeployStatus" {
+		return text + deploySets()
+	}
+	return text
 }
 
 func headerFor(regen string) string {
-	out := "// Generated from the Go wire types; do not edit."
-	if regen != "" {
-		out += " Change the Go types,\n// then run: " + regen
+	return "// Generated from the Go wire types; do not edit." + regenNote(regen) + "\n// Times are RFC 3339 strings; a field marked ? is absent when Go omits it.\n"
+}
+
+func regenNote(regen string) string {
+	if regen == "" {
+		return ""
 	}
-	return out + "\n// Times are RFC 3339 strings; a field marked ? is absent when Go omits it.\n"
+	return " Change the Go types,\n// then run: " + regen
 }
 
 type renderer struct {
-	enums map[reflect.Type]enumSet
-	names map[reflect.Type]string
+	shapes []shape
 }
 
-func (r renderer) enumsUsed(types []any) []enumSet {
-	var out []enumSet
-	seen := map[reflect.Type]bool{}
-	var walk func(t reflect.Type)
-	walk = func(t reflect.Type) {
-		if seen[t] {
-			return
-		}
-		seen[t] = true
-		if e, ok := r.enums[t]; ok {
-			out = append(out, e)
-			return
-		}
-		switch t.Kind() {
-		case reflect.Pointer, reflect.Slice, reflect.Array, reflect.Map:
-			walk(t.Elem())
-		case reflect.Struct:
-			for i := range t.NumField() {
-				walk(t.Field(i).Type)
-			}
-		default:
-		}
-	}
-	for _, t := range types {
-		switch v := t.(type) {
-		case generic:
-			walk(reflect.TypeOf(v.sample))
-		case named:
-			walk(reflect.TypeOf(v.sample))
-		default:
-			walk(reflect.TypeOf(v))
-		}
-	}
-	return out
+func (r renderer) enumsUsed(decls []written) []enumSet {
+	visited := over.Fold(decls, make([]int, 0), func(seen []int, d written) []int { return r.walk(d.at, seen) })
+	found := over.Keep(visited, func(at int) bool { return r.shapes[at].isEnum })
+	return over.Map(found, func(at int) enumSet { return r.shapes[at].enum })
 }
 
-var (
-	timeType  = reflect.TypeFor[time.Time]()
-	paramType = reflect.TypeFor[typeParam]()
-	rawType   = reflect.TypeFor[json.RawMessage]()
-)
+func (r renderer) walk(at int, seen []int) []int {
+	if slices.Contains(seen, at) {
+		return seen
+	}
+	s := r.shapes[at]
+	with := slices.Concat(seen, []int{at})
+	if s.isEnum {
+		return with
+	}
+	switch s.kind {
+	case reflect.Pointer, reflect.Slice, reflect.Array, reflect.Map:
+		return r.walk(s.elem, with)
+	case reflect.Struct:
+		return over.Fold(s.members, with, func(seen []int, m member) []int { return r.walk(m.of, seen) })
+	default:
+	}
+	return with
+}
 
-func (r renderer) object(t reflect.Type, param string) (string, error) {
-	fields, err := r.fields(t, param)
+func (r renderer) object(at int, param string) (string, error) {
+	fields, err := r.fields(at, param)
 	if err != nil {
 		return "", err
 	}
@@ -316,72 +327,82 @@ func (r renderer) object(t reflect.Type, param string) (string, error) {
 	return "{\n" + strings.Join(fields, "\n") + "\n}", nil
 }
 
-func (r renderer) fields(t reflect.Type, param string) ([]string, error) {
-	var out []string
-	own := ownJSONNames(t)
-	for i := range t.NumField() {
-		f := t.Field(i)
-		if !f.IsExported() {
-			continue
-		}
-		name, opts, _ := strings.Cut(f.Tag.Get("json"), ",")
-		if name == "-" && opts == "" {
-			continue
-		}
-		if f.Anonymous && name == "" && f.Type.Kind() == reflect.Struct {
-			inner, err := r.fields(f.Type, param)
-			if err != nil {
-				return nil, err
-			}
-			out = append(out, slices.DeleteFunc(inner, func(line string) bool { return own[fieldName(line)] })...)
-			continue
-		}
-		if name == "" {
-			name = f.Name
-		}
-		flags := strings.Split(opts, ",")
-		omit := slices.Contains(flags, "omitempty") || slices.Contains(flags, "omitzero")
-		ft := f.Type
-		nullable := false
-		if ft.Kind() == reflect.Pointer {
-			ft, nullable = ft.Elem(), !omit
-		}
-		ts, err := r.expr(ft, param)
-		if err != nil {
-			return nil, fmt.Errorf("%s: %w", f.Name, err)
-		}
-		if nullable {
-			ts += " | null"
-		}
-		mark := ""
-		if omit {
-			mark = "?"
-		}
-		out = append(out, fmt.Sprintf("  %s%s: %s;", name, mark, ts))
-	}
-	return out, nil
+type fieldLines struct {
+	lines []string
+	err   error
 }
 
-func (r renderer) expr(t reflect.Type, param string) (string, error) {
-	if t == paramType && param != "" {
+func (r renderer) fields(at int, param string) ([]string, error) {
+	own := ownJSONNames(r.shapes[at].members)
+	found := over.Map(r.shapes[at].members, func(m member) fieldLines { return r.field(m, param, own) })
+	failed := slices.IndexFunc(found, func(f fieldLines) bool { return f.err != nil })
+	if failed >= 0 {
+		return nil, found[failed].err
+	}
+	return over.Flat(found, func(f fieldLines) []string { return f.lines }), nil
+}
+
+func (r renderer) field(m member, param string, own map[string]bool) fieldLines {
+	name, opts, _ := strings.Cut(m.json, ",")
+	switch {
+	case !m.exported, name == "-" && opts == "":
+		return fieldLines{}
+	case m.anonymous && name == "" && r.shapes[m.of].kind == reflect.Struct:
+		return r.embedded(m.of, param, own)
+	}
+	flags := strings.Split(opts, ",")
+	omit := slices.Contains(flags, "omitempty") || slices.Contains(flags, "omitzero")
+	ts, err := r.value(m.of, param, omit)
+	if err != nil {
+		return fieldLines{err: fmt.Errorf("%s: %w", m.name, err)}
+	}
+	return fieldLines{lines: []string{fmt.Sprintf("  %s%s: %s;", cmp.Or(name, m.name), optionalMark(omit), ts)}}
+}
+
+func (r renderer) embedded(at int, param string, own map[string]bool) fieldLines {
+	inner, err := r.fields(at, param)
+	if err != nil {
+		return fieldLines{err: err}
+	}
+	return fieldLines{lines: over.Keep(inner, func(line string) bool { return !own[fieldName(line)] })}
+}
+
+func (r renderer) value(at int, param string, omit bool) (string, error) {
+	if r.shapes[at].kind != reflect.Pointer {
+		return r.expr(at, param)
+	}
+	ts, err := r.expr(r.shapes[at].elem, param)
+	if omit {
+		return ts, err
+	}
+	return ts + " | null", err
+}
+
+func optionalMark(omit bool) string {
+	if omit {
+		return "?"
+	}
+	return ""
+}
+
+func (r renderer) expr(at int, param string) (string, error) {
+	s := r.shapes[at]
+	switch {
+	case s.param && param != "":
 		return param, nil
-	}
-	if t == timeType {
+	case s.instant:
 		return "string", nil
-	}
-	if t == rawType {
+	case s.raw:
 		return "unknown", nil
+	case s.isEnum:
+		return s.enum.name, nil
+	case s.aliased:
+		return s.alias, nil
 	}
-	if e, ok := r.enums[t]; ok {
-		return e.name, nil
-	}
-	if n, ok := r.names[t]; ok {
-		return n, nil
-	}
-	switch t.Kind() {
+	switch s.kind {
 	case reflect.String:
-		if t.PkgPath() != "" {
-			return "", fmt.Errorf("%s is a named string with no values listed in enums", t)
+		if s.pkg != "" {
+			return "", fmt.Errorf("%s is a named string with no values listed in enums", s.text)
 		}
 		return "string", nil
 	case reflect.Bool:
@@ -393,43 +414,43 @@ func (r renderer) expr(t reflect.Type, param string) (string, error) {
 	case reflect.Interface:
 		return "unknown", nil
 	case reflect.Pointer:
-		inner, err := r.expr(t.Elem(), param)
+		inner, err := r.expr(s.elem, param)
 		return inner + " | null", err
 	case reflect.Array:
-		inner, err := r.expr(t.Elem(), param)
-		return "[" + strings.Join(slices.Repeat([]string{inner}, t.Len()), ", ") + "]", err
+		inner, err := r.expr(s.elem, param)
+		return "[" + strings.Join(slices.Repeat([]string{inner}, s.length), ", ") + "]", err
 	case reflect.Slice:
-		inner, err := r.expr(t.Elem(), param)
-		if strings.ContainsAny(inner, " |{") {
-			return "Array<" + inner + ">", err
-		}
-		return inner + "[]", err
+		inner, err := r.expr(s.elem, param)
+		return arrayOf(inner), err
 	case reflect.Map:
-		if t.Key().Kind() != reflect.String {
-			return "", fmt.Errorf("%s: a JSON object's keys are strings", t)
+		if s.keyKind != reflect.String {
+			return "", fmt.Errorf("%s: a JSON object's keys are strings", s.text)
 		}
-		inner, err := r.expr(t.Elem(), param)
+		inner, err := r.expr(s.elem, param)
 		return "Record<string, " + inner + ">", err
 	case reflect.Struct:
-		if t.Name() != "" {
-			return "", fmt.Errorf("%s is not among the types written out", t)
+		if s.name != "" {
+			return "", fmt.Errorf("%s is not among the types written out", s.text)
 		}
-		fields, err := r.fields(t, param)
-		if err != nil {
-			return "", err
-		}
-		return "{ " + strings.TrimSpace(strings.Join(trimEach(fields), " ")) + " }", nil
+		return r.inline(at, param)
 	default:
-		return "", fmt.Errorf("%s has no JSON shape", t)
+		return "", fmt.Errorf("%s has no JSON shape", s.text)
 	}
 }
 
-func trimEach(lines []string) []string {
-	out := make([]string, len(lines))
-	for i, l := range lines {
-		out[i] = strings.TrimSpace(l)
+func arrayOf(inner string) string {
+	if strings.ContainsAny(inner, " |{") {
+		return "Array<" + inner + ">"
 	}
-	return out
+	return inner + "[]"
+}
+
+func (r renderer) inline(at int, param string) (string, error) {
+	fields, err := r.fields(at, param)
+	if err != nil {
+		return "", err
+	}
+	return "{ " + strings.TrimSpace(strings.Join(over.Map(fields, strings.TrimSpace), " ")) + " }", nil
 }
 
 var more = &additions{enums: map[reflect.Type]enumSet{}}
@@ -440,48 +461,17 @@ type additions struct {
 	enums map[reflect.Type]enumSet
 }
 
-func (a *additions) addWire(types ...any) struct{} {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	a.wire = append(a.wire, types...)
-	return struct{}{}
+func ownJSONNames(members []member) map[string]bool {
+	return over.Set(over.Keep(over.Map(members, ownName), func(name string) bool { return name != "" }))
 }
 
-func (a *additions) addEnum(t reflect.Type, e enumSet) struct{} {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	a.enums[t] = e
-	return struct{}{}
-}
-
-func wireTypes() []any {
-	more.mu.Lock()
-	defer more.mu.Unlock()
-	return append(slices.Clone(baseWire), more.wire...)
-}
-
-func enumSets() map[reflect.Type]enumSet {
-	more.mu.Lock()
-	defer more.mu.Unlock()
-	all := maps.Clone(baseEnums)
-	maps.Copy(all, more.enums)
-	return all
-}
-
-func ownJSONNames(t reflect.Type) map[string]bool {
-	out := map[string]bool{}
-	for i := range t.NumField() {
-		f := t.Field(i)
-		name, opts, _ := strings.Cut(f.Tag.Get("json"), ",")
-		switch {
-		case !f.IsExported(), name == "-" && opts == "", f.Anonymous && name == "":
-		case name == "":
-			out[f.Name] = true
-		default:
-			out[name] = true
-		}
+func ownName(m member) string {
+	name, opts, _ := strings.Cut(m.json, ",")
+	switch {
+	case !m.exported, name == "-" && opts == "", m.anonymous && name == "":
+		return ""
 	}
-	return out
+	return cmp.Or(name, m.name)
 }
 
 func fieldName(line string) string {
@@ -491,12 +481,9 @@ func fieldName(line string) string {
 
 func deploySets() string {
 	list := func(name string, values []status.Deploy) string {
-		quoted := make([]string, len(values))
-		for i, v := range values {
-			quoted[i] = fmt.Sprintf("%q", string(v))
-		}
-		return fmt.Sprintf("export const %s: ReadonlyArray<DeployStatus> = [%s];\n", name, strings.Join(quoted, ", "))
+		quoted := quotedList(over.Map(values, func(v status.Deploy) string { return string(v) }))
+		return fmt.Sprintf("export const %s: ReadonlyArray<DeployStatus> = [%s];\n", name, quoted)
 	}
-	steps := append(status.Filter(func(d status.Deploy) bool { return !d.Finished() }), status.DeployLive)
+	steps := slices.Concat(status.Filter(func(d status.Deploy) bool { return !d.Finished() }), []status.Deploy{status.DeployLive})
 	return list("DEPLOYS_FINISHED", status.Filter(status.Deploy.Finished)) + list("DEPLOY_STEPS", steps)
 }

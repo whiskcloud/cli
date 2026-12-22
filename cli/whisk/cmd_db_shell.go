@@ -13,6 +13,7 @@ import (
 
 	"github.com/whisk-run/cli/internal/api"
 	"github.com/whisk-run/cli/internal/output"
+	"github.com/whisk-run/contract/over"
 )
 
 func dbTarget(cmd *cobra.Command) (string, string) {
@@ -95,18 +96,17 @@ func (s *session) runShell(environment, database string) error {
 	fmt.Fprintf(s.env.Stderr, "SQL on %s/%s (%s). End each statement with ; and press Ctrl-D to leave.\n", org, app, name)
 	in := bufio.NewScanner(s.env.Stdin)
 	in.Buffer(make([]byte, 64<<10), 1<<20)
-	buf := ""
-	fmt.Fprint(s.env.Stderr, shellPrompt(name, buf))
-	for {
+	fmt.Fprint(s.env.Stderr, shellPrompt(name, ""))
+	over.While(typing{}, func(t typing) bool { return !t.ended }, func(t typing) typing {
 		line, more := nextLine(in)
 		if !more {
-			break
+			return typing{ended: true}
 		}
-		next, sql := shellStep(buf, line)
-		buf = next
+		next, sql := shellStep(t.buf, line)
 		s.shellRun(client, org, app, sql, api.QueryRequest{SQL: sql, Environment: environment, Database: database}, in)
-		fmt.Fprint(s.env.Stderr, shellPrompt(name, buf))
-	}
+		fmt.Fprint(s.env.Stderr, shellPrompt(name, next))
+		return typing{buf: next}
+	})
 	fmt.Fprintln(s.env.Stderr)
 	return nil
 }
@@ -116,16 +116,21 @@ func (s *session) shellRun(client *api.Client, org, app, sql string, req api.Que
 	if pending {
 		return
 	}
-	res, err := client.QueryDatabase(s.ctx, org, app, req)
-	code, message, confirm := confirmCodeOf(err)
-	if confirm {
-		res, err = s.shellConfirm(client, org, app, code, message, in)
-	}
+	first, firstErr := client.QueryDatabase(s.ctx, org, app, req)
+	res, err := s.confirmed(client, org, app, in, first, firstErr)
 	if err != nil {
 		s.shellFailed(err)
 		return
 	}
-	printRows(s, s.env.Stdout, res)
+	s.printBlocks(s.env.Stdout, queryBlocks(res))
+}
+
+func (s *session) confirmed(client *api.Client, org, app string, in *bufio.Scanner, res api.QueryResult, err error) (api.QueryResult, error) {
+	code, message, confirm := confirmCodeOf(err)
+	if confirm {
+		return s.shellConfirm(client, org, app, code, message, in)
+	}
+	return res, err
 }
 
 func nextLine(in *bufio.Scanner) (string, bool) {
@@ -178,4 +183,8 @@ func dbSchemaCmd(s *session) *cobra.Command {
 	c.Flags().String("env", "", "the environment; production when omitted")
 	c.Flags().String("database", "", "one of the environment's restored copies instead of its database")
 	return c
+}
+
+func printQuery(s *session, org, app string, res api.QueryResult) {
+	s.printer.Result(queryResultFields(org, app, res), func(w io.Writer) { s.printBlocks(w, queryBlocks(res)) })
 }

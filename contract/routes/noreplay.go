@@ -32,11 +32,11 @@ var noReplay = []string{
 	"/app-demos/{code}/copies",
 }
 
-func NoReplayRoutes() []string { return append([]string(nil), noReplay...) }
+func NoReplayRoutes() []string { return slices.Clone(noReplay) }
 
 func NoReplay(path string) bool {
-	path = beforeQuery(path)
-	return slices.ContainsFunc(noReplay, func(p string) bool { return MatchRoute(p, path) })
+	bare := beforeQuery(path)
+	return slices.ContainsFunc(noReplay, func(p string) bool { return MatchRoute(p, bare) })
 }
 
 func MatchRoute(pattern, path string) bool { return patternMatches(pattern, path) }

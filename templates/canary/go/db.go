@@ -1,3 +1,5 @@
+//purity:shell
+
 package main
 
 import (
@@ -58,28 +60,6 @@ func openDB(ctx context.Context) (*DB, error) {
 func (d *DB) Close()                         { d.pool.Close() }
 func (d *DB) Ping(ctx context.Context) error { return d.pool.Ping(ctx) }
 
-type Caller struct{ Audience, UserID, Email, Agent, Request string }
-
-func agentName(a *Agent) string {
-	if a == nil {
-		return ""
-	}
-	return a.Name
-}
-
-func callerOf(id Identity) Caller {
-	return Caller{Audience: id.Audience, UserID: id.UserID, Email: id.Email, Agent: agentName(id.Agent), Request: id.RequestID}
-}
-
-var systemCaller = Caller{Audience: "system"}
-
-func callerSettings(c Caller) (audience, userID string) {
-	if c.Audience == "" {
-		return "anonymous", c.UserID
-	}
-	return c.Audience, c.UserID
-}
-
 const changedBySQL = `select pg_logical_emit_message(true, 'whisk', json_build_object('who', nullif($1, ''), 'agent', nullif($2, ''), 'request', nullif($3, ''))::text)
   where pg_current_xact_id_if_assigned() is not null`
 
@@ -136,10 +116,7 @@ func (d *DB) ListEvents(ctx context.Context, kind string) ([]Event, error) {
 		return nil, err
 	}
 	events, err := pgx.CollectRows(rows, pgx.RowToStructByPos[Event])
-	if events == nil {
-		events = []Event{}
-	}
-	return events, err
+	return orEmpty(events), err
 }
 
 func (d *DB) RecordEvent(ctx context.Context, id, kind string, payload any, verified bool) (Recorded, error) {

@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/whisk-run/cli/internal/config"
+	"github.com/whisk-run/contract"
 )
 
 func TestToolArgv(t *testing.T) {
@@ -152,7 +153,7 @@ func TestMCPCuratedByDefault(t *testing.T) {
 }
 
 func planOf(line string, tools []mcpTool) rpcPlan {
-	return rpcPlanOf(json.Unmarshal, []byte(line), mcpResources(), tools, "9.9")
+	return rpcPlanOf(json.Unmarshal, []byte(line), mcpResources(contract.SkillFiles()), tools, "9.9")
 }
 
 func asMap(t *testing.T, v any) map[string]any {

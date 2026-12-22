@@ -2,12 +2,16 @@ package doctor
 
 import (
 	"fmt"
+	"maps"
 	"path"
 	"regexp"
-	"sort"
+	"slices"
 	"strings"
 
+	"github.com/samber/lo"
+
 	"github.com/whisk-run/cli/internal/stack"
+	"github.com/whisk-run/contract/over"
 )
 
 const sqlShape = `(?:select\s[^"'` + "`" + `]*?\bfrom\b|insert\s+into\b|update\s+\S+\s+set\b|delete\s+from\b)`
@@ -26,22 +30,27 @@ var sqlFromStrings = map[stack.Lang][]*regexp.Regexp{
 var startsWithSQL = regexp.MustCompile(`(?is)^.\s*` + sqlShape)
 
 func w096(r Repo, _ Context) outcome {
-	var out outcome
-	constants := goConstants(r.Code(stack.GO))
-	for _, f := range serverCode(r) {
-		if schemaFile(f.Path) {
-			continue
-		}
-		hs := matches(f, sqlFromStrings[stack.LangOf(f.Path)], 0)
-		if stack.LangOf(f.Path) == stack.GO {
-			hs = goSQLFromStrings(f, constants)
-		}
-		if len(hs) > 0 {
-			h := earliest(hs)
-			out = out.add("W096", f.Path, h.Line, fmt.Sprintf("%s line %d builds SQL by joining text, so a value a person types can change the statement.", f.Path, h.Line))
-		}
+	constants := goConstants(r, r.Code(stack.GO))
+	return gathered(lo.Map(serverCode(r), func(f File, _ int) outcome { return joinedSQL(r, f, constants) }))
+}
+
+func joinedSQL(r Repo, f File, constants map[string]bool) outcome {
+	if schemaFile(f.Path) {
+		return outcome{}
 	}
-	return out
+	hs := sqlJoins(r, f, constants)
+	if len(hs) == 0 {
+		return outcome{}
+	}
+	h := earliest(hs)
+	return one("W096", f.Path, h.Line, fmt.Sprintf("%s line %d builds SQL by joining text, so a value a person types can change the statement.", f.Path, h.Line))
+}
+
+func sqlJoins(r Repo, f File, constants map[string]bool) []hit {
+	if stack.LangOf(f.Path) == stack.GO {
+		return goSQLFromStrings(r, f, constants)
+	}
+	return matches(f, sqlFromStrings[stack.LangOf(f.Path)], 0)
 }
 
 var rawHTML = map[stack.Lang][]*regexp.Regexp{
@@ -69,19 +78,26 @@ var rawHTMLMarkup = []*regexp.Regexp{
 }
 
 func w097(r Repo, _ Context) outcome {
-	var out outcome
-	for _, f := range pageFiles(r) {
-		pats := rawHTML[stack.LangOf(f.Path)]
-		if pats == nil {
-			pats = rawHTMLMarkup
-		}
-		if hs := matches(f, pats, 0); len(hs) > 0 {
-			h := earliest(hs)
-			out = out.add("W097", f.Path, h.Line, fmt.Sprintf("%s line %d inserts text as raw HTML; if any of it came from a person, it can run as script in another person's browser.", f.Path, h.Line))
-		}
-	}
-	return out
+	return gathered(lo.Map(pageFiles(r), func(f File, _ int) outcome { return rawInserts(f) }))
 }
+
+func rawInserts(f File) outcome {
+	hs := matches(f, rawPatterns(f.Path), 0)
+	if len(hs) == 0 {
+		return outcome{}
+	}
+	h := earliest(hs)
+	return one("W097", f.Path, h.Line, fmt.Sprintf("%s line %d inserts text as raw HTML; if any of it came from a person, it can run as script in another person's browser.", f.Path, h.Line))
+}
+
+func rawPatterns(p string) []*regexp.Regexp {
+	if pats := rawHTML[stack.LangOf(p)]; pats != nil {
+		return pats
+	}
+	return rawHTMLMarkup
+}
+
+type ownedTable struct{ table, owner string }
 
 const ownerColumns = `owner_id|author_id|customer_id|user_id|created_by`
 
@@ -95,33 +111,35 @@ var (
 )
 
 func ownedTables(files []File) map[string]string {
-	out := map[string]string{}
-	for _, f := range files {
-		if f.Content == nil || f.Binary {
-			continue
-		}
-		switch {
-		case strings.HasSuffix(strings.ToLower(f.Path), ".sql"):
-			for _, m := range createTableSQL.FindAllSubmatch(f.Content, -1) {
-				if c := ownerColumnSQL.FindSubmatch(m[2]); c != nil {
-					out[strings.ToLower(string(m[1]))] = strings.ToLower(string(c[1]))
-				}
-			}
-		case stack.LangOf(f.Path) == stack.JS:
-			for _, m := range drizzleTable.FindAllSubmatch(f.Content, -1) {
-				if c := ownerColumnQuote.FindSubmatch(m[2]); c != nil {
-					out[strings.ToLower(string(m[1]))] = string(c[1])
-				}
-			}
-		case stack.LangOf(f.Path) == stack.PY:
-			for _, m := range alembicTable.FindAllSubmatch(f.Content, -1) {
-				if c := ownerColumnQuote.FindSubmatch(m[2]); c != nil {
-					out[strings.ToLower(string(m[1]))] = string(c[1])
-				}
-			}
-		}
+	return lo.SliceToMap(lo.FlatMap(files, func(f File, _ int) []ownedTable { return ownedIn(f) }), func(o ownedTable) (string, string) {
+		return o.table, o.owner
+	})
+}
+
+func ownedIn(f File) []ownedTable {
+	switch {
+	case f.Content == nil || f.Binary:
+		return nil
+	case strings.HasSuffix(strings.ToLower(f.Path), ".sql"):
+		return lo.Map(ownerMatches(f.Content, createTableSQL, ownerColumnSQL), func(o ownedTable, _ int) ownedTable {
+			return ownedTable{table: o.table, owner: strings.ToLower(o.owner)}
+		})
+	case stack.LangOf(f.Path) == stack.JS:
+		return ownerMatches(f.Content, drizzleTable, ownerColumnQuote)
+	case stack.LangOf(f.Path) == stack.PY:
+		return ownerMatches(f.Content, alembicTable, ownerColumnQuote)
 	}
-	return out
+	return nil
+}
+
+func ownerMatches(content []byte, tables, column *regexp.Regexp) []ownedTable {
+	return lo.FilterMap(tables.FindAllSubmatch(content, -1), func(m [][]byte, _ int) (ownedTable, bool) {
+		c := column.FindSubmatch(m[2])
+		if c == nil {
+			return ownedTable{}, false
+		}
+		return ownedTable{table: strings.ToLower(string(m[1])), owner: string(c[1])}, true
+	})
 }
 
 func unscopedRead(stmt, table, owner string) bool {
@@ -143,31 +161,26 @@ func w098(r Repo, _ Context) outcome {
 	if len(tables) == 0 {
 		return outcome{}
 	}
-	names := make([]string, 0, len(tables))
-	for t := range tables {
-		names = append(names, t)
-	}
-	sort.Strings(names)
-	var out outcome
-	for _, table := range names {
-		owner := tables[table]
-	files:
-		for _, f := range serverCode(r) {
-			if schemaFile(f.Path) {
-				continue
-			}
-			for _, loc := range sqlLiteral.FindAllIndex(f.Content, -1) {
-				lit := string(f.Content[loc[0]:loc[1]])
-				if !startsWithSQL.MatchString(lit) || !unscopedRead(lit, table, owner) {
-					continue
-				}
-				line := lineAt(f.Content, loc[0])
-				out = out.add("W098", f.Path, line, fmt.Sprintf("%s line %d reads %s without limiting it to %s, so with customers signed in one customer may see another's records.", f.Path, line, table, owner))
-				break files
-			}
+	code := over.Keep(serverCode(r), func(f File) bool { return !schemaFile(f.Path) })
+	return gathered(lo.Map(slices.Sorted(maps.Keys(tables)), func(table string, _ int) outcome { return firstUnscoped(code, table, tables[table]) }))
+}
+
+func firstUnscoped(code []File, table, owner string) outcome {
+	for _, f := range code {
+		if line, ok := unscopedLine(f.Content, table, owner); ok {
+			return one("W098", f.Path, line, fmt.Sprintf("%s line %d reads %s without limiting it to %s, so with customers signed in one customer may see another's records.", f.Path, line, table, owner))
 		}
 	}
-	return out
+	return outcome{}
+}
+
+func unscopedLine(content []byte, table, owner string) (int, bool) {
+	for _, loc := range sqlLiteral.FindAllIndex(content, -1) {
+		if lit := string(content[loc[0]:loc[1]]); startsWithSQL.MatchString(lit) && unscopedRead(lit, table, owner) {
+			return lineAt(content, loc[0]), true
+		}
+	}
+	return 0, false
 }
 
 func schemaFile(p string) bool {
@@ -185,56 +198,54 @@ var writeRoute = map[stack.Lang][]*regexp.Regexp{
 }
 
 func routeGlob(p string) string {
-	segs := strings.Split(p, "/")
-	for i, s := range segs {
-		if strings.HasPrefix(s, ":") || (strings.HasPrefix(s, "{") && strings.HasSuffix(s, "}")) || (strings.HasPrefix(s, "<") && strings.HasSuffix(s, ">")) {
-			segs[i] = "x"
-		}
-	}
-	return strings.Join(segs, "/")
+	return strings.Join(lo.Map(strings.Split(p, "/"), func(s string, _ int) string { return lo.Ternary(routeParameter(s), "x", s) }), "/")
+}
+
+func routeParameter(s string) bool {
+	return strings.HasPrefix(s, ":") || (strings.HasPrefix(s, "{") && strings.HasSuffix(s, "}")) || (strings.HasPrefix(s, "<") && strings.HasSuffix(s, ">"))
 }
 
 var adminSegment = regexp.MustCompile(`(?i)(?:^|/)(?:admin|administrator|manage|internal|staff)(?:/|$|\*)`)
 
 func w099(r Repo, c Context) outcome {
-	var out outcome
-	for i, p := range r.Manifest.Routes.Public {
-		if adminSegment.MatchString(p) {
-			out = out.add("W099", manifestFile, yamlLine(r.ManifestNode, fmt.Sprintf("/routes/public/%d", i)), fmt.Sprintf("routes.public lists %s, which is named for staff; anyone on the internet can open it.", p))
-		}
-	}
+	staff := gathered(lo.Map(r.Manifest.Routes.Public, func(p string, i int) outcome { return publicStaffRoute(r, i, p) }))
 	if promotedNow(c) || isShop(r) || ownSignin(r) {
-		return out
+		return staff
 	}
-	seen := map[string]bool{}
-	for _, f := range serverCode(r) {
-		for _, re := range writeRoute[stack.LangOf(f.Path)] {
-			for _, m := range re.FindAllSubmatchIndex(f.Content, -1) {
-				method := strings.ToUpper(string(f.Content[m[2]:m[3]]))
-				route := string(f.Content[m[4]:m[5]])
-				concrete := routeGlob(route)
-				if !r.Manifest.IsPublic(concrete) || r.Manifest.IsService(route) || (method == "POST" && r.Manifest.NeedsChallenge(concrete)) || seen[method+" "+route] {
-					continue
-				}
-				seen[method+" "+route] = true
-				line := lineAt(f.Content, m[0])
-				why := "anyone on the internet can send it, with no challenge to slow down a script"
-				if method != "POST" {
-					why = "anyone on the internet can change or delete data through it"
-				}
-				out = out.add("W099", f.Path, line, fmt.Sprintf("%s %s is a public route, so %s.", method, route, why))
-			}
-		}
+	written := lo.FlatMap(serverCode(r), func(f File, _ int) []openWrite { return openWrites(r, f) })
+	first := lo.UniqBy(written, func(w openWrite) string { return w.method + " " + w.route })
+	return gathered(slices.Concat([]outcome{staff}, lo.Map(first, func(w openWrite, _ int) outcome { return unchallenged(w) })))
+}
+
+func publicStaffRoute(r Repo, i int, p string) outcome {
+	if !adminSegment.MatchString(p) {
+		return outcome{}
 	}
-	return out
+	return one("W099", manifestFile, yamlLine(r.ManifestNode, fmt.Sprintf("/routes/public/%d", i)), fmt.Sprintf("routes.public lists %s, which is named for staff; anyone on the internet can open it.", p))
+}
+
+type openWrite struct {
+	method, route, file string
+	line                int
+}
+
+func openWrites(r Repo, f File) []openWrite {
+	return lo.FlatMap(writeRoute[stack.LangOf(f.Path)], func(re *regexp.Regexp, _ int) []openWrite {
+		return lo.FilterMap(re.FindAllSubmatchIndex(f.Content, -1), func(m []int, _ int) (openWrite, bool) {
+			method := strings.ToUpper(string(f.Content[m[2]:m[3]]))
+			route := string(f.Content[m[4]:m[5]])
+			concrete := routeGlob(route)
+			guarded := !r.Manifest.IsPublic(concrete) || r.Manifest.IsService(route) || (method == "POST" && r.Manifest.NeedsChallenge(concrete))
+			return openWrite{method: method, route: route, file: f.Path, line: lineAt(f.Content, m[0])}, !guarded
+		})
+	})
+}
+
+func unchallenged(w openWrite) outcome {
+	why := lo.Ternary(w.method == "POST", "anyone on the internet can send it, with no challenge to slow down a script", "anyone on the internet can change or delete data through it")
+	return one("W099", w.file, w.line, fmt.Sprintf("%s %s is a public route, so %s.", w.method, w.route, why))
 }
 
 func earliest(hs []hit) hit {
-	first := hs[0]
-	for _, h := range hs[1:] {
-		if h.Line < first.Line {
-			first = h
-		}
-	}
-	return first
+	return lo.MinBy(hs, func(a, b hit) bool { return a.Line < b.Line })
 }

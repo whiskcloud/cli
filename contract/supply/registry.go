@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"time"
 
+	"github.com/whisk-run/contract/over"
 	"github.com/whisk-run/contract/run"
 	"github.com/whisk-run/contract/run/runhttp"
 )
@@ -31,11 +32,7 @@ func Ages(ctx context.Context, o Options, ps []Package) map[string]Age {
 }
 
 func collect(ch <-chan Answer) []Answer {
-	out := []Answer{}
-	for a := range ch {
-		out = append(out, a)
-	}
-	return out
+	return over.Map(make([]struct{}, len(ch)), func(struct{}) Answer { return <-ch })
 }
 
 func fetch(ctx context.Context, client *http.Client, u string) ([]byte, error) {

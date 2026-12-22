@@ -1,5 +1,7 @@
 //go:build unix
 
+//purity:shell
+
 package run
 
 import (

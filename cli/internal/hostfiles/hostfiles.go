@@ -1,6 +1,7 @@
 package hostfiles
 
 import (
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"maps"
@@ -10,10 +11,14 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/samber/lo"
+
+	"github.com/whisk-run/contract/over"
+
 	"github.com/pelletier/go-toml/v2"
+
 	"github.com/whisk-run/contract/manifest"
 	cnames "github.com/whisk-run/contract/names"
-	"gopkg.in/yaml.v3"
 )
 
 const MaxWorkers = manifest.MaxWorkers
@@ -54,132 +59,123 @@ var (
 	platformVars = map[string]bool{"PORT": true, "DATABASE_URL": true, "REDIS_URL": true, "REDIS_TLS_URL": true, "HOST": true}
 )
 
-func Read(files []string, read func(string) []byte) Found {
-	set := map[string]bool{}
-	for _, f := range files {
-		set[f] = true
+type hostSource struct {
+	name  string
+	parse func([]byte) (Found, error)
+}
+
+func taken(f Found, name string, got Found, err error) Found {
+	if err != nil {
+		return merge(f, Found{Files: []string{name}, Notes: []string{fmt.Sprintf("%s could not be read (%v); carry what it sets across by hand.", name, err)}})
 	}
-	f := Found{Env: map[string]string{}}
-	for _, src := range []struct {
-		name  string
-		parse func([]byte) (Found, error)
-	}{
-		{"Procfile", parseProcfile},
-		{"app.json", parseAppJSON},
-		{"render.yaml", parseRender},
-		{"railway.json", parseRailwayJSON},
-		{"railway.toml", parseRailwayTOML},
-		{"fly.toml", parseFly},
-	} {
-		if !set[src.name] {
-			continue
-		}
-		got, err := src.parse(read(src.name))
-		f.Files = append(f.Files, src.name)
-		if err != nil {
-			f.Notes = append(f.Notes, fmt.Sprintf("%s could not be read (%v); carry what it sets across by hand.", src.name, err))
-			continue
-		}
-		f = merge(f, got)
-	}
-	return finish(f, deps(set, read))
+	return merge(merge(f, Found{Files: []string{name}}), got)
 }
 
 func merge(a, b Found) Found {
-	first := func(x, y string) string {
-		if x != "" {
-			return x
-		}
-		return y
+	return Found{
+		Files:      slices.Concat(a.Files, b.Files),
+		Web:        cmp.Or(a.Web, b.Web),
+		Migrate:    cmp.Or(a.Migrate, b.Migrate),
+		Workers:    over.Fold(b.Workers, a.Workers, withWorker),
+		Health:     cmp.Or(a.Health, b.Health),
+		Dockerfile: cmp.Or(a.Dockerfile, b.Dockerfile),
+		Secrets:    slices.Concat(a.Secrets, b.Secrets),
+		Env:        lo.Assign(b.Env, a.Env),
+		Database:   a.Database || b.Database,
+		KV:         a.KV || b.KV,
+		Crons:      slices.Concat(a.Crons, b.Crons),
+		Notes:      slices.Concat(a.Notes, b.Notes),
 	}
-	a.Web = first(a.Web, b.Web)
-	a.Migrate = first(a.Migrate, b.Migrate)
-	a.Health = first(a.Health, b.Health)
-	a.Dockerfile = first(a.Dockerfile, b.Dockerfile)
-	a.Database = a.Database || b.Database
-	a.KV = a.KV || b.KV
-	for _, w := range b.Workers {
-		if !hasWorker(a.Workers, w) {
-			a.Workers = append(a.Workers, w)
-		}
+}
+
+func withWorker(ws []Worker, w Worker) []Worker {
+	if hasWorker(ws, w) {
+		return ws
 	}
-	a.Secrets = append(a.Secrets, b.Secrets...)
-	for k, v := range b.Env {
-		if _, ok := a.Env[k]; !ok {
-			a.Env[k] = v
-		}
-	}
-	a.Crons = append(a.Crons, b.Crons...)
-	a.Notes = append(a.Notes, b.Notes...)
-	return a
+	return slices.Concat(ws, []Worker{w})
 }
 
 func hasWorker(ws []Worker, w Worker) bool {
-	for _, x := range ws {
-		if x.Name == w.Name || x.Command == w.Command {
-			return true
-		}
-	}
-	return false
+	return slices.ContainsFunc(ws, func(x Worker) bool { return x.Name == w.Name || x.Command == w.Command })
+}
+
+func named(ws []Worker) []Worker {
+	return over.Fold(ws, []Worker(nil), func(done []Worker, w Worker) []Worker {
+		used := lo.Map(done, func(x Worker, _ int) string { return x.Name })
+		return slices.Concat(done, []Worker{{Name: workerName(w.Name, used), Command: w.Command, Database: w.Database}})
+	})
+}
+
+func pooledOrDirect(w Worker, deps string) Worker {
+	return Worker{Name: w.Name, Command: w.Command,
+		Database: lo.Ternary(queueKind(w.Command, deps) == "postgres", manifest.WorkerDirect, manifest.WorkerPooled)}
 }
 
 func finish(f Found, d string) Found {
-	seen := map[string]bool{}
-	var ws []Worker
-	for _, w := range f.Workers {
-		w.Name = workerName(w.Name, seen)
-		w.Database = manifest.WorkerPooled
-		switch queueKind(w.Command, d) {
-		case "postgres":
-			w.Database = manifest.WorkerDirect
-		case "redis":
-			f.KV = true
-		}
-		ws = append(ws, w)
+	all := lo.Map(named(f.Workers), func(w Worker, _ int) Worker { return pooledOrDirect(w, d) })
+	ws := all[:min(len(all), MaxWorkers)]
+	past := lo.Map(all[len(ws):], func(w Worker, _ int) string {
+		return fmt.Sprintf("Worker %s (`%s`) is past the %d an app may run; fold it into another worker or rewrite it as functions.", w.Name, w.Command, MaxWorkers)
+	})
+	crons := lo.Map(f.Crons, func(c Cron, _ int) string {
+		return fmt.Sprintf("%s runs `%s` on the schedule `%s`; make it a function with that cron, calling the same code.", c.From, c.Command, c.Schedule)
+	})
+	carried := lo.Filter(sortedKeys(f.Env), func(k string, _ int) bool {
+		return !platformVars[k] && !strings.HasPrefix(k, "WHISK_") && reSecret.MatchString(k)
+	})
+	settings, long := lo.FilterReject(carried, func(k string, _ int) bool { return fits(f.Env[k], maxEnv) })
+	unfitSettings := lo.Map(long, func(k string, _ int) string {
+		return fmt.Sprintf("The setting %s is too long for env: or holds characters it cannot; set it by hand.", k)
+	})
+	migrates := fits(f.Migrate, maxCommand)
+	kept, unfit := lo.FilterReject(ws, func(w Worker, _ int) bool { return fits(w.Command, maxCommand) })
+	unfitWorkers := lo.Map(unfit, func(w Worker, _ int) string {
+		return fmt.Sprintf("Worker %s's command is too long or holds characters whisk.yaml cannot; write it by hand.", w.Name)
+	})
+	return Found{
+		Files:      f.Files,
+		Web:        f.Web,
+		Migrate:    lo.Ternary(migrates, f.Migrate, ""),
+		Workers:    slices.Concat(kept),
+		Health:     lo.Ternary(strings.HasPrefix(f.Health, "/") && fits(f.Health, maxPath), f.Health, ""),
+		Dockerfile: lo.Ternary(fits(f.Dockerfile, maxPath), f.Dockerfile, ""),
+		Secrets:    names(f.Secrets, f.Env),
+		Env:        lo.SliceToMap(settings, func(k string) (string, string) { return k, f.Env[k] }),
+		Database:   f.Database,
+		KV:         f.KV || lo.ContainsBy(all, func(w Worker) bool { return queueKind(w.Command, d) == "redis" }),
+		Crons:      f.Crons,
+		Notes: slices.Concat(f.Notes, past, crons, unfitSettings,
+			note(!migrates, "The release command is too long for migrate: or holds characters it cannot; write migrate: by hand."),
+			unfitWorkers,
+			note(f.Web != "", fmt.Sprintf("The web process started with `%s`; make that the image's start command (the Dockerfile's CMD, or the start script Railpack finds), listening on PORT.", f.Web))),
 	}
-	if len(ws) > MaxWorkers {
-		for _, w := range ws[MaxWorkers:] {
-			f.Notes = append(f.Notes, fmt.Sprintf("Worker %s (`%s`) is past the %d an app may run; fold it into another worker or rewrite it as functions.", w.Name, w.Command, MaxWorkers))
-		}
-		ws = ws[:MaxWorkers]
+}
+
+func note(wanted bool, text string) []string {
+	if !wanted {
+		return nil
 	}
-	f.Workers = ws
-	for _, c := range f.Crons {
-		f.Notes = append(f.Notes, fmt.Sprintf("%s runs `%s` on the schedule `%s`; make it a function with that cron, calling the same code.", c.From, c.Command, c.Schedule))
+	return []string{text}
+}
+
+type candidate struct {
+	name, base string
+	number     int
+}
+
+func workerStem(raw string) string {
+	n := strings.Trim(reWorkerName.ReplaceAllString(strings.ToLower(raw), "-"), "-")
+	if n == "" || n[0] < 'a' || n[0] > 'z' {
+		return clipped(strings.TrimSuffix("worker-"+n, "-"))
 	}
-	f.Secrets = names(f.Secrets, f.Env)
-	for k, v := range f.Env {
-		switch {
-		case platformVars[k] || strings.HasPrefix(k, "WHISK_") || !reSecret.MatchString(k):
-			delete(f.Env, k)
-		case !fits(v, maxEnv):
-			delete(f.Env, k)
-			f.Notes = append(f.Notes, fmt.Sprintf("The setting %s is too long for env: or holds characters it cannot; set it by hand.", k))
-		}
+	return clipped(n)
+}
+
+func clipped(n string) string {
+	if len(n) <= 30 {
+		return n
 	}
-	if !fits(f.Migrate, maxCommand) {
-		f.Migrate = ""
-		f.Notes = append(f.Notes, "The release command is too long for migrate: or holds characters it cannot; write migrate: by hand.")
-	}
-	var kept []Worker
-	for _, w := range f.Workers {
-		if fits(w.Command, maxCommand) {
-			kept = append(kept, w)
-		} else {
-			f.Notes = append(f.Notes, fmt.Sprintf("Worker %s's command is too long or holds characters whisk.yaml cannot; write it by hand.", w.Name))
-		}
-	}
-	f.Workers = kept
-	if !fits(f.Dockerfile, maxPath) {
-		f.Dockerfile = ""
-	}
-	if !strings.HasPrefix(f.Health, "/") || !fits(f.Health, maxPath) {
-		f.Health = ""
-	}
-	if f.Web != "" {
-		f.Notes = append(f.Notes, fmt.Sprintf("The web process started with `%s`; make that the image's start command (the Dockerfile's CMD, or the start script Railpack finds), listening on PORT.", f.Web))
-	}
-	return f
+	return strings.TrimRight(n[:30], "-")
 }
 
 const (
@@ -204,25 +200,38 @@ func Clean(text string) string {
 	}, strings.ToValidUTF8(text, "?"))
 }
 
-func workerName(raw string, seen map[string]bool) string {
-	n := strings.Trim(reWorkerName.ReplaceAllString(strings.ToLower(raw), "-"), "-")
-	if n == "" || n[0] < 'a' || n[0] > 'z' {
-		n = "worker-" + n
-		n = strings.TrimSuffix(n, "-")
+func workerName(raw string, used []string) string {
+	stem := workerStem(raw)
+	return over.While(candidate{name: stem, base: stem, number: 2},
+		func(c candidate) bool { return slices.Contains(used, c.name) },
+		numbered).name
+}
+
+func numbered(c candidate) candidate {
+	suffix := fmt.Sprintf("-%d", c.number)
+	base := roomFor(c.base, suffix)
+	return candidate{name: base + suffix, base: base, number: c.number + 1}
+}
+
+func roomFor(base, suffix string) string {
+	if len(base)+len(suffix) <= 30 {
+		return base
 	}
-	if len(n) > 30 {
-		n = strings.TrimRight(n[:30], "-")
+	return strings.TrimRight(base[:30-len(suffix)], "-")
+}
+
+func serviceAt(services []renderService, at int) renderService {
+	if at < 0 {
+		return renderService{}
 	}
-	base := n
-	for i := 2; seen[n]; i++ {
-		suffix := fmt.Sprintf("-%d", i)
-		if len(base)+len(suffix) > 30 {
-			base = strings.TrimRight(base[:30-len(suffix)], "-")
-		}
-		n = base + suffix
+	return services[at]
+}
+
+func railwayCrons(r railway) []Cron {
+	if r.Deploy.CronSchedule == "" {
+		return nil
 	}
-	seen[n] = true
-	return n
+	return []Cron{{Schedule: r.Deploy.CronSchedule, Command: r.Deploy.StartCommand, From: "Railway's cron service"}}
 }
 
 func queueKind(command, deps string) string {
@@ -325,54 +334,89 @@ func lastCommand(procs []Worker, name string) string {
 	return named[len(named)-1]
 }
 
-func parseAppJSON(src []byte) (Found, error) {
-	var a struct {
-		Env     map[string]json.RawMessage `json:"env"`
-		Addons  []json.RawMessage          `json:"addons"`
-		Scripts struct {
-			Postdeploy string `json:"postdeploy"`
-		} `json:"scripts"`
+type appSetting struct {
+	key, value string
+	plain      bool
+}
+
+func appSettingOf(key string, raw json.RawMessage) appSetting {
+	var plain string
+	if json.Unmarshal(raw, &plain) == nil {
+		return appSetting{key, plain, true}
 	}
-	if err := json.Unmarshal(src, &a); err != nil {
-		return Found{}, err
+	var v struct {
+		Value     *string `json:"value"`
+		Generator string  `json:"generator"`
 	}
-	f := Found{Env: map[string]string{}}
-	for k, raw := range a.Env {
-		var plain string
-		if json.Unmarshal(raw, &plain) == nil {
-			f.Env[k] = plain
-			continue
-		}
-		var v struct {
-			Value     *string `json:"value"`
-			Generator string  `json:"generator"`
-		}
-		_ = json.Unmarshal(raw, &v)
-		if v.Value != nil && v.Generator == "" {
-			f.Env[k] = *v.Value
-		} else {
-			f.Secrets = append(f.Secrets, k)
-		}
+	_ = json.Unmarshal(raw, &v)
+	if v.Value != nil && v.Generator == "" {
+		return appSetting{key, *v.Value, true}
 	}
-	for _, raw := range a.Addons {
-		var plan string
-		if json.Unmarshal(raw, &plan) != nil {
-			var o struct {
-				Plan string `json:"plan"`
-			}
-			_ = json.Unmarshal(raw, &o)
-			plan = o.Plan
-		}
-		switch {
-		case strings.HasPrefix(plan, "heroku-postgresql"):
-			f.Database = true
-		case strings.HasPrefix(plan, "heroku-redis"), strings.HasPrefix(plan, "heroku-key-value"):
-			f.KV = true
-		case plan != "":
-			f.Notes = append(f.Notes, fmt.Sprintf("app.json adds the add-on %s; find what Whisk has built in for it, or keep it as an outside service and add its key as a secret.", plan))
-		}
+	return appSetting{key: key}
+}
+
+func addonPlan(raw json.RawMessage) string {
+	var plan string
+	if json.Unmarshal(raw, &plan) == nil {
+		return plan
 	}
-	return f, nil
+	var o struct {
+		Plan string `json:"plan"`
+	}
+	_ = json.Unmarshal(raw, &o)
+	return o.Plan
+}
+
+func herokuDatabase(plan string) bool { return strings.HasPrefix(plan, "heroku-postgresql") }
+
+func herokuKV(plan string) bool {
+	return strings.HasPrefix(plan, "heroku-redis") || strings.HasPrefix(plan, "heroku-key-value")
+}
+
+func keyValueType(kind string) bool { return kind == "redis" || kind == "keyvalue" }
+
+func webType(kind string) bool { return kind == "web" || kind == "pserv" }
+
+type settingKind int
+
+const (
+	settingNone settingKind = iota
+	settingDatabase
+	settingService
+	settingGroup
+	settingValue
+	settingSecret
+)
+
+func (v renderEnvVar) kind() settingKind {
+	switch {
+	case v.FromDatabase != nil:
+		return settingDatabase
+	case v.FromService != nil:
+		return settingService
+	case v.FromGroup != "":
+		return settingGroup
+	case v.Value != nil:
+		return settingValue
+	case v.Key != "":
+		return settingSecret
+	}
+	return settingNone
+}
+
+func renderNotes(s renderService, main bool) []string {
+	switch {
+	case webType(s.Type) && !main:
+		return []string{fmt.Sprintf("render.yaml has another web service, %s; on Whisk it is an app of its own, with its own whisk.yaml.", s.Name)}
+	case keyValueType(s.Type):
+		return nil
+	}
+	groups := lo.FilterMap(s.EnvVars, func(v renderEnvVar, _ int) (string, bool) {
+		return fmt.Sprintf("render.yaml reads settings from the environment group %s; list its secret names under secrets: and its plain values under env:.", v.FromGroup),
+			v.kind() == settingGroup
+	})
+	disk := note(webType(s.Type) && s.Disk != nil, fmt.Sprintf("%s has a persistent disk; Whisk apps have none, so files it keeps there move to storage (storage: true).", s.Name))
+	return slices.Concat(disk, groups)
 }
 
 type renderEnvVar struct {
@@ -399,54 +443,54 @@ type renderService struct {
 	EnvVars          []renderEnvVar `yaml:"envVars"`
 }
 
-func parseRender(src []byte) (Found, error) {
-	var r struct {
-		Services  []renderService  `yaml:"services"`
-		Databases []map[string]any `yaml:"databases"`
-	}
-	if err := yaml.Unmarshal(src, &r); err != nil {
-		return Found{}, err
-	}
-	f := Found{Env: map[string]string{}, Database: len(r.Databases) > 0}
-	webs := 0
-	for _, s := range r.Services {
-		switch s.Type {
-		case "web", "pserv":
-			webs++
-			if webs > 1 {
-				f.Notes = append(f.Notes, fmt.Sprintf("render.yaml has another web service, %s; on Whisk it is an app of its own, with its own whisk.yaml.", s.Name))
-				continue
-			}
-			f.Web, f.Migrate, f.Health, f.Dockerfile = s.StartCommand, s.PreDeployCommand, s.HealthCheckPath, s.DockerfilePath
-			if s.Disk != nil {
-				f.Notes = append(f.Notes, fmt.Sprintf("%s has a persistent disk; Whisk apps have none, so files it keeps there move to storage (storage: true).", s.Name))
-			}
-		case "worker", "background_worker":
-			f.Workers = append(f.Workers, Worker{Name: s.Name, Command: s.StartCommand})
-		case "cron":
-			f.Crons = append(f.Crons, Cron{Name: s.Name, Schedule: s.Schedule, Command: s.StartCommand, From: "Render's cron job " + s.Name})
-		case "redis", "keyvalue":
-			f.KV = true
-			continue
+type renderFile struct {
+	Services  []renderService  `yaml:"services"`
+	Databases []map[string]any `yaml:"databases"`
+}
+
+func renderFound(r renderFile) Found {
+	at := slices.IndexFunc(r.Services, func(s renderService) bool { return webType(s.Type) })
+	web := serviceAt(r.Services, at)
+	vars := lo.FlatMap(r.Services, func(s renderService, i int) []renderEnvVar {
+		if keyValueType(s.Type) || webType(s.Type) && i != at {
+			return nil
 		}
-		for _, v := range s.EnvVars {
-			switch {
-			case v.FromDatabase != nil:
-				f.Database = true
-			case v.FromService != nil:
-				if v.FromService.Type == "redis" || v.FromService.Type == "keyvalue" {
-					f.KV = true
-				}
-			case v.FromGroup != "":
-				f.Notes = append(f.Notes, fmt.Sprintf("render.yaml reads settings from the environment group %s; list its secret names under secrets: and its plain values under env:.", v.FromGroup))
-			case v.Value != nil:
-				f.Env[v.Key] = *v.Value
-			case v.Key != "":
-				f.Secrets = append(f.Secrets, v.Key)
-			}
-		}
+		return s.EnvVars
+	})
+	ofKind := func(kind settingKind) []renderEnvVar {
+		return lo.Filter(vars, func(v renderEnvVar, _ int) bool { return v.kind() == kind })
 	}
-	return f, nil
+	return Found{
+		Web:        web.StartCommand,
+		Migrate:    web.PreDeployCommand,
+		Health:     web.HealthCheckPath,
+		Dockerfile: web.DockerfilePath,
+		Env:        lo.SliceToMap(ofKind(settingValue), func(v renderEnvVar) (string, string) { return v.Key, *v.Value }),
+		Secrets:    lo.Map(ofKind(settingSecret), func(v renderEnvVar, _ int) string { return v.Key }),
+		Database:   len(r.Databases) > 0 || len(ofKind(settingDatabase)) > 0,
+		KV: lo.ContainsBy(r.Services, func(s renderService) bool { return keyValueType(s.Type) }) ||
+			lo.ContainsBy(ofKind(settingService), func(v renderEnvVar) bool { return keyValueType(v.FromService.Type) }),
+		Workers: lo.FilterMap(r.Services, func(s renderService, _ int) (Worker, bool) {
+			return Worker{Name: s.Name, Command: s.StartCommand}, s.Type == "worker" || s.Type == "background_worker"
+		}),
+		Crons: lo.FilterMap(r.Services, func(s renderService, _ int) (Cron, bool) {
+			return Cron{Name: s.Name, Schedule: s.Schedule, Command: s.StartCommand, From: "Render's cron job " + s.Name}, s.Type == "cron"
+		}),
+		Notes: lo.FlatMap(r.Services, func(s renderService, i int) []string { return renderNotes(s, i == at) }),
+	}
+}
+
+func preDeploy(command any) string {
+	switch c := command.(type) {
+	case string:
+		return c
+	case []any:
+		return strings.Join(lo.FilterMap(c, func(p any, _ int) (string, bool) {
+			s, ok := p.(string)
+			return s, ok && s != ""
+		}), " && ")
+	}
+	return ""
 }
 
 type railway struct {
@@ -478,88 +522,70 @@ func parseRailwayTOML(src []byte) (Found, error) {
 }
 
 func fromRailway(r railway) Found {
-	f := Found{Env: map[string]string{}, Dockerfile: r.Build.DockerfilePath, Health: r.Deploy.HealthcheckPath}
-	switch c := r.Deploy.PreDeployCommand.(type) {
-	case string:
-		f.Migrate = c
-	case []any:
-		var parts []string
-		for _, p := range c {
-			if s, ok := p.(string); ok && s != "" {
-				parts = append(parts, s)
-			}
-		}
-		f.Migrate = strings.Join(parts, " && ")
-	}
-	if r.Deploy.CronSchedule != "" {
-		f.Crons = append(f.Crons, Cron{Schedule: r.Deploy.CronSchedule, Command: r.Deploy.StartCommand, From: "Railway's cron service"})
-	} else {
-		f.Web = r.Deploy.StartCommand
-	}
-	return f
+	return Found{Env: map[string]string{}, Dockerfile: r.Build.DockerfilePath, Health: r.Deploy.HealthcheckPath,
+		Migrate: preDeploy(r.Deploy.PreDeployCommand), Web: lo.Ternary(r.Deploy.CronSchedule != "", "", r.Deploy.StartCommand), Crons: railwayCrons(r)}
 }
 
-func parseFly(src []byte) (Found, error) {
-	var c struct {
-		Build struct {
-			Dockerfile string `toml:"dockerfile"`
-		} `toml:"build"`
-		Deploy struct {
-			ReleaseCommand string `toml:"release_command"`
-		} `toml:"deploy"`
-		Env         map[string]any    `toml:"env"`
-		Processes   map[string]string `toml:"processes"`
-		Mounts      any               `toml:"mounts"`
-		HTTPService *struct {
-			Processes []string `toml:"processes"`
-			Checks    []struct {
-				Path string `toml:"path"`
-			} `toml:"checks"`
-		} `toml:"http_service"`
-		Checks map[string]struct {
-			Type string `toml:"type"`
+type flyConfig struct {
+	Build struct {
+		Dockerfile string `toml:"dockerfile"`
+	} `toml:"build"`
+	Deploy struct {
+		ReleaseCommand string `toml:"release_command"`
+	} `toml:"deploy"`
+	Env         map[string]any    `toml:"env"`
+	Processes   map[string]string `toml:"processes"`
+	Mounts      any               `toml:"mounts"`
+	HTTPService *struct {
+		Processes []string `toml:"processes"`
+		Checks    []struct {
 			Path string `toml:"path"`
 		} `toml:"checks"`
+	} `toml:"http_service"`
+	Checks map[string]struct {
+		Type string `toml:"type"`
+		Path string `toml:"path"`
+	} `toml:"checks"`
+}
+
+func flyWeb(c flyConfig) []string {
+	if c.HTTPService == nil || len(c.HTTPService.Processes) == 0 {
+		return []string{"app"}
 	}
-	if err := toml.Unmarshal(src, &c); err != nil {
-		return Found{}, err
+	return c.HTTPService.Processes
+}
+
+func flyServiceChecks(c flyConfig) []string {
+	if c.HTTPService == nil {
+		return nil
 	}
-	f := Found{Env: map[string]string{}, Dockerfile: c.Build.Dockerfile, Migrate: c.Deploy.ReleaseCommand}
-	for k, v := range c.Env {
-		f.Env[k] = fmt.Sprint(v)
+	return lo.Map(c.HTTPService.Checks, func(ch flyCheck, _ int) string { return ch.Path })
+}
+
+type flyCheck = struct {
+	Path string `toml:"path"`
+}
+
+func flyHealth(c flyConfig) string {
+	served := flyServiceChecks(c)
+	checked := lo.Map(sortedKeys(c.Checks), func(name string, _ int) string {
+		return lo.Ternary(c.Checks[name].Type == "http", c.Checks[name].Path, "")
+	})
+	return cmp.Or(slices.Concat(served, checked)...)
+}
+
+func fromFly(c flyConfig) Found {
+	web := flyWeb(c)
+	served, workers := lo.FilterReject(sortedKeys(c.Processes), func(name string, _ int) bool { return slices.Contains(web, name) })
+	return Found{
+		Env:        lo.SliceToMap(sortedKeys(c.Env), func(k string) (string, string) { return k, fmt.Sprint(c.Env[k]) }),
+		Dockerfile: c.Build.Dockerfile,
+		Migrate:    c.Deploy.ReleaseCommand,
+		Health:     flyHealth(c),
+		Web:        cmp.Or(lo.Map(served, func(name string, _ int) string { return c.Processes[name] })...),
+		Workers:    lo.Map(workers, func(name string, _ int) Worker { return Worker{Name: name, Command: c.Processes[name]} }),
+		Notes:      note(c.Mounts != nil, "fly.toml mounts a volume; Whisk apps have no disk, so files kept there move to storage (storage: true)."),
 	}
-	web := map[string]bool{"app": true}
-	if c.HTTPService != nil {
-		if len(c.HTTPService.Processes) > 0 {
-			web = map[string]bool{}
-			for _, p := range c.HTTPService.Processes {
-				web[p] = true
-			}
-		}
-		for _, ch := range c.HTTPService.Checks {
-			if ch.Path != "" && f.Health == "" {
-				f.Health = ch.Path
-			}
-		}
-	}
-	for _, name := range sortedKeys(c.Checks) {
-		if ch := c.Checks[name]; ch.Type == "http" && ch.Path != "" && f.Health == "" {
-			f.Health = ch.Path
-		}
-	}
-	for _, name := range sortedKeys(c.Processes) {
-		if web[name] {
-			if f.Web == "" {
-				f.Web = c.Processes[name]
-			}
-			continue
-		}
-		f.Workers = append(f.Workers, Worker{Name: name, Command: c.Processes[name]})
-	}
-	if c.Mounts != nil {
-		f.Notes = append(f.Notes, "fly.toml mounts a volume; Whisk apps have no disk, so files kept there move to storage (storage: true).")
-	}
-	return f, nil
 }
 
 func sortedKeys[V any](m map[string]V) []string {

@@ -7,43 +7,18 @@ import (
 	"github.com/whisk-run/cli/internal/gitcmd"
 )
 
-func (s *session) setupGitHelper(gitURL string) {
-	if !s.env.SetupGit || gitURL == "" {
-		return
-	}
-	origin, err := gitcmd.CredentialOrigin(gitURL)
-	if err != nil || !strings.HasPrefix(origin, "https://") {
-		return
-	}
-	exe, err := s.executable()
-	if err != nil {
-		return
-	}
-	key := gitcmd.HelperKey(origin)
-	cur, err := s.git.Run(s.ctx, s.env.Dir, nil, "config", "--global", "--get-all", key)
-	if err != nil || (!cur.OK() && cur.ExitCode != 1) {
-		return
-	}
-	var current []string
-	if cur.OK() {
-		current = gitcmd.ConfigValues(cur.Stdout)
-	}
-	plan := gitcmd.HelperPlan(key, current, gitcmd.HelperValues(exe))
-	for _, args := range plan {
-		res, err := s.git.Run(s.ctx, s.env.Dir, nil, append([]string{"config", "--global"}, args...)...)
-		if err != nil || !res.OK() {
-			s.printer.Progress("Could not make whisk git's sign-in for %s in your global git config (%s), so plain git commands there may ask for a password; whisk deploy is not affected. Run: git config --global --add %s %q",
-				origin, lastLine(gitcmd.LastLines(res.Stderr, 1)), key, gitcmd.HelperValues(exe)[1])
-			return
-		}
-	}
-	if len(plan) > 0 {
-		s.printer.Progress("git now signs in to %s with your Whisk login, so git push and pull there never ask for a password.", origin)
-	}
+func configReadable(cur gitcmd.Result, err error) bool {
+	return err == nil && (cur.OK() || cur.ExitCode == 1)
 }
 
-func gitURLOf(api string) string {
-	u, err := url.Parse(api)
+func helperValuesIn(cur gitcmd.Result) []string {
+	if !cur.OK() {
+		return nil
+	}
+	return gitcmd.ConfigValues(cur.Stdout)
+}
+
+func gitURLAt(u *url.URL, err error) string {
 	if err != nil || u.Scheme != "https" || u.Port() != "" {
 		return ""
 	}
@@ -52,4 +27,20 @@ func gitURLOf(api string) string {
 		return ""
 	}
 	return "https://git." + rest
+}
+
+func helperWanted(setUp bool, gitURL string) bool {
+	return setUp && gitURL != ""
+}
+
+func gitSucceeded(res gitcmd.Result, err error) bool {
+	return err == nil && res.OK()
+}
+
+func helperChanged(failed bool, steps int) bool {
+	return !failed && steps > 0
+}
+
+func remoteOutdated(cur gitcmd.Result, gitURL string) bool {
+	return cur.OK() && gitcmd.RemoteDisagrees(cur.Out(), gitURL)
 }

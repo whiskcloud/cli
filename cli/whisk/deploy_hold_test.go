@@ -27,13 +27,13 @@ func TestHoldLines(t *testing.T) {
 		{"switched at once", &apitypes.UpdateHold{State: apitypes.UpdateHoldSwitched, StartedAt: start, EndedAt: &quick},
 			"switch: the app's requests waited 1 second while the update switched, so nothing was written in between"},
 		{"put back", &apitypes.UpdateHold{State: apitypes.UpdateHoldPutBack, PointAt: &point, StartedAt: start, EndedAt: &ended},
-			"switch: the update did not go live, so its data was put back as it was at " + when(&point) + ", and the version that was live answers again"},
+			"switch: the update did not go live, so its data was put back as it was at " + when(time.Local, &point) + ", and the version that was live answers again"},
 		{"unchanged", &apitypes.UpdateHold{State: apitypes.UpdateHoldUnchanged, StartedAt: start, EndedAt: &ended},
 			"switch: the update did not go live and changed no data, and the version that was live answers again"},
 		{"released", &apitypes.UpdateHold{State: apitypes.UpdateHoldReleased, StartedAt: start, EndedAt: &ended},
 			"switch: the update went on while the version that was live served"},
 	} {
-		if got := strings.Join(holdLines(tc.h), "\n"); got != tc.want {
+		if got := strings.Join(holdLines(time.Local, tc.h), "\n"); got != tc.want {
 			t.Errorf("%s: holdLines = %q, want %q", tc.name, got, tc.want)
 		}
 	}

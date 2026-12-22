@@ -111,7 +111,7 @@ func TestMountsSecret(t *testing.T) {
 		"RUN npm ci": false,
 	}
 	for src, want := range cases {
-		if got := mountsSecret(src, "NPM_TOKEN"); got != want {
+		if got := mountsSecret(instructionLines([]byte(src)), "NPM_TOKEN"); got != want {
 			t.Errorf("%s: %v, want %v", src, got, want)
 		}
 	}

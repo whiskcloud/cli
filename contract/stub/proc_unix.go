@@ -1,5 +1,7 @@
 //go:build !windows
 
+//purity:shell
+
 package stub
 
 import (
@@ -25,7 +27,8 @@ func terminate(c *exec.Cmd, grace time.Duration) {
 		return
 	}
 	_ = signalGroup(c, syscall.SIGTERM)
-	if !waitAtMost(c, grace) {
+	exited := waitAtMost(c, grace)
+	if !exited {
 		_ = signalGroup(c, syscall.SIGKILL)
 	}
 }

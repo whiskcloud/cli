@@ -1,3 +1,5 @@
+//purity:shell
+
 package main
 
 import (
@@ -35,12 +37,10 @@ func runWorker() error {
 	for {
 		n, err := conn.WaitForNotification(ctx)
 		if err != nil {
-			if ctx.Err() != nil {
-				return nil
-			}
-			return err
+			return stoppedCleanly(ctx.Err(), err)
 		}
-		if n.Payload == "exit" {
+		switch n.Payload {
+		case "exit":
 			logger.Info("canary worker exiting on request")
 			os.Exit(3)
 		}

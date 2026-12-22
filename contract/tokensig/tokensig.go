@@ -2,7 +2,6 @@ package tokensig
 
 import (
 	"crypto/ed25519"
-	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
@@ -11,6 +10,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/whisk-run/contract/over"
 )
 
 const Header = "Whisk-Signature"
@@ -47,71 +48,67 @@ func BodySum(body []byte) string {
 	return hex.EncodeToString(sum[:])
 }
 
-func Sign(key ed25519.PrivateKey, method, requestURI string, now time.Time, body []byte, token string) string {
-	t := now.Unix()
-	sig := ed25519.Sign(key, Canonical(method, requestURI, t, body, token))
-	return fmt.Sprintf("t=%d, sig=%s", t, base64.StdEncoding.EncodeToString(sig))
+type parsed struct {
+	t            int64
+	sig          []byte
+	haveT, haveS bool
+	bad          bool
 }
 
 func Parse(header string) (int64, []byte, error) {
-	header = strings.TrimSpace(header)
-	if header == "" {
+	trimmed := strings.TrimSpace(header)
+	if trimmed == "" {
 		return 0, nil, ErrMissing
 	}
-	var t int64
-	var sig []byte
-	var haveT, haveSig bool
-	for _, part := range strings.Split(header, ",") {
-		k, v, ok := strings.Cut(strings.TrimSpace(part), "=")
-		if !ok {
-			return 0, nil, ErrMalformed
-		}
-		switch k {
-		case "t":
-			n, err := strconv.ParseInt(v, 10, 64)
-			if err != nil {
-				return 0, nil, ErrMalformed
-			}
-			t, haveT = n, true
-		case "sig":
-			b, err := base64.StdEncoding.DecodeString(v)
-			if err != nil || len(b) != ed25519.SignatureSize {
-				return 0, nil, ErrMalformed
-			}
-			sig, haveSig = b, true
-		}
-	}
-	if !haveT || !haveSig {
+	p := over.Fold(strings.Split(trimmed, ","), parsed{}, readPart)
+	if p.bad || !p.haveT || !p.haveS {
 		return 0, nil, ErrMalformed
 	}
-	return t, sig, nil
+	return p.t, p.sig, nil
 }
 
-func Verify(pub ed25519.PublicKey, header, method, requestURI string, body []byte, token string, now time.Time) error {
-	return VerifySum(pub, header, method, requestURI, BodySum(body), token, now)
-}
-
-func VerifySum(pub ed25519.PublicKey, header, method, requestURI, bodySum, token string, now time.Time) error {
-	t, sig, err := Parse(header)
-	if err != nil {
-		return err
+func readPart(p parsed, part string) parsed {
+	k, v, ok := strings.Cut(strings.TrimSpace(part), "=")
+	switch {
+	case !ok || p.bad:
+		return parsed{bad: true}
+	case k == "t":
+		n, err := strconv.ParseInt(v, 10, 64)
+		return parsed{t: n, haveT: true, sig: p.sig, haveS: p.haveS, bad: err != nil}
+	case k == "sig":
+		b, err := base64.StdEncoding.DecodeString(v)
+		return parsed{t: p.t, haveT: p.haveT, sig: b, haveS: true, bad: err != nil || len(b) != ed25519.SignatureSize}
 	}
-	skew := now.Sub(time.Unix(t, 0))
-	if skew > MaxSkew || skew < -MaxSkew {
+	return p
+}
+
+func signedAt(t int64, sig []byte) string {
+	return fmt.Sprintf("t=%d, sig=%s", t, base64.StdEncoding.EncodeToString(sig))
+}
+
+func fresh(pub ed25519.PublicKey, skew time.Duration) error {
+	switch {
+	case skew > MaxSkew || skew < -MaxSkew:
 		return ErrStale
-	}
-	if len(pub) != ed25519.PublicKeySize || !ed25519.Verify(pub, CanonicalSum(method, requestURI, t, bodySum, token), sig) {
+	case len(pub) != ed25519.PublicKeySize:
 		return ErrBad
 	}
 	return nil
 }
 
-func NewKey() (publicKey, privateKey string, err error) {
-	pub, priv, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		return "", "", err
+func verdict(ok bool) error {
+	if ok {
+		return nil
 	}
-	return EncodePublic(pub), base64.StdEncoding.EncodeToString(priv.Seed()), nil
+	return ErrBad
+}
+
+func seed(s string) ([]byte, error) {
+	b, err := base64.StdEncoding.DecodeString(strings.TrimSpace(s))
+	if err != nil || len(b) != ed25519.SeedSize {
+		return nil, errors.New("the stored private key is not a 32-byte seed in standard base64")
+	}
+	return b, nil
 }
 
 func EncodePublic(pub ed25519.PublicKey) string {
@@ -124,12 +121,4 @@ func ParsePublic(s string) (ed25519.PublicKey, error) {
 		return nil, errors.New("the public key is not 32 bytes of standard base64")
 	}
 	return ed25519.PublicKey(b), nil
-}
-
-func ParsePrivate(s string) (ed25519.PrivateKey, error) {
-	b, err := base64.StdEncoding.DecodeString(strings.TrimSpace(s))
-	if err != nil || len(b) != ed25519.SeedSize {
-		return nil, errors.New("the stored private key is not a 32-byte seed in standard base64")
-	}
-	return ed25519.NewKeyFromSeed(b), nil
 }

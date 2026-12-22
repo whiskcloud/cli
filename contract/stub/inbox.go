@@ -1,12 +1,14 @@
 package stub
 
 import (
+	"cmp"
 	"fmt"
 	"slices"
 	"time"
 
 	werrors "github.com/whisk-run/contract/errors"
 	"github.com/whisk-run/contract/inbound"
+	"github.com/whisk-run/contract/over"
 )
 
 const stubDomain = "in.localhost"
@@ -60,11 +62,11 @@ func inboxFileSpecs(kept bool, appID, eventID string, raw []byte, attachments []
 		return []fileSpec{}
 	}
 	prefix := "app/" + appID + "/inbox/" + eventID + "/"
-	specs := []fileSpec{{Key: prefix + "message.eml", Filename: "message.eml", ContentType: "message/rfc822", Content: raw}}
-	for i, att := range attachments[:min(len(attachments), inbound.MaxAttachments)] {
-		specs = append(specs, fileSpec{Key: fmt.Sprintf("%s%d-%s", prefix, i+1, inbound.SafeName(att.Filename)), Filename: att.Filename, ContentType: att.ContentType, Content: att.Content})
-	}
-	return specs
+	message := fileSpec{Key: prefix + "message.eml", Filename: "message.eml", ContentType: "message/rfc822", Content: raw}
+	rest := over.MapAt(attachments[:min(len(attachments), inbound.MaxAttachments)], func(i int, att inbound.Attachment) fileSpec {
+		return fileSpec{Key: fmt.Sprintf("%s%d-%s", prefix, i+1, inbound.SafeName(att.Filename)), Filename: att.Filename, ContentType: att.ContentType, Content: att.Content}
+	})
+	return slices.Concat([]fileSpec{message}, rest)
 }
 
 func inboxDelivery(msg inbound.Message, target inbound.Target, files []inbound.File, at time.Time) inbound.Delivery {
@@ -75,12 +77,15 @@ func inboxDelivery(msg inbound.Message, target inbound.Target, files []inbound.F
 }
 
 func inboxEvent(id string, at time.Time, reason string, body []byte) webhookEvent {
-	status := "queued"
-	if reason != "" {
-		status = "skipped"
-	}
 	return webhookEvent{ID: id, Source: inbound.SourceName, ReceivedAt: at, Headers: map[string]string{"Content-Type": "application/json"},
-		Verified: true, DeliveryStatus: status, Reason: reason, Body: body, BodyText: string(body)}
+		Verified: true, DeliveryStatus: inboxStatus(reason), Reason: reason, Body: body, BodyText: string(body)}
+}
+
+func inboxStatus(reason string) string {
+	if reason != "" {
+		return "skipped"
+	}
+	return "queued"
 }
 
 func inboxDroppedAnswer(id, reason string) map[string]any {
@@ -92,11 +97,7 @@ func inboxDeliveredAnswer(id string, target inbound.Target, d inbound.Delivery) 
 }
 
 func storedFileOf(spec fileSpec, id string, at time.Time) stubFile {
-	contentType := spec.ContentType
-	if contentType == "" {
-		contentType = "application/octet-stream"
-	}
-	return stubFile{ID: id, Key: spec.Key, Filename: spec.Filename, Bytes: int64(len(spec.Content)), ContentType: contentType,
+	return stubFile{ID: id, Key: spec.Key, Filename: spec.Filename, Bytes: int64(len(spec.Content)), ContentType: cmp.Or(spec.ContentType, "application/octet-stream"),
 		Status: "clean", AuthorisedBy: "platform", AuthorisedAt: at, Visibility: "private", content: spec.Content}
 }
 

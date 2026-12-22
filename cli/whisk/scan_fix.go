@@ -1,22 +1,18 @@
 package whisk
 
 import (
-	"context"
+	"cmp"
 	"fmt"
-	"io"
-	"os"
+	"maps"
 	"path"
-	"path/filepath"
 	"slices"
-	"sort"
 	"strings"
-	"time"
+
+	"github.com/samber/lo"
 
 	"golang.org/x/mod/semver"
 
 	"github.com/whisk-run/cli/internal/api"
-	"github.com/whisk-run/cli/internal/output"
-	"github.com/whisk-run/contract/run"
 	"github.com/whisk-run/contract/supply"
 )
 
@@ -36,38 +32,45 @@ type fixPackage struct {
 	Severity string `json:"severity"`
 }
 
-func planScanFix(fs []api.PackageFinding) (steps []fixStep, skipped []api.PackageFinding) {
-	byLock := map[string]*fixStep{}
-	for _, f := range fs {
-		if !f.Serious() {
-			continue
+type lockedFinding struct {
+	finding          api.PackageFinding
+	ecosystem, lock  string
+	serious, fixable bool
+}
+
+func lockedOf(f api.PackageFinding) lockedFinding {
+	ecosystem, lock, ok := fixableAt(f)
+	return lockedFinding{finding: f, ecosystem: ecosystem, lock: lock, serious: f.Serious(), fixable: ok}
+}
+
+func planScanFix(fs []api.PackageFinding) ([]fixStep, []api.PackageFinding) {
+	serious := lo.Filter(lo.Map(fs, func(f api.PackageFinding, _ int) lockedFinding { return lockedOf(f) }), func(l lockedFinding, _ int) bool { return l.serious })
+	byLock := lo.GroupBy(lo.Filter(serious, func(l lockedFinding, _ int) bool { return l.fixable }), func(l lockedFinding) string { return l.lock })
+	steps := slices.Concat(lo.Map(slices.Sorted(maps.Keys(byLock)), func(lock string, _ int) []fixStep { return []fixStep{lockStep(lock, byLock[lock])} })...)
+	skipped := slices.Concat(lo.Map(serious, func(l lockedFinding, _ int) []api.PackageFinding {
+		if l.fixable {
+			return nil
 		}
-		eco, lock, ok := fixableAt(f)
-		if !ok {
-			skipped = append(skipped, f)
-			continue
-		}
-		s := byLock[lock]
-		if s == nil {
-			s = &fixStep{Dir: path.Dir(lock), Ecosystem: eco, Lockfile: lock}
-			byLock[lock] = s
-		}
-		p := fixPackage{Name: f.Package, From: f.Version, Fixed: f.Fixed, ID: f.ID, Severity: string(f.Severity)}
-		if i := slices.IndexFunc(s.Packages, func(q fixPackage) bool { return q.Name == p.Name }); i >= 0 {
-			if newerVersion(p.Fixed, s.Packages[i].Fixed) {
-				s.Packages[i].Fixed = p.Fixed
-			}
-			s.Packages[i].ID += ", " + p.ID
-			continue
-		}
-		s.Packages = append(s.Packages, p)
-	}
-	for _, s := range byLock {
-		s.Commands = fixCommands(*s)
-		steps = append(steps, *s)
-	}
-	sort.Slice(steps, func(i, j int) bool { return steps[i].Lockfile < steps[j].Lockfile })
+		return []api.PackageFinding{l.finding}
+	})...)
 	return steps, skipped
+}
+
+func lockStep(lock string, found []lockedFinding) fixStep {
+	named := lo.GroupBy(found, func(l lockedFinding) string { return l.finding.Package })
+	names := lo.Uniq(lo.Map(found, func(l lockedFinding, _ int) string { return l.finding.Package }))
+	packages := lo.Map(names, func(name string, _ int) fixPackage { return packageFix(named[name]) })
+	step := fixStep{Dir: path.Dir(lock), Ecosystem: found[0].ecosystem, Lockfile: lock, Packages: packages}
+	return fixStep{Dir: step.Dir, Ecosystem: step.Ecosystem, Lockfile: step.Lockfile, Packages: step.Packages, Commands: fixCommands(step)}
+}
+
+func packageFix(found []lockedFinding) fixPackage {
+	first := found[0].finding
+	newest := lo.Reduce(found[1:], func(fixed string, l lockedFinding, _ int) string {
+		return lo.Ternary(newerVersion(l.finding.Fixed, fixed), l.finding.Fixed, fixed)
+	}, first.Fixed)
+	ids := strings.Join(lo.Map(found, func(l lockedFinding, _ int) string { return l.finding.ID }), ", ")
+	return fixPackage{Name: first.Package, From: first.Version, Fixed: newest, ID: ids, Severity: string(first.Severity)}
 }
 
 func fixableAt(f api.PackageFinding) (ecosystem, lockfile string, ok bool) {
@@ -93,25 +96,16 @@ func fixableAt(f api.PackageFinding) (ecosystem, lockfile string, ok bool) {
 }
 
 func fixCommands(s fixStep) [][]string {
-	names := make([]string, len(s.Packages))
-	for i, p := range s.Packages {
-		names[i] = p.Name
-	}
+	names := lo.Map(s.Packages, func(p fixPackage, _ int) string { return p.Name })
 	switch s.Ecosystem {
 	case supply.NPM:
-		return [][]string{append([]string{"npm", "update", "--package-lock-only", "--ignore-scripts", "--no-audit", "--no-fund"}, names...)}
+		return [][]string{slices.Concat([]string{"npm", "update", "--package-lock-only", "--ignore-scripts", "--no-audit", "--no-fund"}, names)}
 	case supply.Go:
-		get := []string{"go", "get"}
-		for _, p := range s.Packages {
-			get = append(get, p.Name+"@"+goVersion(p.Fixed))
-		}
-		return [][]string{get, {"go", "mod", "tidy"}}
+		wanted := lo.Map(s.Packages, func(p fixPackage, _ int) string { return p.Name + "@" + goVersion(p.Fixed) })
+		return [][]string{slices.Concat([]string{"go", "get"}, wanted), {"go", "mod", "tidy"}}
 	case supply.PyPI:
-		cmd := []string{"uv", "lock"}
-		for _, n := range names {
-			cmd = append(cmd, "--upgrade-package", n)
-		}
-		return [][]string{cmd}
+		upgrades := lo.FlatMap(names, func(n string, _ int) []string { return []string{"--upgrade-package", n} })
+		return [][]string{slices.Concat([]string{"uv", "lock"}, upgrades)}
 	}
 	return nil
 }
@@ -134,25 +128,19 @@ func reachesFix(installed, fixed string) bool {
 const allowFile = supply.AllowDir + "/security-fixes"
 
 func allowLines(existing string, tooNew []supply.Package, why map[string]string) string {
-	lines := map[string]string{}
-	for _, l := range strings.Split(existing, "\n") {
-		if f := strings.Fields(l); len(f) >= 2 && !strings.HasPrefix(f[0], "#") {
-			lines[packageOf(f[0])] = strings.TrimSpace(l)
+	kept := lo.FilterMap(strings.Split(existing, "\n"), func(l string, _ int) (lo.Entry[string, string], bool) {
+		f := strings.Fields(l)
+		if len(f) < 2 || strings.HasPrefix(f[0], "#") {
+			return lo.Entry[string, string]{}, false
 		}
-	}
-	for _, p := range tooNew {
-		lines[p.Name] = p.Key() + " fixes " + why[p.Name]
-	}
-	names := make([]string, 0, len(lines))
-	for n := range lines {
-		names = append(names, n)
-	}
-	sort.Strings(names)
-	out := "# Versions under a week old that fix a serious advisory, written by whisk scan --fix.\n"
-	for _, n := range names {
-		out += lines[n] + "\n"
-	}
-	return out
+		return lo.Entry[string, string]{Key: packageOf(f[0]), Value: strings.TrimSpace(l)}, true
+	})
+	added := lo.Map(tooNew, func(p supply.Package, _ int) lo.Entry[string, string] {
+		return lo.Entry[string, string]{Key: p.Name, Value: p.Key() + " fixes " + why[p.Name]}
+	})
+	lines := lo.FromEntries(slices.Concat(kept, added))
+	listed := lo.Map(slices.Sorted(maps.Keys(lines)), func(n string, _ int) string { return lines[n] + "\n" })
+	return "# Versions under a week old that fix a serious advisory, written by whisk scan --fix.\n" + strings.Join(listed, "")
 }
 
 func packageOf(key string) string {
@@ -162,20 +150,20 @@ func packageOf(key string) string {
 	return key
 }
 
-func gitignoreKeepsAllow(gi string) (string, bool) {
-	lines := strings.Split(gi, "\n")
-	changed := false
-	for i, l := range lines {
-		switch strings.TrimSpace(l) {
-		case ".whisk", ".whisk/", "/.whisk", "/.whisk/":
-			lines[i] = strings.TrimSuffix(strings.TrimSpace(l), "/") + "/*\n!" + supply.AllowDir + "/"
-			changed = true
-		}
-	}
-	return strings.Join(lines, "\n"), changed
+func ignoresWhisk(line string) bool {
+	return slices.Contains([]string{".whisk", ".whisk/", "/.whisk", "/.whisk/"}, strings.TrimSpace(line))
 }
 
-const fixWindow = 10 * time.Minute
+func gitignoreKeepsAllow(gi string) (string, bool) {
+	lines := strings.Split(gi, "\n")
+	kept := lo.Map(lines, func(l string, _ int) string {
+		if !ignoresWhisk(l) {
+			return l
+		}
+		return strings.TrimSuffix(strings.TrimSpace(l), "/") + "/*\n!" + supply.AllowDir + "/"
+	})
+	return strings.Join(kept, "\n"), slices.ContainsFunc(lines, ignoresWhisk)
+}
 
 type scanFixResult struct {
 	Fixed    []fixPackage         `json:"fixed"`
@@ -186,108 +174,55 @@ type scanFixResult struct {
 	Changed  bool                 `json:"changed"`
 }
 
-func scanFix(ctx context.Context, dir string, steps []fixStep, skipped []api.PackageFinding, progress func(string, ...any)) (scanFixResult, error) {
-	res := scanFixResult{Fixed: []fixPackage{}, NotFixed: []fixPackage{}, Allowed: []string{}, Skipped: skipped, Problems: []supply.Problem{}}
-	why := map[string]string{}
-	for _, s := range steps {
-		fixed, notFixed, err := runFixStep(ctx, dir, s, progress)
-		if err != nil {
-			return res, err
-		}
-		for _, p := range fixed {
-			why[p.Name] = p.ID + " (" + p.Severity + ")"
-		}
-		res.Fixed = append(res.Fixed, fixed...)
-		res.NotFixed = append(res.NotFixed, notFixed...)
-	}
-	if len(res.Fixed) == 0 {
-		return res, nil
-	}
-	res.Changed = true
-	allowed, problems, err := allowTooNew(ctx, dir, why)
-	res.Allowed, res.Problems = append(res.Allowed, allowed...), append(res.Problems, problems...)
-	return res, err
+type fixed struct {
+	step          fixStep
+	done, notDone []fixPackage
 }
 
-func runFixStep(ctx context.Context, dir string, s fixStep, progress func(string, ...any)) (fixed, notFixed []fixPackage, err error) {
-	for _, c := range s.Commands {
-		progress("scan: %s in %s", strings.Join(c, " "), s.Dir)
-		cmd := run.Command(ctx, fixWindow, c[0], c[1:]...)
-		cmd.Dir = filepath.Join(dir, filepath.FromSlash(s.Dir))
-		if out, err := cmd.CombinedOutput(); err != nil {
-			return nil, nil, output.New("SCAN_FIX_FAILED", fmt.Sprintf("%s in %s failed: %s", strings.Join(c, " "), s.Dir, lastOutput(string(out), err)),
-				"Fix what the package manager says, or move the package by hand, then run whisk scan --fix again.", map[string]any{"dir": s.Dir, "command": c})
-		}
+func fixedResult(steps []fixed, skipped []api.PackageFinding, failed error) (scanFixResult, map[string]string) {
+	done := lo.FlatMap(steps, func(f fixed, _ int) []fixPackage { return f.done })
+	notDone := lo.FlatMap(steps, func(f fixed, _ int) []fixPackage { return f.notDone })
+	why := lo.SliceToMap(done, func(p fixPackage) (string, string) { return p.Name, p.ID + " (" + p.Severity + ")" })
+	return scanFixResult{Fixed: done, NotFixed: notDone, Allowed: []string{}, Skipped: skipped, Problems: []supply.Problem{}, Changed: failed == nil && len(done) > 0}, why
+}
+
+func (r scanFixResult) allowing(allowed []string, problems []supply.Problem) scanFixResult {
+	return scanFixResult{Fixed: r.Fixed, NotFixed: r.NotFixed, Allowed: lo.Flatten([][]string{r.Allowed, allowed}), Skipped: r.Skipped,
+		Problems: lo.Flatten([][]supply.Problem{r.Problems, problems}), Changed: r.Changed}
+}
+
+func splitByFix(installed []supply.Package, wanted []fixPackage) (done, notDone []fixPackage) {
+	reached := func(p fixPackage, _ int) bool {
+		got := oldestInstalled(installed, p.Name)
+		return got != "" && reachesFix(got, p.Fixed)
 	}
-	b, err := os.ReadFile(filepath.Join(dir, filepath.FromSlash(installedIn(s))))
-	if err != nil {
-		return nil, nil, output.New("SCAN_FIX_FAILED", "The lockfile "+installedIn(s)+" could not be read after the update: "+err.Error(),
-			"Run whisk scan --fix in the app's directory.", nil)
-	}
-	installed, err := supply.Parse(installedIn(s), b)
-	if err != nil {
-		return nil, nil, output.New("SCAN_FIX_FAILED", err.Error(), "Run whisk scan --fix in the app's directory.", nil)
-	}
-	for _, p := range s.Packages {
-		if got := oldestInstalled(installed, p.Name); got != "" && reachesFix(got, p.Fixed) {
-			fixed = append(fixed, p)
-		} else {
-			notFixed = append(notFixed, p)
-		}
-	}
-	return fixed, notFixed, nil
+	return slices.Concat(lo.Map(wanted, func(p fixPackage, i int) []fixPackage { return lo.Ternary(reached(p, i), []fixPackage{p}, nil) })...),
+		slices.Concat(lo.Map(wanted, func(p fixPackage, i int) []fixPackage { return lo.Ternary(reached(p, i), nil, []fixPackage{p}) })...)
 }
 
 func oldestInstalled(installed []supply.Package, name string) string {
-	got := ""
-	for _, q := range installed {
+	return lo.Reduce(installed, func(got string, q supply.Package, _ int) string {
 		if q.Name == name && (got == "" || newerVersion(got, q.Version)) {
-			got = q.Version
+			return q.Version
 		}
-	}
-	return got
+		return got
+	}, "")
 }
 
-func allowTooNew(ctx context.Context, dir string, why map[string]string) (allowed []string, problems []supply.Problem, err error) {
-	check, err := supply.Check(ctx, supply.Options{Dir: dir})
-	if err != nil {
-		return nil, nil, output.New("PACKAGE_AGE_UNKNOWN", "The new versions' ages could not be read: "+err.Error(), "Run whisk packages check to see which, then whisk scan --fix again.", nil)
-	}
-	tooNew := []supply.Package{}
-	for _, p := range check.Problems {
-		if _, fixing := why[p.Package.Name]; fixing && p.Code == supply.CodeTooNew {
-			tooNew = append(tooNew, p.Package)
-			continue
-		}
-		problems = append(problems, p)
-	}
-	if len(tooNew) == 0 {
-		return nil, problems, nil
-	}
-	file := filepath.Join(dir, filepath.FromSlash(allowFile))
-	old, _ := os.ReadFile(file)
-	if err := os.MkdirAll(filepath.Dir(file), 0o755); err != nil {
-		return nil, problems, err
-	}
-	if err := os.WriteFile(file, []byte(allowLines(string(old), tooNew, why)), 0o644); err != nil {
-		return nil, problems, err
-	}
-	for _, p := range tooNew {
-		allowed = append(allowed, p.Key())
-	}
-	return allowed, problems, keepAllowCommitted(dir)
+func tooNewFix(p supply.Problem, why map[string]string) bool {
+	_, fixing := why[p.Package.Name]
+	return fixing && p.Code == supply.CodeTooNew
 }
 
-func keepAllowCommitted(dir string) error {
-	gi := filepath.Join(dir, ".gitignore")
-	b, err := os.ReadFile(gi)
-	if err != nil {
-		return nil
-	}
-	if next, changed := gitignoreKeepsAllow(string(b)); changed {
-		return os.WriteFile(gi, []byte(next), 0o644)
-	}
-	return nil
+func splitTooNew(problems []supply.Problem, why map[string]string) ([]supply.Package, []supply.Problem) {
+	fresh := lo.FilterMap(problems, func(p supply.Problem, _ int) (supply.Package, bool) { return p.Package, tooNewFix(p, why) })
+	rest := slices.Concat(lo.Map(problems, func(p supply.Problem, _ int) []supply.Problem {
+		if tooNewFix(p, why) {
+			return nil
+		}
+		return []supply.Problem{p}
+	})...)
+	return fresh, rest
 }
 
 func installedIn(s fixStep) string {
@@ -305,31 +240,29 @@ func lastOutput(out string, err error) string {
 	return err.Error()
 }
 
-func printScanFix(w io.Writer, r scanFixResult) {
+func scanFixText(r scanFixResult) string {
 	if len(r.Fixed)+len(r.NotFixed)+len(r.Skipped) == 0 {
-		fmt.Fprintln(w, "Nothing serious to fix in the app's own packages.")
-		return
+		return "Nothing serious to fix in the app's own packages.\n"
 	}
-	for _, p := range r.Fixed {
-		fmt.Fprintf(w, "fixed: %s %s, needs %s or later (%s)\n", p.Name, p.From, p.Fixed, p.ID)
-	}
-	for _, a := range r.Allowed {
-		fmt.Fprintf(w, "let past the week's wait in %s: %s\n", allowFile, a)
-	}
-	for _, p := range r.NotFixed {
-		fmt.Fprintf(w, "not fixed: %s %s needs %s, which no dependent's range allows; raise the package that brings it in (%s)\n", p.Name, p.From, p.Fixed, p.ID)
-	}
-	for _, f := range r.Skipped {
-		where := f.Path
-		if where == "" {
-			where = string(f.Where)
-		}
-		fmt.Fprintf(w, "for you: %s %s in %s needs %s (%s)\n", f.Package, f.Version, where, f.Fixed, f.ID)
-	}
-	for _, p := range r.Problems {
-		fmt.Fprintf(w, "deploy would refuse: %s %s: %s\n", p.Code, p.Package.Key(), p.Reason)
-	}
-	if r.Changed {
-		fmt.Fprintln(w, "Commit the changed files, deploy, then run whisk scan --now.")
-	}
+	done := lo.Map(r.Fixed, func(p fixPackage, _ int) string {
+		return fmt.Sprintf("fixed: %s %s, needs %s or later (%s)\n", p.Name, p.From, p.Fixed, p.ID)
+	})
+	allowed := lo.Map(r.Allowed, func(a string, _ int) string {
+		return fmt.Sprintf("let past the week's wait in %s: %s\n", allowFile, a)
+	})
+	notDone := lo.Map(r.NotFixed, func(p fixPackage, _ int) string {
+		return fmt.Sprintf("not fixed: %s %s needs %s, which no dependent's range allows; raise the package that brings it in (%s)\n", p.Name, p.From, p.Fixed, p.ID)
+	})
+	skipped := lo.Map(r.Skipped, func(f api.PackageFinding, _ int) string {
+		return fmt.Sprintf("for you: %s %s in %s needs %s (%s)\n", f.Package, f.Version, cmp.Or(f.Path, string(f.Where)), f.Fixed, f.ID)
+	})
+	refused := lo.Map(r.Problems, func(p supply.Problem, _ int) string {
+		return fmt.Sprintf("deploy would refuse: %s %s: %s\n", p.Code, p.Package.Key(), p.Reason)
+	})
+	commit := lo.Ternary(r.Changed, []string{"Commit the changed files, deploy, then run whisk scan --now.\n"}, nil)
+	return strings.Join(slices.Concat(done, allowed, notDone, skipped, refused, commit), "")
+}
+
+func packageKeys(packages []supply.Package) []string {
+	return lo.Map(packages, func(p supply.Package, _ int) string { return p.Key() })
 }

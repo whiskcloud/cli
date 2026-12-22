@@ -5,6 +5,8 @@ import (
 	"maps"
 	"slices"
 	"strings"
+
+	"github.com/whisk-run/contract/over"
 )
 
 type Machine struct {
@@ -15,33 +17,14 @@ type Machine struct {
 }
 
 func (m Machine) States() []string {
-	seen := map[string]bool{}
-	for _, s := range m.Starts {
-		seen[s] = true
-	}
-	for from, tos := range m.Moves {
-		seen[from] = true
-		for _, to := range tos {
-			seen[to] = true
-		}
-	}
-	out := make([]string, 0, len(seen))
-	for s := range seen {
-		out = append(out, s)
-	}
-	slices.Sort(out)
-	return out
+	froms := slices.Sorted(maps.Keys(m.Moves))
+	tos := over.Flat(froms, func(s string) []string { return m.Moves[s] })
+	return slices.Sorted(maps.Keys(over.Set(slices.Concat(m.Starts, froms, tos))))
 }
 
 func (m Machine) Pairs() [][2]string {
-	var out [][2]string
-	for _, from := range slices.Sorted(maps.Keys(m.Moves)) {
-		for _, to := range m.Moves[from] {
-			out = append(out, [2]string{from, to})
-		}
-	}
-	slices.SortFunc(out, func(a, b [2]string) int { return strings.Compare(a[0]+"\x00"+a[1], b[0]+"\x00"+b[1]) })
-	return out
+	pairs := m.edges(slices.Sorted(maps.Keys(m.Moves)))
+	return slices.SortedFunc(slices.Values(pairs), func(a, b [2]string) int { return strings.Compare(a[0]+"\x00"+a[1], b[0]+"\x00"+b[1]) })
 }
 
 func (m Machine) Can(from, to string) bool {
@@ -100,47 +83,18 @@ func Check(m Machine) error {
 }
 
 func (m Machine) reach(frontier []string, seen map[string]bool) map[string]bool {
-	fresh := keep(frontier, func(s string) bool { return !seen[s] })
+	fresh := over.Keep(frontier, func(s string) bool { return !seen[s] })
 	if len(fresh) == 0 {
 		return seen
 	}
-	return m.reach(slices.Concat(m.targets(fresh)...), maps.Collect(func(yield func(string, bool) bool) {
-		for _, s := range slices.Concat(slices.Sorted(maps.Keys(seen)), fresh) {
-			if !yield(s, true) {
-				return
-			}
-		}
-	}))
-}
-
-func keep(xs []string, f func(string) bool) []string {
-	return slices.Collect(func(yield func(string) bool) {
-		for _, x := range xs {
-			if f(x) && !yield(x) {
-				return
-			}
-		}
-	})
-}
-
-func (m Machine) targets(from []string) [][]string {
-	out := make([][]string, len(from))
-	for i, s := range from {
-		out[i] = m.Moves[s]
-	}
-	return out
+	next := over.Flat(fresh, func(s string) []string { return m.Moves[s] })
+	return m.reach(next, over.Set(slices.Concat(slices.Sorted(maps.Keys(seen)), fresh)))
 }
 
 func (m Machine) edges(from []string) [][2]string {
-	out := make([][][2]string, len(from))
-	for i, s := range from {
-		row := make([][2]string, len(m.Moves[s]))
-		for j, t := range m.Moves[s] {
-			row[j] = [2]string{s, t}
-		}
-		out[i] = row
-	}
-	return slices.Concat(out...)
+	return over.Flat(from, func(s string) [][2]string {
+		return over.Map(m.Moves[s], func(t string) [2]string { return [2]string{s, t} })
+	})
 }
 
 func (m Machine) Path(from, to string) []string {
@@ -171,7 +125,7 @@ func (m Machine) parents(frontier []string, prev map[string]string, to string) m
 			}
 		}
 	})
-	added := keep(slices.Sorted(maps.Keys(grown)), func(s string) bool {
+	added := over.Keep(slices.Sorted(maps.Keys(grown)), func(s string) bool {
 		_, before := prev[s]
 		return !before
 	})

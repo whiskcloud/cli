@@ -115,8 +115,7 @@ func (s *session) deployBlocked(client *api.Client, org, app string, ev api.Depl
 }
 
 func (s *session) errorOrFetched(ev api.DeployEvent, client *api.Client, org, app string) *werrors.Detail {
-	known := ev.Error != nil
-	if known {
+	if ev.Error != nil {
 		return ev.Error
 	}
 	return s.deployErrorOf(client, org, app, ev.DeployID)

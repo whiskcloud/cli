@@ -1,81 +1,72 @@
+//purity:shell
+
 package main
 
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"net/http"
-	"strings"
 	"time"
 )
 
 func diagDomains(w http.ResponseWriter, req *http.Request) {
-	var in struct {
-		Op       string `json:"op"`
-		Hostname string `json:"hostname"`
-		ID       string `json:"id"`
-		App      string `json:"app"`
-	}
-	if err := json.NewDecoder(req.Body).Decode(&in); err != nil {
+	var in domainAsk
+	dec := json.NewDecoder(req.Body)
+	if err := dec.Decode(&in); err != nil {
 		writeJSON(w, 400, map[string]string{"error": "a JSON body with an op is required"})
 		return
 	}
-	ctx := req.Context()
-	if in.App != "" {
-		writeJSON(w, 200, foreignDomains(ctx, in.App))
+	app := nonEmpty(in.App)
+	if app != nil {
+		writeJSON(w, 200, foreignDomains(req.Context(), *app))
 		return
 	}
-	var out map[string]any
-	var err error
+	if no := domainOpRefusal(in.Op); no != nil {
+		refuse(w, no)
+		return
+	}
+	out, err := runDomainOp(req.Context(), in)
+	answerDomains(w, out, err)
+}
+
+func runDomainOp(ctx context.Context, in domainAsk) (map[string]any, error) {
 	switch in.Op {
-	case "list":
-		var items []Domain
-		items, err = domains.List(ctx)
-		out = map[string]any{"status": 200, "items": items}
 	case "add":
-		var d Domain
-		d, err = domains.Add(ctx, in.Hostname)
-		out = map[string]any{"status": 201, "domain": d}
+		d, err := domains.Add(ctx, in.Hostname)
+		return map[string]any{"status": 201, "domain": d}, err
 	case "verify":
-		var d Domain
-		d, err = domains.Verify(ctx, in.ID)
-		out = map[string]any{"status": 200, "domain": d}
+		d, err := domains.Verify(ctx, in.ID)
+		return map[string]any{"status": 200, "domain": d}, err
 	case "remove":
-		err = domains.Remove(ctx, in.ID)
-		out = map[string]any{"status": 204}
+		return map[string]any{"status": 204}, domains.Remove(ctx, in.ID)
 	default:
-		writeJSON(w, 400, map[string]string{"error": "op is list, add, verify or remove"})
-		return
-	}
-	var pe *PlatformError
-	switch {
-	case errors.As(err, &pe):
-		writeJSON(w, 200, map[string]any{"status": pe.Status, "error": pe})
-	case err != nil:
-		writeJSON(w, 502, map[string]string{"error": err.Error()})
-	default:
-		writeJSON(w, 200, out)
+		items, err := domains.List(ctx)
+		return map[string]any{"status": 200, "items": items}, err
 	}
 }
 
+func answerDomains(w http.ResponseWriter, out map[string]any, err error) {
+	status, body := domainsAnswer(out, err)
+	writeJSON(w, status, body)
+}
+
 func foreignDomains(ctx context.Context, app string) map[string]any {
-	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	bounded, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	own := platformURL()
-	base := own[:strings.LastIndex(own, "/")+1] + app
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/domains", nil)
+	req, err := http.NewRequestWithContext(bounded, http.MethodGet, siblingAppURL(platformURL(), app)+"/domains", nil)
 	if err != nil {
-		return map[string]any{"status": 0, "error": err.Error()}
+		return unanswered(err)
 	}
 	req.Header.Set("Authorization", "Bearer "+env("WHISK_SERVICE_TOKEN", ""))
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
-		return map[string]any{"status": 0, "error": err.Error()}
+		return unanswered(err)
 	}
 	defer resp.Body.Close()
 	var body struct {
 		Error PlatformError `json:"error"`
 	}
-	_ = json.NewDecoder(resp.Body).Decode(&body)
+	dec := json.NewDecoder(resp.Body)
+	_ = dec.Decode(&body)
 	return map[string]any{"status": resp.StatusCode, "error": body.Error}
 }

@@ -1,23 +1,24 @@
 package gitcmd
 
 import (
-	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
 	"net/url"
-	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
 	"time"
 
+	"github.com/samber/lo"
+
+	"github.com/whisk-run/contract/over"
+
 	werrors "github.com/whisk-run/contract/errors"
-	"github.com/whisk-run/contract/run"
 )
 
 type Result struct {
@@ -40,59 +41,7 @@ const Timeout = 30 * time.Minute
 
 type Exec struct{}
 
-func (Exec) Run(ctx context.Context, dir string, env []string, args ...string) (Result, error) {
-	if _, err := exec.LookPath("git"); err != nil {
-		return Result{}, ErrNotInstalled
-	}
-	cmd := run.Command(ctx, Timeout, "git", args...)
-	cmd.Dir = dir
-	cmd.Env = append(os.Environ(), env...)
-	var out, errb bytes.Buffer
-	cmd.Stdout, cmd.Stderr = &out, &errb
-	err := cmd.Run()
-	res := Result{Stdout: out.String(), Stderr: errb.String()}
-	var exit *exec.ExitError
-	switch {
-	case err == nil:
-	case errors.As(err, &exit):
-		res.ExitCode = exit.ExitCode()
-		if res.ExitCode == 0 {
-			res.ExitCode = 1
-		}
-	default:
-		return res, err
-	}
-	return res, nil
-}
-
 const TokenVar = "WHISK_GIT_TOKEN"
-
-func Credential(token, gitURL string) (env []string, args []string, err error) {
-	origin, err := CredentialOrigin(gitURL)
-	if err != nil {
-		return nil, nil, err
-	}
-	env = []string{TokenVar + "=" + token, "GIT_TERMINAL_PROMPT=0"}
-	args = []string{
-		"-c", "credential.helper=",
-		"-c", "credential." + origin + `.helper=!f() { echo username=whisk; echo "password=$` + TokenVar + `"; }; f`,
-	}
-	return env, args, nil
-}
-
-func CredentialOrigin(gitURL string) (string, error) {
-	u, err := url.Parse(gitURL)
-	if err != nil || !reHost.MatchString(u.Host) || u.User != nil {
-		return "", fmt.Errorf("the platform gave a git address that is not a plain https URL: %q", gitURL)
-	}
-	switch {
-	case u.Scheme == "https":
-	case u.Scheme == "http" && loopback(u.Hostname()):
-	default:
-		return "", fmt.Errorf("refusing to send the token to %s: the platform's git address must use https", u.Scheme+"://"+u.Host)
-	}
-	return u.Scheme + "://" + u.Host, nil
-}
 
 func HelperKey(origin string) string { return "credential." + origin + ".helper" }
 
@@ -158,56 +107,132 @@ var (
 	reDeploy = regexp.MustCompile(`^deploy ([A-Za-z0-9_-]+)$`)
 )
 
-func stripAnsi(s string) string {
-	for {
-		next := reAnsi.ReplaceAllString(s, "")
-		if next == s {
-			return s
-		}
-		s = next
+func failedExit(code int) int {
+	if code == 0 {
+		return 1
+	}
+	return code
+}
+
+func credentialFor(token, origin string) ([]string, []string) {
+	return []string{TokenVar + "=" + token, "GIT_TERMINAL_PROMPT=0"}, []string{
+		"-c", "credential.helper=",
+		"-c", "credential." + origin + `.helper=!f() { echo username=whisk; echo "password=$` + TokenVar + `"; }; f`,
 	}
 }
 
-func ParseSideband(stderr string) Sideband {
-	var sb Sideband
-	for _, raw := range strings.FieldsFunc(stderr, func(r rune) bool { return r == '\n' || r == '\r' }) {
-		line := strings.TrimSpace(stripAnsi(raw))
-		line = strings.TrimPrefix(line, "remote: ")
-		line = strings.TrimSpace(line)
-		payload, ok := strings.CutPrefix(line, "whisk:")
-		if !ok {
-			continue
-		}
-		payload = strings.TrimSpace(payload)
-		if payload == "" {
-			continue
-		}
-		sb.Lines = append(sb.Lines, payload)
-		switch {
-		case strings.HasPrefix(payload, "{"):
-			var body werrors.Body
-			if err := json.Unmarshal([]byte(payload), &body); err == nil && body.Error.Code != "" {
-				d := body.Error
-				sb.Error = &d
-			}
-		case reDeploy.MatchString(payload):
-			sb.DeployID = reDeploy.FindStringSubmatch(payload)[1]
-		case strings.HasPrefix(payload, "fix: "):
-			if sb.Error != nil && sb.Error.Fix == "" {
-				sb.Error.Fix = strings.TrimPrefix(payload, "fix: ")
-			}
-		case strings.HasPrefix(payload, "docs: "):
-			if sb.Error != nil && sb.Error.Docs == "" {
-				sb.Error.Docs = strings.TrimPrefix(payload, "docs: ")
-			}
-		case reCoded.MatchString(payload):
-			m := reCoded.FindStringSubmatch(payload)
-			if sb.Error == nil {
-				sb.Error = &werrors.Detail{Code: m[1], Message: m[2], Docs: werrors.DocsBase + m[1]}
-			}
-		}
+func originOf(gitURL string, u *url.URL, parseErr error) (string, error) {
+	if parseErr != nil || !reHost.MatchString(u.Host) || u.User != nil {
+		return "", fmt.Errorf("the platform gave a git address that is not a plain https URL: %q", gitURL)
 	}
-	return sb
+	switch {
+	case u.Scheme == "https":
+	case u.Scheme == "http" && loopback(u.Hostname()):
+	default:
+		return "", fmt.Errorf("refusing to send the token to %s: the platform's git address must use https", u.Scheme+"://"+u.Host)
+	}
+	return u.Scheme + "://" + u.Host, nil
+}
+
+func stripAnsi(s string) string {
+	return over.While(s,
+		func(s string) bool { return reAnsi.ReplaceAllString(s, "") != s },
+		func(s string) string { return reAnsi.ReplaceAllString(s, "") })
+}
+
+func sidebandPayload(raw string) string {
+	line := strings.TrimSpace(stripAnsi(raw))
+	payload, ok := strings.CutPrefix(strings.TrimSpace(strings.TrimPrefix(line, "remote: ")), "whisk:")
+	if !ok {
+		return ""
+	}
+	return strings.TrimSpace(payload)
+}
+
+func sentError(payload string) (werrors.Detail, bool) {
+	if !strings.HasPrefix(payload, "{") {
+		return werrors.Detail{}, false
+	}
+	var body werrors.Body
+	err := json.Unmarshal([]byte(payload), &body)
+	return body.Error, err == nil && body.Error.Code != ""
+}
+
+func codedError(payload string) (werrors.Detail, bool) {
+	m := reCoded.FindStringSubmatch(payload)
+	if m == nil || reDeploy.MatchString(payload) {
+		return werrors.Detail{}, false
+	}
+	return werrors.Detail{Code: m[1], Message: m[2], Docs: werrors.DocsBase + m[1]}, true
+}
+
+func afterPrefix(lines []string, prefix string) string {
+	line, _ := lo.Find(lines, func(l string) bool { return strings.HasPrefix(l, prefix) })
+	return strings.TrimPrefix(line, prefix)
+}
+
+func errorStart(lines []string) int {
+	if _, at, ok := lo.FindLastIndexOf(lines, func(l string) bool { _, ok := sentError(l); return ok }); ok {
+		return at
+	}
+	return slices.IndexFunc(lines, func(l string) bool { _, ok := codedError(l); return ok })
+}
+
+func errorOn(line string) werrors.Detail {
+	if sent, ok := sentError(line); ok {
+		return sent
+	}
+	coded, _ := codedError(line)
+	return coded
+}
+
+func sidebandError(lines []string) *werrors.Detail {
+	at := errorStart(lines)
+	if at < 0 {
+		return nil
+	}
+	found := errorOn(lines[at])
+	rest := lines[at+1:]
+	return &werrors.Detail{Code: found.Code, Message: found.Message, Details: found.Details,
+		Fix:  cmp.Or(found.Fix, afterPrefix(rest, "fix: ")),
+		Docs: cmp.Or(found.Docs, afterPrefix(rest, "docs: "))}
+}
+
+func pushSummary(parts []string) string {
+	if len(parts) < 3 {
+		return ""
+	}
+	return strings.TrimSpace(parts[2])
+}
+
+func deployID(lines []string) string {
+	line, _, ok := lo.FindLastIndexOf(lines, reDeploy.MatchString)
+	if !ok {
+		return ""
+	}
+	return reDeploy.FindStringSubmatch(line)[1]
+}
+
+func ParseSideband(stderr string) Sideband {
+	raws := strings.FieldsFunc(stderr, func(r rune) bool { return r == '\n' || r == '\r' })
+	lines := over.Keep(over.Map(raws, sidebandPayload), func(p string) bool { return p != "" })
+	return Sideband{Lines: lines, DeployID: deployID(lines), Error: sidebandError(lines)}
+}
+
+func pushLine(line string) (PushOutcome, string, bool) {
+	parts := strings.Split(strings.TrimRight(line, "\r"), "\t")
+	if len(parts) < 2 || len(parts[0]) != 1 {
+		return PushUnknown, "", false
+	}
+	switch parts[0] {
+	case "=":
+		return PushUpToDate, pushSummary(parts), true
+	case "!":
+		return PushRejected, pushSummary(parts), true
+	case " ", "+", "*", "-":
+		return PushUpdated, pushSummary(parts), true
+	}
+	return PushUnknown, "", false
 }
 
 type PushOutcome int
@@ -219,23 +244,10 @@ const (
 	PushRejected
 )
 
-func ParsePush(stdout string) (outcome PushOutcome, summary string) {
+func ParsePush(stdout string) (PushOutcome, string) {
 	for _, line := range strings.Split(stdout, "\n") {
-		parts := strings.Split(strings.TrimRight(line, "\r"), "\t")
-		if len(parts) < 2 || len(parts[0]) != 1 {
-			continue
-		}
-		summary = ""
-		if len(parts) >= 3 {
-			summary = strings.TrimSpace(parts[2])
-		}
-		switch parts[0] {
-		case "=":
-			return PushUpToDate, summary
-		case "!":
-			return PushRejected, summary
-		case " ", "+", "*", "-":
-			return PushUpdated, summary
+		if outcome, summary, ok := pushLine(line); ok {
+			return outcome, summary
 		}
 	}
 	if strings.Contains(stdout, "Everything up-to-date") {

@@ -37,13 +37,13 @@ func TestPushFailedClasses(t *testing.T) {
 			"The platform rejected the push: pre-receive hook declined."},
 	} {
 		details := map[string]any{"git": []string{"x"}, "summary": "pre-receive hook declined"}
-		err := pushFailed(gitcmd.Result{ExitCode: 128, Stderr: c.stderr}, c.outcome, "pre-receive hook declined", []string{strings.TrimSpace(c.stderr)}, details, gitURL, c.goos, c.retried, c.took)
+		err := pushFailed(gitcmd.Result{ExitCode: 128, Stderr: c.stderr}, c.outcome, "pre-receive hook declined", []string{strings.TrimSpace(c.stderr)}, details, gitHost(gitURL), c.goos, c.retried, c.took)
 		var e *output.Error
 		if !errors.As(err, &e) || e.Code != c.code || e.Message != c.message || (c.exit != 0 && output.ExitCode(e) != c.exit) {
 			t.Errorf("%s: %v", c.name, err)
 		}
 	}
-	other := pushFailed(gitcmd.Result{ExitCode: 1, Stderr: "boom\n"}, 0, "", []string{"boom"}, map[string]any{}, gitURL, "linux", false, time.Second)
+	other := pushFailed(gitcmd.Result{ExitCode: 1, Stderr: "boom\n"}, 0, "", []string{"boom"}, map[string]any{}, gitHost(gitURL), "linux", false, time.Second)
 	var oe *output.Error
 	if errors.As(other, &oe) || other.Error() != "git push failed (exit 1): boom" {
 		t.Errorf("another failure: %v", other)

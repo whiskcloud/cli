@@ -3,9 +3,7 @@ package whisk
 import (
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
-	"runtime"
 	"slices"
 	"strings"
 	"time"
@@ -17,12 +15,7 @@ import (
 	"github.com/whisk-run/cli/internal/config"
 	"github.com/whisk-run/cli/internal/hostfiles"
 	"github.com/whisk-run/cli/internal/output"
-	"github.com/whisk-run/cli/internal/safefile"
 	"github.com/whisk-run/cli/scaffold"
-	"github.com/whisk-run/cli/templates"
-	"github.com/whisk-run/contract/endpoints"
-	"github.com/whisk-run/contract/manifest"
-	"github.com/whisk-run/contract/run/runhttp"
 )
 
 func initCommand(run func(*cobra.Command, []string) error) *cobra.Command {
@@ -118,15 +111,7 @@ func gitignorePlan(existing string) (string, string, bool) {
 }
 
 func initWrote(templated []string, wroteManifest bool, gitignore string, wroteGitignore bool, graphs []string) []string {
-	manifestFile := []string{}
-	if wroteManifest {
-		manifestFile = []string{"whisk.yaml"}
-	}
-	gitignoreFile := []string{}
-	if wroteGitignore {
-		gitignoreFile = []string{gitignore}
-	}
-	return lo.Flatten([][]string{templated, manifestFile, gitignoreFile, graphs})
+	return lo.Flatten([][]string{templated, lineIf("whisk.yaml", wroteManifest), lineIf(gitignore, wroteGitignore), graphs})
 }
 
 func initResult(slug string, wrote, kept []string, host hostfiles.Found) map[string]any {
@@ -154,35 +139,35 @@ func initCreatedResult(result map[string]any, wrote []string, created createdApp
 }
 
 func initFinalResult(result map[string]any, created, bound bool, binding config.Binding) map[string]any {
-	boundKeys := map[string]any{}
-	if bound {
-		boundKeys = map[string]any{"org": binding.Org, "binding": binding}
-	}
+	boundKeys := lo.Ternary(bound, map[string]any{"org": binding.Org, "binding": binding}, map[string]any{})
 	return lo.Assign(result, map[string]any{"created": created}, boundKeys, map[string]any{"next": "whisk doctor, then whisk deploy"})
 }
 
 func initReport(wrote, kept []string, host hostfiles.Found, app *createdApp, bound bool, binding config.Binding, slug string) string {
-	lines := []string{}
-	if len(wrote) > 0 {
-		lines = append(lines, fmt.Sprintf("Wrote %s.", strings.Join(wrote, ", ")))
+	lines := slices.Concat(
+		lineIf("Wrote "+strings.Join(wrote, ", ")+".", len(wrote) > 0),
+		lineIf("Kept "+strings.Join(kept, ", ")+".", len(kept) > 0),
+		hostLines(host),
+		boundLines(app, bound, binding, slug),
+		[]string{"Next: whisk doctor, then whisk deploy."})
+	return strings.Join(lo.Compact(lines), "\n") + "\n"
+}
+
+func hostLines(host hostfiles.Found) []string {
+	if host.Empty() {
+		return nil
 	}
-	if len(kept) > 0 {
-		lines = append(lines, fmt.Sprintf("Kept %s.", strings.Join(kept, ", ")))
-	}
-	if !host.Empty() {
-		lines = append(lines, fmt.Sprintf("Read %s.", strings.Join(host.Files, ", ")))
-		lines = append(lines, lo.Map(host.Notes, func(n string, _ int) string { return "To do: " + n })...)
-	}
+	return slices.Concat([]string{fmt.Sprintf("Read %s.", strings.Join(host.Files, ", "))}, lo.Map(host.Notes, func(n string, _ int) string { return "To do: " + n }))
+}
+
+func boundLines(app *createdApp, bound bool, binding config.Binding, slug string) []string {
 	switch {
 	case app != nil:
-		lines = append(lines, fmt.Sprintf("Created app %s/%s: https://%s", app.OrgSlug, app.Slug, app.Hostname), publishWarningsText(app.Warnings))
+		return []string{fmt.Sprintf("Created app %s/%s: https://%s", app.OrgSlug, app.Slug, app.Hostname), publishWarningsText(app.Warnings)}
 	case bound:
-		lines = append(lines, fmt.Sprintf("Bound to %s/%s.", binding.Org, binding.App))
-	default:
-		lines = append(lines, "No app on the platform yet: the first whisk deploy creates "+slug+".")
+		return []string{fmt.Sprintf("Bound to %s/%s.", binding.Org, binding.App)}
 	}
-	lines = append(lines, "Next: whisk doctor, then whisk deploy.")
-	return strings.Join(lo.Compact(lines), "\n") + "\n"
+	return []string{"No app on the platform yet: the first whisk deploy creates " + slug + "."}
 }
 
 func publishWarningsText(warnings []api.Warning) string {
@@ -192,30 +177,21 @@ func publishWarningsText(warnings []api.Warning) string {
 }
 
 func contains(list []string, s string) bool {
-	for _, x := range list {
-		if x == s {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(list, s)
 }
 
 func withInitResult(err error, result map[string]any) error {
-	e, ok := errors.AsType[*output.Error](err)
-	if !ok {
-		e = &output.Error{Code: "CLI_ERROR", Message: err.Error(), Fix: "The files are written; fix what the message names and run whisk init again, which keeps them."}
-	}
-	out := *e
-	out.Details = map[string]any{}
-	for k, v := range e.Details {
-		out.Details[k] = v
-	}
-	out.Details["init"] = result
-	return &out
+	var e *output.Error
+	ok := errors.As(err, &e)
+	cause := lo.TernaryF(ok, func() *output.Error { return e }, func() *output.Error {
+		return &output.Error{Code: "CLI_ERROR", Message: err.Error(), Fix: "The files are written; fix what the message names and run whisk init again, which keeps them."}
+	})
+	return &output.Error{Code: cause.Code, Message: cause.Message, Fix: cause.Fix, Docs: cause.Docs, Status: cause.Status, Exit: cause.Exit,
+		Details: lo.Assign(cause.Details, map[string]any{"init": result})}
 }
 
-func writeExampleGraph(dir string, fn manifest.Function) error {
-	src := fmt.Sprintf(`# Declared graph for %s. One entry per step the code runs, in order; a decision is an id
+func exampleGraph(name string) string {
+	return fmt.Sprintf(`# Declared graph for %s. One entry per step the code runs, in order; a decision is an id
 # ending in ? with branches instead of next. whisk doctor checks it against the code.
 steps:
   - id: prepare
@@ -223,8 +199,7 @@ steps:
     next: record
   - id: record
     label: Write the result
-`, fn.Name)
-	return safefile.Write(dir, fn.Graph, []byte(src), 0o644)
+`, name)
 }
 
 type createdApp struct {
@@ -232,201 +207,52 @@ type createdApp struct {
 	OrgSlug string
 }
 
-func createApp(s *session, slug string) (createdApp, error) {
-	client, _, err := s.client()
-	if err != nil {
-		return createdApp{}, err
+func appCreatedText(created createdApp) string {
+	warnings := publishWarningsText(created.Warnings)
+	head := fmt.Sprintf("Created %s/%s: https://%s\nBind a directory with: whisk use %s/%s\n", created.OrgSlug, created.Slug, created.Hostname, created.OrgSlug, created.Slug)
+	if len(created.Warnings) == 0 {
+		return head
 	}
-	org, err := s.org()
-	if err != nil {
-		return createdApp{}, err
-	}
-	app, err := api.Send(s.ctx, client, endpoints.CreateApp, api.CreateAppRequest{Slug: slug, Name: slug}, org)
-	if err != nil {
-		return createdApp{}, wrap(err)
-	}
-	return createdApp{App: app, OrgSlug: org}, nil
+	return head + warnings + "\n"
 }
 
-func printPublishWarnings(w io.Writer, warnings []api.Warning) {
-	for _, x := range warnings {
-		fmt.Fprintf(w, "%s: %s\n  %s\n", x.Code, x.Message, x.Fix)
-	}
+func appRows(all []api.App) [][]string {
+	return lo.Map(all, func(a api.App, _ int) []string {
+		return []string{a.Slug, appStatusText(a), a.Region, "https://" + a.Hostname}
+	})
 }
 
-func appsCmd(s *session) *cobra.Command {
-	apps := &cobra.Command{Use: "apps", Short: "Apps in the org"}
-	create := &cobra.Command{
-		Use:   "create <slug>",
-		Short: "Create an app: its repository and hostname come back",
-		Args:  cobra.ExactArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			if err := scaffold.CheckSlug(args[0]); err != nil {
-				return output.New("INVALID_REQUEST", err.Error(), "Choose 3 to 40 characters of a-z, 0-9 and single hyphens.", nil)
-			}
-			created, err := createApp(s, args[0])
-			if err != nil {
-				return err
-			}
-			s.printer.Result(map[string]any{"app": created.App, "org": created.OrgSlug}, func(w io.Writer) {
-				fmt.Fprintf(w, "Created %s/%s: https://%s\nBind a directory with: whisk use %s/%s\n", created.OrgSlug, created.Slug, created.Hostname, created.OrgSlug, created.Slug)
-				printPublishWarnings(w, created.Warnings)
-			})
-			return nil
-		},
-	}
+func deletedRows(all []api.DeletedApp, loc *time.Location) [][]string {
+	return lo.Map(all, func(a api.DeletedApp, _ int) []string {
+		return []string{a.Slug, a.ID, a.DeletedAt.In(loc).Format("2006-01-02 15:04"), a.ReleaseAt.In(loc).Format("2006-01-02 15:04")}
+	})
+}
 
-	list := &cobra.Command{
-		Use:   "list",
-		Short: "List the org's apps",
-		Args:  cobra.NoArgs,
-		RunE: func(cmd *cobra.Command, args []string) error {
-			client, org, err := s.orgClient()
-			if err != nil {
-				return err
-			}
-			all, err := api.All(s.ctx, client, endpoints.ListApps, org)
-			if err != nil {
-				return wrap(err)
-			}
-			s.printer.Result(map[string]any{"org": org, "apps": all}, func(w io.Writer) {
-				rows := make([][]string, len(all))
-				for i, a := range all {
-					rows[i] = []string{a.Slug, appStatusText(a), a.Region, "https://" + a.Hostname}
-				}
-				s.printer.Table(w, []string{"APP", "STATUS", "REGION", "URL"}, rows)
-			})
-			return nil
-		},
-	}
-
-	info := &cobra.Command{
-		Use:   "info [<slug>]",
-		Short: "Show one app",
-		Args:  cobra.MaximumNArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			if len(args) == 1 {
-				s.appFlag = args[0]
-			}
-			client, org, app, err := s.appClient()
-			if err != nil {
-				return err
-			}
-			a, err := api.Call(s.ctx, client, endpoints.GetApp, org, app)
-			if err != nil {
-				return wrap(err)
-			}
-			s.printer.Result(map[string]any{"org": org, "app": a}, func(w io.Writer) {
-				fmt.Fprintf(w, "%s/%s  %s  %s\n  https://%s\n  git %s\n  created %s\n", org, a.Slug, a.Status, a.Region, a.Hostname, a.GitURL, a.CreatedAt.Local().Format("2006-01-02 15:04"))
-				for _, line := range memoryLines(a.Memory, time.Now()) {
-					fmt.Fprintln(w, "  "+line)
-				}
-				for _, line := range forkLines(a) {
-					fmt.Fprintln(w, "  "+line)
-				}
-			})
-			return nil
-		},
-	}
-
-	var yes bool
-	del := &cobra.Command{
-		Use:   "delete <app> [<app>...]",
-		Short: "Ask a person to delete one or more apps, with one link to confirm them all",
-		Long: `Names the apps to delete, as <app> in the current org or <org>/<app>, and prints one link
-where a person signed in confirms them all at once. Each name is looked up first, and the link
-names the apps by ID, so it deletes exactly the apps listed here. Deleted apps can be restored
-for 7 days with whisk apps restore <id>.`,
-		Args: cobra.RangeArgs(1, maxDeleteApps),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			refs, err := parseAppRefs(args, s.org)
-			if err != nil {
-				return err
-			}
-			client, _, err := s.client()
-			if err != nil {
-				return err
-			}
-			found := make([]deleteTarget, 0, len(refs))
-			for _, r := range refs {
-				a, err := api.Call(s.ctx, client, endpoints.GetApp, r.org, r.app)
-				if err != nil {
-					return wrap(err)
-				}
-				found = append(found, deleteTarget{org: r.org, id: a.ID, slug: a.Slug, name: a.Name})
-			}
-			return needsHumanDelete(s.dashboard(), uniqueTargets(found))
-		},
-	}
-	del.Flags().BoolVar(&yes, "yes", false, "kept for older scripts; the link is printed either way")
-	_ = del.Flags().MarkHidden("yes")
-	deleted := &cobra.Command{
-		Use:   "deleted",
-		Short: "List deleted apps that can still be restored",
-		Args:  cobra.NoArgs,
-		RunE: func(cmd *cobra.Command, args []string) error {
-			client, org, err := s.orgClient()
-			if err != nil {
-				return err
-			}
-			all, err := api.All(s.ctx, client, endpoints.ListDeletedApps, org)
-			if err != nil {
-				return wrap(err)
-			}
-			s.printer.Result(map[string]any{"org": org, "apps": all}, func(w io.Writer) {
-				if len(all) == 0 {
-					fmt.Fprintln(w, "No deleted apps to restore.")
-					return
-				}
-				rows := make([][]string, len(all))
-				for i, a := range all {
-					rows[i] = []string{a.Slug, a.ID, a.DeletedAt.Local().Format("2006-01-02 15:04"), a.ReleaseAt.Local().Format("2006-01-02 15:04")}
-				}
-				s.printer.Table(w, []string{"APP", "ID", "DELETED", "GONE AFTER"}, rows)
-			})
-			return nil
-		},
-	}
-	restore := &cobra.Command{
-		Use:   "restore <id>",
-		Short: "Bring back a deleted app, stopped, until its 7 days are up",
-		Args:  cobra.ExactArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			client, org, err := s.orgClient()
-			if err != nil {
-				return err
-			}
-			a, asked, err := client.RestoreDeletedApp(s.ctx, org, args[0])
-			if err != nil {
-				return wrap(err)
-			}
-			if asked != nil {
-				return askedPerson(*asked)
-			}
-			s.printer.Result(map[string]any{"org": org, "app": a, "restored": true}, func(w io.Writer) {
-				fmt.Fprintf(w, "Restored %s/%s. It is stopped: run whisk deploy to start it.\n", org, a.Slug)
-			})
-			return nil
-		},
-	}
-	apps.AddCommand(create, list, info, del, deleted, restore)
-	apps.AddCommand(renameCmd(s), displayNameCmd(s), moveCmd(s), restartCmd(s))
-	return apps
+func appInfoText(org string, a api.App, now time.Time, loc *time.Location) string {
+	head := fmt.Sprintf("%s/%s  %s  %s\n  https://%s\n  git %s\n  created %s\n", org, a.Slug, a.Status, a.Region, a.Hostname, a.GitURL, a.CreatedAt.In(loc).Format("2006-01-02 15:04"))
+	lines := lo.Map(slices.Concat(memoryLines(a.Memory, now), forkLines(a)), func(line string, _ int) string { return "  " + line + "\n" })
+	return head + strings.Join(lines, "")
 }
 
 func memoryLines(m *api.AppMemory, now time.Time) []string {
 	if m == nil || m.LimitBytes <= 0 {
 		return nil
 	}
-	mib := func(b int64) int64 { return b >> 20 }
 	pct := m.PeakBytes * 100 / m.LimitBytes
-	out := []string{fmt.Sprintf("memory %d MiB now, peak %d MiB of %d MiB (%d%%); /tmp counts", mib(m.UsedBytes), mib(m.PeakBytes), mib(m.LimitBytes), pct)}
-	if m.LastOutOfMemoryAt != nil && now.Sub(*m.LastOutOfMemoryAt) < 7*24*time.Hour {
-		out = append(out, fmt.Sprintf("killed for memory %s ago (APP_OUT_OF_MEMORY): reduce peak memory or keep less in /tmp", now.Sub(*m.LastOutOfMemoryAt).Round(time.Minute)))
-	} else if pct >= 80 {
-		out = append(out, "near the memory limit: over it the app is killed without SIGTERM; reduce peak memory or keep less in /tmp")
+	head := fmt.Sprintf("memory %d MiB now, peak %d MiB of %d MiB (%d%%); /tmp counts", mib(m.UsedBytes), mib(m.PeakBytes), mib(m.LimitBytes), pct)
+	return slices.Concat([]string{head}, memoryWarning(m.LastOutOfMemoryAt, pct, now))
+}
+
+func mib(b int64) int64 { return b >> 20 }
+
+func memoryWarning(killed *time.Time, pct int64, now time.Time) []string {
+	if killed != nil && now.Sub(*killed) < 7*24*time.Hour {
+		return []string{fmt.Sprintf("killed for memory %s ago (APP_OUT_OF_MEMORY): reduce peak memory or keep less in /tmp", now.Sub(*killed).Round(time.Minute))}
 	}
-	return out
+	if pct >= 80 {
+		return []string{"near the memory limit: over it the app is killed without SIGTERM; reduce peak memory or keep less in /tmp"}
+	}
+	return nil
 }
 
 func templateFix(err error) string {
@@ -438,43 +264,16 @@ func templateFix(err error) string {
 
 const templateFetch = 2 * time.Minute
 
-func (s *session) writeTemplate(dir, name, slug string) ([]string, error) {
-	repo, remote := templates.Remote[templates.Names[name]]
-	if !remote {
-		return templates.Write(dir, name, slug)
+func templateUnavailable(name, url, why string) *output.Error {
+	return output.New("TEMPLATE_UNAVAILABLE", "The "+name+" template could not be downloaded from "+url+": "+why+".",
+		"Check the connection and run whisk init --template "+name+" again. WHISK_TEMPLATES_URL overrides where templates come from.", map[string]any{"url": url})
+}
+
+func templateAnswerRefusal(name, url string, status int) *output.Error {
+	if status == http.StatusOK {
+		return nil
 	}
-	base := templates.RemoteBase
-	if v := s.env.Getenv("WHISK_TEMPLATES_URL"); v != "" {
-		base = v
-	}
-	url := templates.ArchiveURL(base, repo, Version)
-	unavailable := func(why string) error {
-		return output.New("TEMPLATE_UNAVAILABLE", "The "+name+" template could not be downloaded from "+url+": "+why+".",
-			"Check the connection and run whisk init --template "+name+" again. WHISK_TEMPLATES_URL overrides where templates come from.", map[string]any{"url": url})
-	}
-	if !strings.HasPrefix(url, "https://") {
-		return nil, unavailable("templates are downloaded only over https")
-	}
-	req, err := http.NewRequestWithContext(s.ctx, http.MethodGet, url, nil)
-	if err != nil {
-		return nil, unavailable(err.Error())
-	}
-	req.Header.Set("User-Agent", "whisk-cli/"+Version+" ("+runtime.GOOS+")")
-	client := runhttp.Client(templateFetch)
-	client.CheckRedirect = api.SafeRedirect
-	resp, err := client.Do(req)
-	if err != nil {
-		return nil, unavailable(err.Error())
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return nil, unavailable(fmt.Sprintf("it answered HTTP %d", resp.StatusCode))
-	}
-	tf, err := templates.FromArchive(resp.Body)
-	if err != nil {
-		return nil, unavailable(err.Error())
-	}
-	return templates.WriteFiles(dir, tf, slug)
+	return templateUnavailable(name, url, fmt.Sprintf("it answered HTTP %d", status))
 }
 
 func namesList(names []string) string {
@@ -482,4 +281,21 @@ func namesList(names []string) string {
 		return strings.Join(names, ", ")
 	}
 	return fmt.Sprintf("%s and %d more", strings.Join(names[:5], ", "), len(names)-5)
+}
+
+func appsCommand() *cobra.Command {
+	return &cobra.Command{Use: "apps", Short: "Apps in the org"}
+}
+
+func appsDeleteCommand(run func(*cobra.Command, []string) error) *cobra.Command {
+	return &cobra.Command{
+		Use:   "delete <app> [<app>...]",
+		Short: "Ask a person to delete one or more apps, with one link to confirm them all",
+		Long: `Names the apps to delete, as <app> in the current org or <org>/<app>, and prints one link
+where a person signed in confirms them all at once. Each name is looked up first, and the link
+names the apps by ID, so it deletes exactly the apps listed here. Deleted apps can be restored
+for 7 days with whisk apps restore <id>.`,
+		Args: cobra.RangeArgs(1, maxDeleteApps),
+		RunE: run,
+	}
 }

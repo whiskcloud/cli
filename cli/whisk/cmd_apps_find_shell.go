@@ -25,9 +25,11 @@ func appsWithFind(s *session) *cobra.Command {
 }
 
 func listEverywhereCmd(s *session, one *cobra.Command) *cobra.Command {
-	var all bool
-	c := listCommand(func(cmd *cobra.Command, args []string) error { return s.listApps(all, one, args) })
-	c.Flags().BoolVar(&all, "all", false, "list the apps of every business you belong to")
+	c := listCommand(func(cmd *cobra.Command, args []string) error {
+		all, _ := cmd.Flags().GetBool("all")
+		return s.listApps(all, one, args)
+	})
+	c.Flags().Bool("all", false, "list the apps of every business you belong to")
 	return c
 }
 

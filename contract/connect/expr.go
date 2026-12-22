@@ -2,29 +2,24 @@ package connect
 
 import (
 	"crypto"
-	"crypto/ecdsa"
-	"crypto/ed25519"
-	"crypto/hmac"
-	"crypto/rand"
 	"crypto/rsa"
 	"crypto/sha1"
 	"crypto/sha256"
 	"crypto/sha512"
-	"crypto/x509"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
-	"encoding/pem"
 	"errors"
 	"fmt"
-	"hash"
+	"maps"
 	"math/big"
 	"net/url"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
+
+	"github.com/whisk-run/contract/over"
 )
 
 type Template struct {
@@ -57,12 +52,8 @@ type Request struct {
 	Body   []byte
 }
 
-func NewEnv(secrets map[string]string, req *Request, token string, now time.Time) Env {
-	var b [32]byte
-	_, _ = rand.Read(b[:])
-	u := b[16:]
-	u[6] = (u[6] & 0x0f) | 0x40
-	u[8] = (u[8] & 0x3f) | 0x80
+func envOf(secrets map[string]string, req *Request, token string, now time.Time, b [32]byte) Env {
+	u := slices.Concat(b[16:22], []byte{(b[22] & 0x0f) | 0x40, b[23], (b[24] & 0x3f) | 0x80}, b[25:])
 	id := hex.EncodeToString(u)
 	return Env{
 		Secrets: secrets, Request: req, Token: token, Now: now.UTC(),
@@ -102,207 +93,257 @@ type call struct {
 	args []node
 }
 
+type piece struct {
+	part    node
+	secrets []string
+	next    int
+	err     error
+}
+
 func ParseTemplate(src string, ctx Context) (Template, []string, error) {
-	var parts []node
-	var text strings.Builder
-	var secrets []string
-	flush := func() {
-		if text.Len() > 0 {
-			parts = append(parts, lit{str(text.String())})
-			text.Reset()
+	pieces := over.Unfold(0, func(at int) (piece, int, bool) {
+		if at >= len(src) {
+			return piece{}, at, false
 		}
+		p := pieceAt(src, at, ctx)
+		return p, p.next, true
+	})
+	if n := len(pieces); n > 0 && pieces[n-1].err != nil {
+		return Template{}, nil, pieces[n-1].err
 	}
-	for i := 0; i < len(src); i++ {
-		c := src[i]
-		switch {
-		case c == '{' && i+1 < len(src) && src[i+1] == '{':
-			text.WriteByte('{')
-			i++
-		case c == '}' && i+1 < len(src) && src[i+1] == '}':
-			text.WriteByte('}')
-			i++
-		case c == '}':
-			return Template{}, nil, fmt.Errorf("unmatched } at %d; write }} for a literal brace", i)
-		case c == '{':
-			end := closing(src, i+1)
-			if end < 0 {
-				return Template{}, nil, fmt.Errorf("unclosed { at %d", i)
-			}
-			p := &parser{src: src[i+1 : end], ctx: ctx}
-			n, err := p.expr()
-			if err == nil {
-				p.space()
-				if p.pos < len(p.src) {
-					err = fmt.Errorf("unexpected %q", p.src[p.pos:])
-				}
-			}
-			if err != nil {
-				return Template{}, nil, fmt.Errorf("in {%s}: %w", src[i+1:end], err)
-			}
-			flush()
-			parts = append(parts, n)
-			secrets = append(secrets, p.secrets...)
-			i = end
-		default:
-			text.WriteByte(c)
-		}
-	}
-	flush()
+	parts := over.Flat(pieces, func(p piece) []node { return []node{p.part} })
+	secrets := over.Flat(pieces, func(p piece) []string { return p.secrets })
 	if err := checkJWTs(parts, secrets); err != nil {
 		return Template{}, nil, err
 	}
 	return Template{src: src, parts: parts}, uniq(secrets), nil
 }
 
-func closing(s string, i int) int {
-	for ; i < len(s); i++ {
-		switch s[i] {
-		case '\'':
-			for i++; i < len(s) && s[i] != '\''; i++ {
-				if s[i] == '\\' {
-					i++
-				}
+func pieceAt(src string, at int, ctx Context) piece {
+	switch {
+	case !bareBrace(src, at):
+		end := over.While(at, func(i int) bool { return i < len(src) && !bareBrace(src, i) }, func(i int) int {
+			if doubled(src, i) {
+				return i + 2
 			}
-		case '}':
-			return i
+			return i + 1
+		})
+		text := strings.ReplaceAll(strings.ReplaceAll(src[at:end], "{{", "{"), "}}", "}")
+		return piece{part: lit{str(text)}, next: end}
+	case src[at] == '}':
+		return failed(src, fmt.Errorf("unmatched } at %d; write }} for a literal brace", at))
+	}
+	end := closing(src, at+1)
+	if end < 0 {
+		return failed(src, fmt.Errorf("unclosed { at %d", at))
+	}
+	n, secrets, err := parseWhole(src[at+1:end], ctx)
+	if err != nil {
+		return failed(src, fmt.Errorf("in {%s}: %w", src[at+1:end], err))
+	}
+	return piece{part: n, secrets: secrets, next: end + 1}
+}
+
+func failed(src string, err error) piece { return piece{next: len(src), err: err} }
+
+func doubled(s string, i int) bool {
+	return (s[i] == '{' || s[i] == '}') && i+1 < len(s) && s[i+1] == s[i]
+}
+
+func bareBrace(s string, i int) bool { return (s[i] == '{' || s[i] == '}') && !doubled(s, i) }
+
+func parseWhole(src string, ctx Context) (node, []string, error) {
+	n, pos, secrets, err := parseExpr(src, 0, ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	if rest := space(src, pos); rest < len(src) {
+		return nil, nil, fmt.Errorf("unexpected %q", src[rest:])
+	}
+	return n, secrets, nil
+}
+
+func closing(s string, from int) int {
+	end := over.While(from, func(i int) bool { return i < len(s) && s[i] != '}' }, func(i int) int {
+		if s[i] == '\'' {
+			return quoteStop(s, i+1) + 1
 		}
+		return i + 1
+	})
+	if end < len(s) {
+		return end
 	}
 	return -1
 }
 
-func (t Template) Eval(env Env) (string, error) {
-	var b strings.Builder
-	for _, p := range t.parts {
-		v, err := p.eval(env)
-		if err != nil {
-			return "", err
+func quoteStop(s string, from int) int {
+	return over.While(from, func(i int) bool { return i < len(s) && s[i] != '\'' }, func(i int) int {
+		if s[i] == '\\' {
+			return i + 2
 		}
-		b.Write(v.bytes())
+		return i + 1
+	})
+}
+
+func (t Template) Eval(env Env) (string, error) {
+	values, err := evaluate(t.parts, env)
+	if err != nil {
+		return "", err
 	}
-	return b.String(), nil
+	return strings.Join(over.Map(values, value.text), ""), nil
+}
+
+type evaluated struct {
+	v   value
+	err error
+}
+
+func evaluate(nodes []node, env Env) ([]value, error) {
+	results := over.Unfold(0, func(i int) (evaluated, int, bool) {
+		if i >= len(nodes) {
+			return evaluated{}, i, false
+		}
+		v, err := nodes[i].eval(env)
+		if err != nil {
+			return evaluated{err: err}, len(nodes), true
+		}
+		return evaluated{v: v}, i + 1, true
+	})
+	if n := len(results); n > 0 && results[n-1].err != nil {
+		return nil, results[n-1].err
+	}
+	return over.Map(results, func(r evaluated) value { return r.v }), nil
 }
 
 func (t Template) MarshalJSON() ([]byte, error) { return json.Marshal(t.src) }
 
-type parser struct {
-	src     string
-	pos     int
-	ctx     Context
-	secrets []string
+func space(src string, from int) int {
+	return over.First(from, len(src), func(i int) bool { return src[i] != ' ' && src[i] != '\t' })
 }
 
-func (p *parser) space() {
-	for p.pos < len(p.src) && (p.src[p.pos] == ' ' || p.src[p.pos] == '\t') {
-		p.pos++
+func parseExpr(src string, from int, ctx Context) (node, int, []string, error) {
+	at := space(src, from)
+	if at >= len(src) {
+		return nil, at, nil, errors.New("empty expression")
 	}
-}
-
-func (p *parser) expr() (node, error) {
-	p.space()
-	if p.pos >= len(p.src) {
-		return nil, errors.New("empty expression")
-	}
-	c := p.src[p.pos]
+	c := src[at]
 	switch {
 	case c == '\'':
-		return p.quoted()
-	case c >= '0' && c <= '9' || c == '-':
-		start := p.pos
-		p.pos++
-		for p.pos < len(p.src) && p.src[p.pos] >= '0' && p.src[p.pos] <= '9' {
-			p.pos++
-		}
-		n, err := strconv.ParseInt(p.src[start:p.pos], 10, 64)
-		if err != nil {
-			return nil, fmt.Errorf("bad number %q", p.src[start:p.pos])
-		}
-		return lit{value{num: n, isNum: true}}, nil
+		n, next, err := parseQuoted(src, at)
+		return n, next, nil, err
+	case isDigit(c) || c == '-':
+		n, next, err := parseNumber(src, at)
+		return n, next, nil, err
 	case isIdent(c):
-		name := p.ident()
-		p.space()
-		if p.pos < len(p.src) && p.src[p.pos] == '(' {
-			return p.call(name)
+		end := over.First(at, len(src), func(i int) bool { return !isIdent(src[i]) && !isDigit(src[i]) && src[i] != '.' })
+		name, after := src[at:end], space(src, end)
+		if after < len(src) && src[after] == '(' {
+			return parseCall(src, after, name, ctx)
 		}
-		return p.reference(name)
+		n, secrets, err := reference(name, ctx)
+		return n, after, secrets, err
 	}
-	return nil, fmt.Errorf("unexpected %q", string(c))
+	return nil, at, nil, fmt.Errorf("unexpected %q", string(c))
 }
 
 func isIdent(c byte) bool { return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c == '_' }
 
-func (p *parser) ident() string {
-	start := p.pos
-	for p.pos < len(p.src) && (isIdent(p.src[p.pos]) || p.src[p.pos] >= '0' && p.src[p.pos] <= '9' || p.src[p.pos] == '.') {
-		p.pos++
+func isDigit(c byte) bool { return c >= '0' && c <= '9' }
+
+func parseNumber(src string, start int) (node, int, error) {
+	end := over.First(start+1, len(src), func(i int) bool { return !isDigit(src[i]) })
+	n, err := strconv.ParseInt(src[start:end], 10, 64)
+	if err != nil {
+		return nil, end, fmt.Errorf("bad number %q", src[start:end])
 	}
-	return p.src[start:p.pos]
+	return lit{value{num: n, isNum: true}}, end, nil
 }
 
-func (p *parser) quoted() (node, error) {
-	var b strings.Builder
-	for p.pos++; p.pos < len(p.src); p.pos++ {
-		c := p.src[p.pos]
+func parseQuoted(src string, quote int) (node, int, error) {
+	stop := quoteStop(src, quote+1)
+	if stop >= len(src) {
+		return nil, stop, errors.New("unclosed quote")
+	}
+	text := over.Unfold(quote+1, func(i int) (byte, int, bool) {
 		switch {
-		case c == '\\' && p.pos+1 < len(p.src):
-			p.pos++
-			switch p.src[p.pos] {
-			case 'n':
-				b.WriteByte('\n')
-			case 't':
-				b.WriteByte('\t')
-			default:
-				b.WriteByte(p.src[p.pos])
-			}
-		case c == '\'':
-			p.pos++
-			return lit{str(b.String())}, nil
-		default:
-			b.WriteByte(c)
+		case i >= stop:
+			return 0, i, false
+		case src[i] == '\\':
+			return escaped(src[i+1]), i + 2, true
 		}
-	}
-	return nil, errors.New("unclosed quote")
+		return src[i], i + 1, true
+	})
+	return lit{str(string(text))}, stop + 1, nil
 }
 
-var timeFormats = map[string]func(time.Time) string{
-	"unix":    func(t time.Time) string { return strconv.FormatInt(t.Unix(), 10) },
-	"unix_ms": func(t time.Time) string { return strconv.FormatInt(t.UnixMilli(), 10) },
-	"rfc3339": func(t time.Time) string { return t.Format(time.RFC3339) },
-	"http":    func(t time.Time) string { return t.Format(http1123) },
-	"amz":     func(t time.Time) string { return t.Format("20060102T150405Z") },
-	"date":    func(t time.Time) string { return t.Format("20060102") },
+func escaped(c byte) byte {
+	switch c {
+	case 'n':
+		return '\n'
+	case 't':
+		return '\t'
+	}
+	return c
 }
+
+var timeFields = []string{"amz", "date", "http", "rfc3339", "unix", "unix_ms"}
 
 const http1123 = "Mon, 02 Jan 2006 15:04:05 GMT"
 
-var requestFields = map[string]func(*Request) []byte{
-	"method": func(r *Request) []byte { return []byte(r.Method) },
-	"url":    func(r *Request) []byte { return []byte(r.URL) },
-	"host":   func(r *Request) []byte { return []byte(r.Host) },
-	"path":   func(r *Request) []byte { return []byte(r.Path) },
-	"query":  func(r *Request) []byte { return []byte(r.Query) },
-	"body":   func(r *Request) []byte { return r.Body },
+func timeValue(field string, t time.Time) value {
+	switch field {
+	case "unix":
+		return value{num: t.Unix(), isNum: true}
+	case "unix_ms":
+		return value{num: t.UnixMilli(), isNum: true}
+	case "rfc3339":
+		return str(t.Format(time.RFC3339))
+	case "http":
+		return str(t.Format(http1123))
+	case "amz":
+		return str(t.Format("20060102T150405Z"))
+	}
+	return str(t.Format("20060102"))
+}
+
+var requestFields = []string{"body", "host", "method", "path", "query", "url"}
+
+func requestField(field string, r *Request) []byte {
+	switch field {
+	case "method":
+		return []byte(r.Method)
+	case "url":
+		return []byte(r.URL)
+	case "host":
+		return []byte(r.Host)
+	case "path":
+		return []byte(r.Path)
+	case "query":
+		return []byte(r.Query)
+	}
+	return r.Body
 }
 
 func (t Template) UsesBody() bool { return strings.Contains(t.src, "request.body") }
 
-func (p *parser) reference(name string) (node, error) {
+func reference(name string, ctx Context) (node, []string, error) {
 	parts := strings.Split(name, ".")
-	bad := func(why string) (node, error) { return nil, fmt.Errorf("%s: %s", name, why) }
+	bad := func(why string) (node, []string, error) { return nil, nil, fmt.Errorf("%s: %s", name, why) }
 	switch parts[0] {
 	case "secret":
 		if len(parts) != 2 || !SecretName.MatchString(parts[1]) {
 			return bad("write secret.NAME with NAME in upper snake case")
 		}
-		p.secrets = append(p.secrets, parts[1])
+		return ref{parts}, []string{parts[1]}, nil
 	case "request":
-		if !p.ctx.Request {
+		if !ctx.Request {
 			return bad("the request is not available while a token is fetched")
 		}
-		if len(parts) != 2 || requestFields[parts[1]] == nil {
+		if len(parts) != 2 || !slices.Contains(requestFields, parts[1]) {
 			return bad("one of request.method, request.url, request.host, request.path, request.query, request.body")
 		}
 	case "time":
-		if len(parts) != 2 || timeFormats[parts[1]] == nil {
+		if len(parts) != 2 || !slices.Contains(timeFields, parts[1]) {
 			return bad("one of time.unix, time.unix_ms, time.rfc3339, time.http, time.amz, time.date")
 		}
 	case "nonce", "uuid":
@@ -310,7 +351,7 @@ func (p *parser) reference(name string) (node, error) {
 			return bad("takes no field")
 		}
 	case "token":
-		if !p.ctx.Token {
+		if !ctx.Token {
 			return bad("token needs a token step under auth.token or a sign-in under auth.sign_in, and is not available inside either")
 		}
 		if len(parts) != 1 {
@@ -319,7 +360,7 @@ func (p *parser) reference(name string) (node, error) {
 	default:
 		return bad("unknown reference; use secret, request, time, nonce, uuid or token")
 	}
-	return ref{parts}, nil
+	return ref{parts}, nil, nil
 }
 
 func (r ref) eval(env Env) (value, error) {
@@ -334,15 +375,9 @@ func (r ref) eval(env Env) (value, error) {
 		if env.Request == nil {
 			return value{}, errors.New("no request")
 		}
-		return value{b: requestFields[r.path[1]](env.Request)}, nil
+		return value{b: requestField(r.path[1], env.Request)}, nil
 	case "time":
-		if r.path[1] == "unix" {
-			return value{num: env.Now.Unix(), isNum: true}, nil
-		}
-		if r.path[1] == "unix_ms" {
-			return value{num: env.Now.UnixMilli(), isNum: true}, nil
-		}
-		return str(timeFormats[r.path[1]](env.Now)), nil
+		return timeValue(r.path[1], env.Now), nil
 	case "nonce":
 		return str(env.Nonce), nil
 	case "uuid":
@@ -357,54 +392,89 @@ type MissingSecretError struct{ Name string }
 
 func (e *MissingSecretError) Error() string { return e.Name + " has no value" }
 
-func (p *parser) call(name string) (node, error) {
-	f, ok := functions()[name]
+type argument struct {
+	n       node
+	secrets []string
+	next    int
+	more    bool
+	err     error
+}
+
+func parseCall(src string, open int, name string, ctx Context) (node, int, []string, error) {
+	f, ok := functions[name]
 	if !ok {
-		return nil, fmt.Errorf("unknown function %s; one of %s", name, strings.Join(FunctionNames(), ", "))
+		return nil, open, nil, fmt.Errorf("unknown function %s; one of %s", name, strings.Join(FunctionNames(), ", "))
 	}
-	p.pos++
-	var args []node
-	p.space()
-	if p.pos < len(p.src) && p.src[p.pos] == ')' {
-		p.pos++
-	} else {
-		for {
-			a, err := p.expr()
-			if err != nil {
-				return nil, err
-			}
-			args = append(args, a)
-			p.space()
-			if p.pos >= len(p.src) {
-				return nil, fmt.Errorf("%s( is not closed", name)
-			}
-			if p.src[p.pos] == ',' {
-				p.pos++
-				continue
-			}
-			if p.src[p.pos] == ')' {
-				p.pos++
-				break
-			}
-			return nil, fmt.Errorf("expected , or ) in %s(", name)
+	args, next, err := parseArguments(src, space(src, open+1), name, ctx)
+	if err != nil {
+		return nil, next, nil, err
+	}
+	nodes := over.Flat(args, func(a argument) []node { return []node{a.n} })
+	if err := checkCall(name, f, nodes); err != nil {
+		return nil, next, nil, err
+	}
+	return call{name, nodes}, next, over.Flat(args, func(a argument) []string { return a.secrets }), nil
+}
+
+func parseArguments(src string, from int, name string, ctx Context) ([]argument, int, error) {
+	if from < len(src) && src[from] == ')' {
+		return nil, from + 1, nil
+	}
+	args := over.Unfold(from, func(at int) (argument, int, bool) {
+		if at < 0 {
+			return argument{}, at, false
 		}
+		a := parseArgument(src, at, name, ctx)
+		if a.more {
+			return a, a.next, true
+		}
+		return a, -1, true
+	})
+	last := args[len(args)-1]
+	return args, last.next, last.err
+}
+
+func parseArgument(src string, from int, name string, ctx Context) argument {
+	n, pos, secrets, err := parseExpr(src, from, ctx)
+	if err != nil {
+		return argument{err: err}
 	}
+	switch at := space(src, pos); {
+	case at >= len(src):
+		return argument{err: fmt.Errorf("%s( is not closed", name)}
+	case src[at] == ',':
+		return argument{n: n, secrets: secrets, next: at + 1, more: true}
+	case src[at] == ')':
+		return argument{n: n, secrets: secrets, next: at + 1}
+	}
+	return argument{err: fmt.Errorf("expected , or ) in %s(", name)}
+}
+
+func checkCall(name string, f function, args []node) error {
 	if len(args) < f.min || f.max >= 0 && len(args) > f.max {
-		return nil, fmt.Errorf("%s takes %s", name, f.arity())
+		return fmt.Errorf("%s takes %s", name, f.arity())
 	}
-	if f.check != nil {
-		if err := f.check(args); err != nil {
-			return nil, fmt.Errorf("%s: %w", name, err)
-		}
+	if err := checkArguments(name, args); err != nil {
+		return fmt.Errorf("%s: %w", name, err)
 	}
-	if name == "jwt" {
-		for _, a := range args[2:] {
-			if reads(a, "request") {
-				return nil, errors.New("jwt: its claims and key id are the recipe's own; they may read secrets, the time, nonce and uuid, never the request the app sends")
-			}
-		}
+	if name == "jwt" && slices.ContainsFunc(args[2:], func(a node) bool { return reads(a, "request") }) {
+		return errors.New("jwt: its claims and key id are the recipe's own; they may read secrets, the time, nonce and uuid, never the request the app sends")
 	}
-	return call{name, args}, nil
+	return nil
+}
+
+func checkArguments(name string, args []node) error {
+	switch name {
+	case "add":
+		return numbers(args)
+	case "json":
+		return pairs(args)
+	case "jwt":
+		return algorithm(jwtAlgs, args)
+	case "sign":
+		return algorithm(signAlgs, args)
+	}
+	return nil
 }
 
 const MaxJWTLifetime = 3600
@@ -423,13 +493,20 @@ func reads(n node, kind string) bool {
 	return false
 }
 
+func firstValue(b []byte) []byte {
+	var whole struct{}
+	var broken *json.SyntaxError
+	if errors.As(json.Unmarshal(b, &whole), &broken) {
+		return b[:max(broken.Offset-1, 0)]
+	}
+	return b
+}
+
 func jwtExpiry(claims []byte, now time.Time) error {
 	var c struct {
 		Exp *json.Number `json:"exp"`
 	}
-	d := json.NewDecoder(strings.NewReader(string(claims)))
-	d.UseNumber()
-	if err := d.Decode(&c); err != nil || c.Exp == nil {
+	if err := json.Unmarshal(firstValue(claims), &c); err != nil || c.Exp == nil {
 		return fmt.Errorf("jwt: its claims need exp, at most %d seconds after time.unix", MaxJWTLifetime)
 	}
 	exp, err := c.Exp.Int64()
@@ -440,66 +517,52 @@ func jwtExpiry(claims []byte, now time.Time) error {
 }
 
 func checkJWTs(parts []node, secrets []string) error {
-	stand := map[string]string{}
-	for _, s := range secrets {
-		stand[s] = "x"
-	}
+	stand := over.Table(secrets, func(s string) (string, string) { return s, "x" })
 	now := time.Date(2030, 1, 1, 0, 0, 0, 0, time.UTC)
 	env := Env{Secrets: stand, Request: &Request{}, Token: "x", Now: now, Nonce: "x", UUID: "x"}
-	var walk func(node) error
-	walk = func(n node) error {
-		c, ok := n.(call)
-		if !ok {
-			return nil
-		}
-		for _, a := range c.args {
-			if err := walk(a); err != nil {
-				return err
-			}
-		}
-		if c.fn != "jwt" {
-			return nil
-		}
-		claims, err := c.args[2].eval(env)
-		if err != nil {
-			return nil
-		}
-		return jwtExpiry(claims.bytes(), now)
-	}
 	for _, p := range parts {
-		if err := walk(p); err != nil {
+		if err := checkJWT(p, env); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func (c call) eval(env Env) (value, error) {
-	args := make([]value, len(c.args))
-	for i, a := range c.args {
-		v, err := a.eval(env)
-		if err != nil {
-			return value{}, err
-		}
-		args[i] = v
+func checkJWT(n node, env Env) error {
+	c, ok := n.(call)
+	if !ok {
+		return nil
 	}
-	if c.fn == "jwt" {
-		if err := jwtExpiry(args[2].bytes(), env.Now); err != nil {
-			return value{}, err
+	for _, a := range c.args {
+		if err := checkJWT(a, env); err != nil {
+			return err
 		}
 	}
-	v, err := functions()[c.fn].run(args)
+	if c.fn != "jwt" {
+		return nil
+	}
+	claims, err := c.args[2].eval(env)
 	if err != nil {
-		return value{}, fmt.Errorf("%s: %w", c.fn, err)
+		return nil
+	}
+	return jwtExpiry(claims.bytes(), env.Now)
+}
+
+func expiryOf(fn string, args []value, now time.Time) error {
+	if fn == "jwt" {
+		return jwtExpiry(args[2].bytes(), now)
+	}
+	return nil
+}
+
+func named(fn string, v value, err error) (value, error) {
+	if err != nil {
+		return value{}, fmt.Errorf("%s: %w", fn, err)
 	}
 	return v, nil
 }
 
-type function struct {
-	min, max int
-	check    func([]node) error
-	run      func([]value) (value, error)
-}
+type function struct{ min, max int }
 
 func (f function) arity() string {
 	switch {
@@ -511,124 +574,124 @@ func (f function) arity() string {
 	return fmt.Sprintf("%d to %d arguments", f.min, f.max)
 }
 
-var functions = sync.OnceValue(func() map[string]function {
-	one := func(fn func([]byte) []byte) function {
-		return function{min: 1, max: 1, run: func(a []value) (value, error) { return value{b: fn(a[0].bytes())}, nil }}
-	}
-	onef := func(fn func([]byte) ([]byte, error)) function {
-		return function{min: 1, max: 1, run: func(a []value) (value, error) {
-			b, err := fn(a[0].bytes())
-			return value{b: b}, err
-		}}
-	}
-	mac := func(h func() hash.Hash) function {
-		return function{min: 2, max: 2, run: func(a []value) (value, error) {
-			m := hmac.New(h, a[0].bytes())
-			m.Write(a[1].bytes())
-			return value{b: m.Sum(nil)}, nil
-		}}
-	}
-	sum := func(h func() hash.Hash) function {
-		return one(func(b []byte) []byte { x := h(); x.Write(b); return x.Sum(nil) })
-	}
-	return map[string]function{
-		"hmac_sha1":   mac(sha1.New),
-		"hmac_sha256": mac(sha256.New),
-		"hmac_sha512": mac(sha512.New),
-		"sha1":        sum(sha1.New),
-		"sha256":      sum(sha256.New),
-		"sha512":      sum(sha512.New),
-		"base64":      one(func(b []byte) []byte { return []byte(base64.StdEncoding.EncodeToString(b)) }),
-		"base64url":   one(func(b []byte) []byte { return []byte(base64.RawURLEncoding.EncodeToString(b)) }),
-		"hex":         one(func(b []byte) []byte { return []byte(hex.EncodeToString(b)) }),
-		"base64_decode": onef(func(b []byte) ([]byte, error) {
-			s := strings.TrimRight(strings.TrimSpace(string(b)), "=")
-			if d, err := base64.RawStdEncoding.DecodeString(s); err == nil {
-				return d, nil
-			}
-			return base64.RawURLEncoding.DecodeString(s)
-		}),
-		"hex_decode": onef(func(b []byte) ([]byte, error) { return hex.DecodeString(strings.TrimSpace(string(b))) }),
-		"urlencode":  one(func(b []byte) []byte { return []byte(strings.ReplaceAll(url.QueryEscape(string(b)), "+", "%20")) }),
-		"upper":      one(func(b []byte) []byte { return []byte(strings.ToUpper(string(b))) }),
-		"lower":      one(func(b []byte) []byte { return []byte(strings.ToLower(string(b))) }),
-		"trim":       one(func(b []byte) []byte { return []byte(strings.TrimSpace(string(b))) }),
-		"sort_query": one(func(b []byte) []byte { return []byte(sortQuery(string(b))) }),
-		"concat": {min: 1, max: -1, run: func(a []value) (value, error) {
-			var out []byte
-			for _, v := range a {
-				out = append(out, v.bytes()...)
-			}
-			return value{b: out}, nil
-		}},
-		"basic": {min: 2, max: 2, run: func(a []value) (value, error) {
-			return str("Basic " + base64.StdEncoding.EncodeToString([]byte(a[0].text()+":"+a[1].text()))), nil
-		}},
-		"add": {min: 2, max: 2, check: numbers, run: func(a []value) (value, error) {
-			x, err := toNum(a[0])
-			if err != nil {
-				return value{}, err
-			}
-			y, err := toNum(a[1])
-			if err != nil {
-				return value{}, err
-			}
-			return value{num: x + y, isNum: true}, nil
-		}},
-		"json": {min: 0, max: -1, check: pairs, run: func(a []value) (value, error) {
-			var b strings.Builder
-			b.WriteByte('{')
-			for i := 0; i+1 < len(a); i += 2 {
-				if i > 0 {
-					b.WriteByte(',')
-				}
-				k, _ := json.Marshal(a[i].text())
-				b.Write(k)
-				b.WriteByte(':')
-				switch v := a[i+1]; {
-				case v.isNum, v.isJSON:
-					b.Write(v.bytes())
-				default:
-					s, _ := json.Marshal(v.text())
-					b.Write(s)
-				}
-			}
-			b.WriteByte('}')
-			return value{b: []byte(b.String()), isJSON: true}, nil
-		}},
-		"jwt":  {min: 3, max: 4, check: algorithm(jwtAlgs), run: runJWT},
-		"sign": {min: 3, max: 3, check: algorithm(signAlgs), run: runSign},
-	}
-})
-
-func FunctionNames() []string {
-	names := make([]string, 0, len(functions()))
-	for name := range functions() {
-		names = append(names, name)
-	}
-	sort.Strings(names)
-	return names
+var functions = map[string]function{
+	"hmac_sha1":     {2, 2},
+	"hmac_sha256":   {2, 2},
+	"hmac_sha512":   {2, 2},
+	"sha1":          {1, 1},
+	"sha256":        {1, 1},
+	"sha512":        {1, 1},
+	"base64":        {1, 1},
+	"base64url":     {1, 1},
+	"hex":           {1, 1},
+	"base64_decode": {1, 1},
+	"hex_decode":    {1, 1},
+	"urlencode":     {1, 1},
+	"upper":         {1, 1},
+	"lower":         {1, 1},
+	"trim":          {1, 1},
+	"sort_query":    {1, 1},
+	"concat":        {1, -1},
+	"basic":         {2, 2},
+	"add":           {2, 2},
+	"json":          {0, -1},
+	"jwt":           {3, 4},
+	"sign":          {3, 3},
 }
 
+func computed(fn string, a []value) (value, error) {
+	switch fn {
+	case "sha1":
+		// nosemgrep: go.lang.security.audit.crypto.use_of_weak_crypto.use-of-sha1
+		sum := sha1.Sum(a[0].bytes())
+		return value{b: sum[:]}, nil
+	case "sha256":
+		sum := sha256.Sum256(a[0].bytes())
+		return value{b: sum[:]}, nil
+	case "sha512":
+		sum := sha512.Sum512(a[0].bytes())
+		return value{b: sum[:]}, nil
+	case "base64":
+		return str(base64.StdEncoding.EncodeToString(a[0].bytes())), nil
+	case "base64url":
+		return str(base64.RawURLEncoding.EncodeToString(a[0].bytes())), nil
+	case "hex":
+		return str(hex.EncodeToString(a[0].bytes())), nil
+	case "base64_decode":
+		return decoded(base64Decode(a[0].text()))
+	case "hex_decode":
+		return decoded(hex.DecodeString(strings.TrimSpace(a[0].text())))
+	case "urlencode":
+		return str(strings.ReplaceAll(url.QueryEscape(a[0].text()), "+", "%20")), nil
+	case "upper":
+		return str(strings.ToUpper(a[0].text())), nil
+	case "lower":
+		return str(strings.ToLower(a[0].text())), nil
+	case "trim":
+		return str(strings.TrimSpace(a[0].text())), nil
+	case "sort_query":
+		return str(sortQuery(a[0].text())), nil
+	case "concat":
+		return value{b: slices.Concat(over.Map(a, value.bytes)...)}, nil
+	case "basic":
+		return str("Basic " + base64.StdEncoding.EncodeToString([]byte(a[0].text()+":"+a[1].text()))), nil
+	case "add":
+		return sum(a[0], a[1])
+	case "json":
+		return object(a), nil
+	}
+	return value{}, errors.New("unknown function")
+}
+
+func decoded(b []byte, err error) (value, error) { return value{b: b}, err }
+
+func base64Decode(text string) ([]byte, error) {
+	s := strings.TrimRight(strings.TrimSpace(text), "=")
+	if d, err := base64.RawStdEncoding.DecodeString(s); err == nil {
+		return d, nil
+	}
+	return base64.RawURLEncoding.DecodeString(s)
+}
+
+func sum(a, b value) (value, error) {
+	x, err := toNum(a)
+	if err != nil {
+		return value{}, err
+	}
+	y, yErr := toNum(b)
+	if yErr != nil {
+		return value{}, yErr
+	}
+	return value{num: x + y, isNum: true}, nil
+}
+
+func object(a []value) value {
+	members := over.Map(slices.Collect(slices.Chunk(a[:len(a)/2*2], 2)), func(pair []value) string {
+		return string(quotedJSON(pair[0].text())) + ":" + string(encoded(pair[1]))
+	})
+	return value{b: []byte("{" + strings.Join(members, ",") + "}"), isJSON: true}
+}
+
+func encoded(v value) []byte {
+	if v.isNum || v.isJSON {
+		return v.bytes()
+	}
+	return quotedJSON(v.text())
+}
+
+func quotedJSON(s string) []byte {
+	b, _ := json.Marshal(s)
+	return b
+}
+
+func FunctionNames() []string { return slices.Sorted(maps.Keys(functions)) }
+
 func ReferenceNames() []string {
-	fields := func(prefix string, keys []string) []string {
-		out := make([]string, len(keys))
-		for i, k := range keys {
-			out[i] = prefix + k
-		}
-		sort.Strings(out)
-		return out
+	prefixed := func(prefix string, keys []string) []string {
+		return over.Map(keys, func(k string) string { return prefix + k })
 	}
-	request := make([]string, 0, len(requestFields))
-	for k := range requestFields {
-		request = append(request, k)
-	}
-	times := make([]string, 0, len(timeFormats))
-	for k := range timeFormats {
-		times = append(times, k)
-	}
-	return append(append(append([]string{"secret.NAME"}, fields("request.", request)...), fields("time.", times)...),
-		"nonce", "uuid", "token")
+	return slices.Concat([]string{"secret.NAME"}, prefixed("request.", requestFields), prefixed("time.", timeFields),
+		[]string{"nonce", "uuid", "token"})
 }
 
 func numbers(args []node) error {
@@ -663,144 +726,81 @@ func pairs(args []node) error {
 var jwtAlgs = map[string]bool{"HS256": true, "HS384": true, "HS512": true, "RS256": true, "RS384": true, "RS512": true, "PS256": true, "ES256": true, "EdDSA": true}
 var signAlgs = map[string]bool{"RS256": true, "RS384": true, "RS512": true, "PS256": true, "ES256": true, "EdDSA": true}
 
-func algorithm(known map[string]bool) func([]node) error {
-	return func(args []node) error {
-		l, ok := args[0].(lit)
-		if !ok {
-			return errors.New("the algorithm is a quoted name, for example 'RS256'")
-		}
-		if !known[l.v.text()] {
-			names := make([]string, 0, len(known))
-			for k := range known {
-				names = append(names, k)
-			}
-			sort.Strings(names)
-			return fmt.Errorf("%s is not one of %s", l.v.text(), strings.Join(names, ", "))
-		}
-		return nil
+func algorithm(known map[string]bool, args []node) error {
+	l, ok := args[0].(lit)
+	if !ok {
+		return errors.New("the algorithm is a quoted name, for example 'RS256'")
 	}
+	if !known[l.v.text()] {
+		return fmt.Errorf("%s is not one of %s", l.v.text(), strings.Join(slices.Sorted(maps.Keys(known)), ", "))
+	}
+	return nil
 }
 
-func runJWT(a []value) (value, error) {
+func unsignedJWT(a []value) (string, string, error) {
 	alg := a[0].text()
-	header := `{"alg":"` + alg + `","typ":"JWT"`
-	if len(a) == 4 {
-		kid, _ := json.Marshal(a[3].text())
-		header += `,"kid":` + string(kid)
-	}
-	header += "}"
+	header := `{"alg":"` + alg + `","typ":"JWT"` + keyID(a) + "}"
 	claims := a[2].bytes()
 	if !json.Valid(claims) {
-		return value{}, errors.New("claims are not JSON; build them with json(...)")
+		return "", "", errors.New("claims are not JSON; build them with json(...)")
 	}
-	input := base64.RawURLEncoding.EncodeToString([]byte(header)) + "." + base64.RawURLEncoding.EncodeToString(claims)
-	var sig []byte
-	var err error
+	return alg, base64.RawURLEncoding.EncodeToString([]byte(header)) + "." + base64.RawURLEncoding.EncodeToString(claims), nil
+}
+
+func keyID(a []value) string {
+	if len(a) != 4 {
+		return ""
+	}
+	return `,"kid":` + string(quotedJSON(a[3].text()))
+}
+
+func rsaHash(alg string) crypto.Hash {
 	switch alg {
-	case "HS256":
-		sig = macOf(sha256.New, a[1].bytes(), input)
-	case "HS384":
-		sig = macOf(sha512.New384, a[1].bytes(), input)
-	case "HS512":
-		sig = macOf(sha512.New, a[1].bytes(), input)
-	default:
-		sig, err = signWith(alg, a[1].bytes(), []byte(input))
+	case "RS384":
+		return crypto.SHA384
+	case "RS512":
+		return crypto.SHA512
 	}
-	if err != nil {
-		return value{}, err
-	}
-	return str(input + "." + base64.RawURLEncoding.EncodeToString(sig)), nil
+	return crypto.SHA256
 }
 
-func macOf(h func() hash.Hash, key []byte, msg string) []byte {
-	m := hmac.New(h, key)
-	m.Write([]byte(msg))
-	return m.Sum(nil)
+func macHash(fn string) crypto.Hash {
+	switch fn {
+	case "hmac_sha1":
+		return crypto.SHA1
+	case "hmac_sha512":
+		return crypto.SHA512
+	}
+	return crypto.SHA256
 }
 
-func runSign(a []value) (value, error) {
-	sig, err := signWith(a[0].text(), a[1].bytes(), a[2].bytes())
-	return value{b: sig}, err
-}
-
-func signWith(alg string, keyPEM, msg []byte) ([]byte, error) {
-	key, err := privateKey(keyPEM)
-	if err != nil {
-		return nil, err
+func rsaKey(alg string, key any) (*rsa.PrivateKey, error) {
+	k, ok := key.(*rsa.PrivateKey)
+	if !ok {
+		return nil, errors.New(alg + " needs an RSA private key")
 	}
-	digest := func(h crypto.Hash) []byte { x := h.New(); x.Write(msg); return x.Sum(nil) }
-	switch alg {
-	case "RS256", "RS384", "RS512", "PS256":
-		k, ok := key.(*rsa.PrivateKey)
-		if !ok {
-			return nil, errors.New(alg + " needs an RSA private key")
-		}
-		h := map[string]crypto.Hash{"RS256": crypto.SHA256, "RS384": crypto.SHA384, "RS512": crypto.SHA512, "PS256": crypto.SHA256}[alg]
-		if alg == "PS256" {
-			return rsa.SignPSS(rand.Reader, k, h, digest(h), &rsa.PSSOptions{SaltLength: rsa.PSSSaltLengthEqualsHash})
-		}
-		return rsa.SignPKCS1v15(rand.Reader, k, h, digest(h))
-	case "ES256":
-		k, ok := key.(*ecdsa.PrivateKey)
-		if !ok {
-			return nil, errors.New("ES256 needs an EC P-256 private key")
-		}
-		r, s, err := ecdsa.Sign(rand.Reader, k, digest(crypto.SHA256))
-		if err != nil {
-			return nil, err
-		}
-		return append(pad32(r), pad32(s)...), nil
-	case "EdDSA":
-		k, ok := key.(ed25519.PrivateKey)
-		if !ok {
-			return nil, errors.New("EdDSA needs an Ed25519 private key")
-		}
-		return ed25519.Sign(k, msg), nil
-	}
-	return nil, errors.New("unknown algorithm " + alg)
+	return k, nil
 }
 
 func pad32(n *big.Int) []byte {
 	b := n.Bytes()
-	return append(make([]byte, 32-len(b)), b...)
-}
-
-func privateKey(p []byte) (any, error) {
-	p = []byte(strings.ReplaceAll(string(p), `\n`, "\n"))
-	block, _ := pem.Decode(p)
-	if block == nil {
-		return nil, errors.New("the key is not PEM")
-	}
-	if k, err := x509.ParsePKCS8PrivateKey(block.Bytes); err == nil {
-		return k, nil
-	}
-	if k, err := x509.ParsePKCS1PrivateKey(block.Bytes); err == nil {
-		return k, nil
-	}
-	if k, err := x509.ParseECPrivateKey(block.Bytes); err == nil {
-		return k, nil
-	}
-	return nil, errors.New("the key is not a PKCS#8, PKCS#1 or EC private key")
+	return slices.Concat(make([]byte, 32-len(b)), b)
 }
 
 func sortQuery(q string) string {
 	if q == "" {
 		return ""
 	}
-	ps := strings.Split(q, "&")
-	sort.Strings(ps)
-	return strings.Join(ps, "&")
+	return strings.Join(slices.Sorted(slices.Values(strings.Split(q, "&"))), "&")
 }
 
 func uniq(xs []string) []string {
-	seen := map[string]bool{}
-	out := []string{}
-	for _, x := range xs {
-		if !seen[x] {
-			seen[x] = true
-			out = append(out, x)
-		}
+	return append([]string{}, slices.Sorted(slices.Values(over.Unique(xs)))...)
+}
+
+func pssOptions(alg string) *rsa.PSSOptions {
+	if alg != "PS256" {
+		return nil
 	}
-	sort.Strings(out)
-	return out
+	return &rsa.PSSOptions{SaltLength: rsa.PSSSaltLengthEqualsHash}
 }

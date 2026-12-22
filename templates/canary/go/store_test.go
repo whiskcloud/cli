@@ -4,6 +4,8 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
+	"slices"
 	"testing"
 
 	"github.com/minio/minio-go/v7"
@@ -23,5 +25,13 @@ func TestStoreOutcome(t *testing.T) {
 		if got := storeOutcome(c.err); got != c.want {
 			t.Errorf("storeOutcome(%v) = %q, want %q", c.err, got, c.want)
 		}
+	}
+}
+
+func TestStoreAsks(t *testing.T) {
+	got := storeAsks(url.Values{"list": {"/"}, "delete": {"d"}, "get": {""}, "put": {"p"}})
+	want := []storeAsk{{"put", "p"}, {"delete", "d"}, {"list", "/"}}
+	if !slices.Equal(got, want) {
+		t.Errorf("storeAsks = %v, want %v", got, want)
 	}
 }

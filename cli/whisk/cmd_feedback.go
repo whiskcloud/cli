@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/samber/lo"
+	"github.com/spf13/cobra"
 
 	"github.com/whisk-run/cli/internal/api"
 	"github.com/whisk-run/cli/internal/config"
@@ -39,11 +40,15 @@ func feedbackReadsStdin(args []string) bool {
 	return strings.TrimSpace(strings.Join(args, " ")) == "-"
 }
 
-func feedbackMessage(args []string, stdin []byte) (string, *output.Error) {
-	msg := strings.TrimSpace(strings.Join(args, " "))
+func feedbackWords(args []string, stdin []byte) string {
 	if feedbackReadsStdin(args) {
-		msg = strings.TrimSpace(string(decodeText(stdin)))
+		return strings.TrimSpace(string(decodeText(stdin)))
 	}
+	return strings.TrimSpace(strings.Join(args, " "))
+}
+
+func feedbackMessage(args []string, stdin []byte) (string, *output.Error) {
+	msg := feedbackWords(args, stdin)
 	if msg == "" {
 		return "", output.New("INVALID_REQUEST", "Feedback needs a message.",
 			`Say what happened in quotes, for example whisk feedback "whisk deploy hung after the build" --kind bug, or pass - and write it on standard input.`, nil)
@@ -142,4 +147,24 @@ func wasWere(n int) string {
 		return "was"
 	}
 	return "were"
+}
+
+func feedbackCommand(run func(*cobra.Command, []string) error) *cobra.Command {
+	return &cobra.Command{
+		Use:   `feedback "<what happened>" [--kind bug|difficulty|idea|praise] [--code CODE] [--command "whisk deploy"]`,
+		Short: "Tell the Whisk team what got in your way; every piece is read",
+		Long:  feedbackLong,
+		Args:  cobra.ArbitraryArgs,
+		RunE:  run,
+	}
+}
+
+func feedbackSendCommand(run func(*cobra.Command, []string) error) *cobra.Command {
+	return &cobra.Command{
+		Use:   `send "<what happened>" [--kind bug|difficulty|idea|praise] [--code CODE] [--command "whisk deploy"]`,
+		Short: "Tell the Whisk team what got in your way; every piece is read",
+		Long:  feedbackLong,
+		Args:  cobra.ArbitraryArgs,
+		RunE:  run,
+	}
 }

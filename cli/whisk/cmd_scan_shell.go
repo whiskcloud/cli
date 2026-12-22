@@ -130,3 +130,16 @@ func scanAll(s *session) error {
 	s.printer.Result(result, func(w io.Writer) { printScanAll(s.printer, w, view, time.Local) })
 	return nil
 }
+
+func scanFixApp(s *session, org, app string, p api.Packages) error {
+	if refused := scanFixRefusal(app, p); refused != nil {
+		return refused
+	}
+	steps, skipped := planScanFix(p.Scan.Findings)
+	r, err := scanFix(s.ctx, s.env.Dir, steps, skipped, s.printer.Progress)
+	if err != nil {
+		return err
+	}
+	s.printer.Result(map[string]any{"org": org, "app": app, "scan": p.Scan.ID, "fix": r}, func(w io.Writer) { printScanFix(w, r) })
+	return nil
+}

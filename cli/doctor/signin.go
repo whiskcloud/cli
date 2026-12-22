@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"fmt"
 
+	"github.com/samber/lo"
+
 	"github.com/whisk-run/cli/internal/stack"
 	"github.com/whisk-run/contract/signinlook"
 )
@@ -19,17 +21,20 @@ func w130(r Repo, _ Context) outcome {
 	if name == "" || !ok {
 		return one("W130", manifestFile, line, fmt.Sprintf("sign_in.logo names %s, which is not in the repository.", in.Logo))
 	}
-	head := f.Head
-	if head == nil {
-		head = f.Content
-	}
 	switch {
 	case f.Size > signinlook.MaxLogo:
 		return one("W130", manifestFile, line, fmt.Sprintf("%s is %d KB; a sign-in logo is at most %d KB.", name, (f.Size+1023)/1024, signinlook.MaxLogo>>10))
-	case signinlook.LogoType(head) == "":
+	case signinlook.LogoType(headOf(f)) == "":
 		return one("W130", manifestFile, line, name+" is not a PNG or JPEG; several email programs show neither SVG nor WebP.")
 	}
 	return outcome{}
+}
+
+func headOf(f File) []byte {
+	if f.Head == nil {
+		return f.Content
+	}
+	return f.Head
 }
 
 func w131(r Repo, _ Context) outcome {
@@ -43,10 +48,7 @@ func w131(r Repo, _ Context) outcome {
 	if ratio >= signinlook.MinContrast {
 		return outcome{}
 	}
-	at := "/sign_in/text"
-	if in.Text == "" {
-		at = "/sign_in/background"
-	}
+	at := lo.Ternary(in.Text == "", "/sign_in/background", "/sign_in/text")
 	return one("W131", manifestFile, yamlLine(r.ManifestNode, at), fmt.Sprintf("sign_in's text %s on background %s has a contrast of %.1f:1; customers need at least 4.5:1 to read it.", text, bg, ratio))
 }
 

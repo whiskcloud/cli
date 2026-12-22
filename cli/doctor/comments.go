@@ -3,74 +3,85 @@ package doctor
 import (
 	"strings"
 
+	"github.com/whisk-run/contract/over"
+
 	"github.com/whisk-run/cli/internal/stack"
 )
 
 func blankComments(lang stack.Lang, content []byte) []byte {
-	var out strings.Builder
-	out.Grow(len(content))
 	src := string(content)
-	py := lang == stack.PY
-	for i := 0; i < len(src); {
-		c := src[i]
-		switch {
-		case py && c == '#':
-			i = skipTo(src, i, "\n", &out)
-		case !py && strings.HasPrefix(src[i:], "//"):
-			i = skipTo(src, i, "\n", &out)
-		case !py && strings.HasPrefix(src[i:], "/*"):
-			i = skipTo(src, i+2, "*/", &out)
-		case py && (strings.HasPrefix(src[i:], `"""`) || strings.HasPrefix(src[i:], "'''")):
-			i = copyString(src, i, src[i:i+3], true, &out)
-		case c == '"' || c == '\'':
-			i = copyString(src, i, src[i:i+1], true, &out)
-		case !py && c == '`':
-			i = copyString(src, i, "`", lang != stack.GO, &out)
-		case lang == stack.JS && c == '/' && regexCanStart(src[:i]):
-			i = copyRegex(src, i, &out)
-		default:
-			out.WriteByte(c)
-			i++
+	return []byte(strings.Join(over.Unfold(0, func(i int) (string, int, bool) {
+		if i >= len(src) {
+			return "", i, false
 		}
-	}
-	return []byte(out.String())
+		piece, end := pieceAt(lang, src, i)
+		return piece, end, true
+	}), ""))
 }
 
 func stripComments(lang stack.Lang, content []byte) []byte { return blankComments(lang, content) }
 
-func skipTo(src string, i int, end string, out *strings.Builder) int {
-	j := strings.Index(src[i:], end)
-	stop := len(src)
-	if j >= 0 {
-		stop = i + j
-		if end != "\n" {
-			stop += len(end)
-		}
+func pieceAt(lang stack.Lang, src string, i int) (string, int) {
+	c, py := src[i], lang == stack.PY
+	switch {
+	case py && c == '#':
+		return blanked(src, i, skipTo(src, i, "\n"))
+	case !py && strings.HasPrefix(src[i:], "//"):
+		return blanked(src, i, skipTo(src, i, "\n"))
+	case !py && strings.HasPrefix(src[i:], "/*"):
+		return blanked(src, i, skipTo(src, i+2, "*/"))
+	case py && (strings.HasPrefix(src[i:], `"""`) || strings.HasPrefix(src[i:], "'''")):
+		return kept(src, i, stringEnd(src, i, src[i:i+3], true))
+	case c == '"' || c == '\'':
+		return kept(src, i, stringEnd(src, i, src[i:i+1], true))
+	case !py && c == '`':
+		return kept(src, i, stringEnd(src, i, "`", lang != stack.GO))
+	case lang == stack.JS && c == '/' && regexCanStart(src[:i]):
+		return kept(src, i, regexEnd(src, i))
 	}
-	out.WriteString(strings.Repeat("\n", strings.Count(src[i:stop], "\n")))
-	return stop
+	return kept(src, i, over.First(i+1, len(src), func(j int) bool { return strings.IndexByte("#/\"'`", src[j]) >= 0 }))
 }
 
-func copyString(src string, i int, q string, escapes bool, out *strings.Builder) int {
+func kept(src string, from, to int) (string, int) { return src[from:to], to }
+
+func blanked(src string, from, to int) (string, int) {
+	return strings.Repeat("\n", strings.Count(src[from:to], "\n")), to
+}
+
+func skipTo(src string, i int, end string) int {
+	j := strings.Index(src[i:], end)
+	switch {
+	case j < 0:
+		return len(src)
+	case end == "\n":
+		return i + j
+	}
+	return i + j + len(end)
+}
+
+type cursor struct {
+	at          int
+	class, done bool
+}
+
+func scanning(src string) func(cursor) bool {
+	return func(c cursor) bool { return !c.done && c.at < len(src) }
+}
+
+func stringEnd(src string, i int, q string, escapes bool) int {
 	multiline := len(q) == 3 || q == "`"
-	j := i + len(q)
-	for j < len(src) {
+	return over.While(cursor{at: i + len(q)}, scanning(src), func(c cursor) cursor {
+		j := c.at
 		switch {
 		case escapes && src[j] == '\\' && j+1 < len(src):
-			j += 2
+			return cursor{at: j + 2}
 		case strings.HasPrefix(src[j:], q):
-			j += len(q)
-			out.WriteString(src[i:j])
-			return j
+			return cursor{at: j + len(q), done: true}
 		case src[j] == '\n' && !multiline:
-			out.WriteString(src[i:j])
-			return j
-		default:
-			j++
+			return cursor{at: j, done: true}
 		}
-	}
-	out.WriteString(src[i:])
-	return len(src)
+		return cursor{at: j + 1}
+	}).at
 }
 
 func regexCanStart(before string) bool {
@@ -93,26 +104,19 @@ func isIdent(c byte) bool {
 	return c == '_' || c == '$' || c >= '0' && c <= '9' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z'
 }
 
-func copyRegex(src string, i int, out *strings.Builder) int {
-	j, class := i+1, false
-	for j < len(src) && src[j] != '\n' {
-		switch c := src[j]; {
-		case c == '\\' && j+1 < len(src):
-			j++
-		case c == '[':
-			class = true
-		case c == ']':
-			class = false
-		case c == '/' && !class:
-			j++
-			for j < len(src) && isIdent(src[j]) {
-				j++
-			}
-			out.WriteString(src[i:j])
-			return j
+func regexEnd(src string, i int) int {
+	return over.While(cursor{at: i + 1}, func(c cursor) bool { return scanning(src)(c) && src[c.at] != '\n' }, func(c cursor) cursor {
+		j := c.at
+		switch b := src[j]; {
+		case b == '\\' && j+1 < len(src):
+			return cursor{at: j + 2, class: c.class}
+		case b == '[':
+			return cursor{at: j + 1, class: true}
+		case b == ']':
+			return cursor{at: j + 1}
+		case b == '/' && !c.class:
+			return cursor{at: over.First(j+1, len(src), func(k int) bool { return !isIdent(src[k]) }), done: true}
 		}
-		j++
-	}
-	out.WriteString(src[i:j])
-	return j
+		return cursor{at: j + 1, class: c.class}
+	}).at
 }

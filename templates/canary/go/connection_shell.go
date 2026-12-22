@@ -35,3 +35,12 @@ func diagConnection(w http.ResponseWriter, req *http.Request) {
 	answer, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<16))
 	writeJSON(w, 200, connectionAnswer(resp.StatusCode, resp.Header, answer))
 }
+
+func diagEnv(w http.ResponseWriter, req *http.Request) {
+	set, err := envPresence(req.URL.Query().Get("names"), os.LookupEnv)
+	if err != nil {
+		writeJSON(w, 400, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, 200, map[string]any{"set": set})
+}

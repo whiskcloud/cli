@@ -2,116 +2,37 @@ package whisk
 
 import (
 	"fmt"
-	"io"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/samber/lo"
 	"github.com/spf13/cobra"
 
 	"github.com/whisk-run/cli/internal/api"
 	"github.com/whisk-run/cli/internal/output"
-	"github.com/whisk-run/contract/endpoints"
+	"github.com/whisk-run/contract/over"
 )
 
-func tracesCmd(s *session) *cobra.Command {
-	var since, until, env, q, minDur string
-	var slowest bool
-	var limit int
-	c := &cobra.Command{
-		Use:   "traces",
-		Short: "Where the app's time went, request by request",
-		Long: `Lists the traces the app sent: when, how long, the status code, the request, how many spans
-and how many of them failed, and the request id. The platform points the app's OpenTelemetry SDK
-at Whisk; a trace's id is the request's X-Whisk-Request-Id, so a log line's request_id opens it
-with whisk traces show. --since and --until take a duration (30m, 6h, 7d) or an RFC 3339 time.
---slowest sorts by duration, --min keeps traces at least that long (500ms, 2s), --q matches the
-request's name or path. Traces are kept 7 days.`,
-		Args: cobra.NoArgs,
-		RunE: func(cmd *cobra.Command, args []string) error {
-			minMS, err := parseMinMS(minDur)
-			if err != nil {
-				return err
-			}
-			client, org, app, err := s.appClient()
-			if err != nil {
-				return err
-			}
-			query := api.TraceQuery{Env: env, Since: since, Until: until, Q: q, MinMS: minMS, Sort: "recent", Limit: limit}
-			if slowest {
-				query.Sort = "slowest"
-			}
-			list, err := client.Traces(s.ctx, org, app, query)
-			if err != nil {
-				return wrap(err)
-			}
-			items := list.Items
-			if items == nil {
-				items = []api.TraceSummary{}
-			}
-			s.printer.Result(map[string]any{"org": org, "app": app, "traces": items, "retention_days": list.RetentionDays, "usage": list.Usage}, func(w io.Writer) {
-				if len(items) == 0 {
-					fmt.Fprintln(w, "No traces in that window. The platform sets OTEL_EXPORTER_OTLP_TRACES_ENDPOINT for the app; once the app starts OpenTelemetry with it, every request it serves appears here.")
-				} else {
-					rows := make([][]string, len(items))
-					for i, t := range items {
-						rows[i] = traceRow(t)
-					}
-					s.printer.Table(w, []string{"TIME", "DURATION", "STATUS", "REQUEST", "SPANS", "ERRORS", "REQUEST ID"}, rows)
-				}
-				if line := usageNote(list.Usage); line != "" {
-					fmt.Fprintln(w, s.printer.Warn(line))
-				}
-			})
-			return nil
-		},
-	}
-	f := c.Flags()
-	f.StringVar(&since, "since", "1h", "how far back to read: 30m, 6h, 7d, or an RFC 3339 time")
-	f.StringVar(&until, "until", "", "the end of the window: a duration ago or an RFC 3339 time")
-	f.StringVar(&env, "env", "", "one environment: production or preview:<branch>")
-	f.BoolVar(&slowest, "slowest", false, "the slowest traces first, instead of the most recent")
-	f.StringVar(&minDur, "min", "", "only traces at least this long: 500ms, 2s")
-	f.StringVar(&q, "q", "", "text the request's name or path contains")
-	f.IntVar(&limit, "limit", 50, "how many traces to show, at most 200")
-	c.AddCommand(traceShowCmd(s))
-	return c
+type traceFilters struct {
+	env, since, until, q string
+	minMS                int64
+	slowest              bool
+	limit                int
 }
 
-func traceShowCmd(s *session) *cobra.Command {
-	return &cobra.Command{
-		Use:   "show <trace-id-or-request-id>",
-		Short: "One trace as a waterfall of its spans",
-		Long: `Prints every span of one trace, indented under its parent, with when it started from the
-trace's start, how long it took and a bar to scale. A failed span is marked x and followed by its
-status message and the message of any exception it recorded. The id is the 32 hex character trace
-id or the request's 26 character X-Whisk-Request-Id, as a log line's request_id prints it.`,
-		Args: cobra.ExactArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			id, err := normalizeTraceID(args[0])
-			if err != nil {
-				return err
-			}
-			client, org, app, err := s.appClient()
-			if err != nil {
-				return err
-			}
-			t, err := api.Call(s.ctx, client, endpoints.GetTrace, org, app, id)
-			if err != nil {
-				return wrap(err)
-			}
-			if t.Spans == nil {
-				t.Spans = []api.Span{}
-			}
-			s.printer.Result(map[string]any{"org": org, "app": app, "trace": t}, func(w io.Writer) {
-				for _, line := range renderTrace(t, waterfallWidth) {
-					fmt.Fprintln(w, line)
-				}
-			})
-			return nil
-		},
+func (f traceFilters) query() api.TraceQuery {
+	return api.TraceQuery{Env: f.env, Since: f.since, Until: f.until, Q: f.q, MinMS: f.minMS, Sort: lo.Ternary(f.slowest, "slowest", "recent"), Limit: f.limit}
+}
+
+func tracesView(loc *time.Location, items []api.TraceSummary) tabledText {
+	if len(items) == 0 {
+		return tabledText{Before: "No traces in that window. The platform sets OTEL_EXPORTER_OTLP_TRACES_ENDPOINT for the app; once the app starts OpenTelemetry with it, every request it serves appears here.\n"}
 	}
+	rows := lo.Map(items, func(t api.TraceSummary, _ int) []string { return traceRow(loc, t) })
+	return tabledText{Header: []string{"TIME", "DURATION", "STATUS", "REQUEST", "SPANS", "ERRORS", "REQUEST ID"}, Rows: rows}
 }
 
 func parseMinMS(v string) (int64, error) {
@@ -144,13 +65,10 @@ func normalizeTraceID(id string) (string, error) {
 		"Pass the 32 hex character trace id from whisk traces, or the 26 character request id from a log line's request_id or the X-Whisk-Request-Id header.", map[string]any{"id": id})
 }
 
-func traceRow(t api.TraceSummary) []string {
-	status := "-"
-	if t.StatusCode > 0 {
-		status = strconv.Itoa(t.StatusCode)
-	}
+func traceRow(loc *time.Location, t api.TraceSummary) []string {
+	status := lo.Ternary(t.StatusCode > 0, strconv.Itoa(t.StatusCode), "-")
 	return []string{
-		t.StartedAt.Local().Format("01-02 15:04:05"),
+		t.StartedAt.In(loc).Format("01-02 15:04:05"),
 		formatMS(t.DurationMS),
 		status,
 		truncate(traceRequest(t), 60),
@@ -181,16 +99,11 @@ func usageNote(u api.TraceUsage) string {
 }
 
 func thousands(n int) string {
-	s := strconv.Itoa(n)
-	neg := strings.HasPrefix(s, "-")
-	s = strings.TrimPrefix(s, "-")
-	for i := len(s) - 3; i > 0; i -= 3 {
-		s = s[:i] + "," + s[i:]
-	}
-	if neg {
-		return "-" + s
-	}
-	return s
+	signed := strconv.Itoa(n)
+	digits := strings.TrimPrefix(signed, "-")
+	first := (len(digits)-1)%3 + 1
+	rest := lo.Times((len(digits)-first)/3, func(i int) string { return digits[first+3*i : first+3*i+3] })
+	return signed[:len(signed)-len(digits)] + strings.Join(slices.Concat([]string{digits[:first]}, rest), ",")
 }
 
 func formatMS(ms float64) string {
@@ -220,127 +133,142 @@ type spanRow struct {
 }
 
 func spanTree(spans []api.Span) []spanRow {
-	known := make(map[string]bool, len(spans))
-	for _, sp := range spans {
-		known[sp.SpanID] = true
-	}
-	children := map[string][]int{}
-	var roots []int
-	for i, sp := range spans {
-		if sp.ParentSpanID == "" || sp.ParentSpanID == sp.SpanID || !known[sp.ParentSpanID] {
-			roots = append(roots, i)
-			continue
+	known := lo.SliceToMap(spans, func(sp api.Span) (string, bool) { return sp.SpanID, true })
+	rooted := lo.Map(spans, func(sp api.Span, _ int) bool {
+		return sp.ParentSpanID == "" || sp.ParentSpanID == sp.SpanID || !known[sp.ParentSpanID]
+	})
+	indexes := lo.Range(len(spans))
+	roots := lo.Filter(indexes, func(i, _ int) bool { return rooted[i] })
+	children := lo.GroupBy(lo.Reject(indexes, func(i, _ int) bool { return rooted[i] }), func(i int) string { return spans[i].ParentSpanID })
+	return preorder(spans, slices.Concat(roots, indexes), children)
+}
+
+type spanFrame struct {
+	at    int
+	depth int
+	below *spanFrame
+}
+
+type spanWalk struct {
+	stack *spanFrame
+	seen  []uint64
+}
+
+func preorder(spans []api.Span, starts []int, children map[string][]int) []spanRow {
+	first := spanWalk{stack: stacked(nil, starts, 0), seen: make([]uint64, len(spans)/64+1)}
+	return over.Unfold(first, func(w spanWalk) (spanRow, spanWalk, bool) {
+		top := over.While(w.stack, func(f *spanFrame) bool { return f != nil && visited(w.seen, f.at) }, func(f *spanFrame) *spanFrame { return f.below })
+		if top == nil {
+			return spanRow{}, w, false
 		}
-		children[sp.ParentSpanID] = append(children[sp.ParentSpanID], i)
-	}
-	seen := make([]bool, len(spans))
-	rows := make([]spanRow, 0, len(spans))
-	var visit func(i, depth int)
-	visit = func(i, depth int) {
-		if seen[i] {
-			return
-		}
-		seen[i] = true
-		rows = append(rows, spanRow{Span: spans[i], Depth: depth})
-		for _, c := range children[spans[i].SpanID] {
-			visit(c, depth+1)
-		}
-	}
-	for _, r := range roots {
-		visit(r, 0)
-	}
-	for i := range spans {
-		visit(i, 0)
-	}
-	return rows
+		rest := spanWalk{stack: stacked(top.below, children[spans[top.at].SpanID], top.depth+1), seen: visiting(w.seen, top.at)}
+		return spanRow{Span: spans[top.at], Depth: top.depth}, rest, true
+	})
+}
+
+func stacked(below *spanFrame, spans []int, depth int) *spanFrame {
+	return lo.ReduceRight(spans, func(under *spanFrame, at int, _ int) *spanFrame {
+		return &spanFrame{at: at, depth: depth, below: under}
+	}, below)
+}
+
+func visited(seen []uint64, i int) bool { return seen[i/64]&(1<<(i%64)) != 0 }
+
+func visiting(seen []uint64, i int) []uint64 {
+	return slices.Concat(seen[:i/64], []uint64{seen[i/64] | 1<<(i%64)}, seen[i/64+1:])
 }
 
 func spanBar(offsetMS, durationMS, totalMS float64, width int) string {
 	if width <= 0 {
 		return ""
 	}
-	start, length := 0, 1
-	if totalMS > 0 {
-		start = int(math.Floor(offsetMS / totalMS * float64(width)))
-		length = int(math.Round(durationMS / totalMS * float64(width)))
-	}
-	start = max(0, min(start, width-1))
-	length = max(1, min(length, width-start))
+	at, long := barSpan(offsetMS, durationMS, totalMS, width)
+	start := max(0, min(at, width-1))
+	length := max(1, min(long, width-start))
 	return "[" + strings.Repeat(" ", start) + strings.Repeat("=", length) + strings.Repeat(" ", width-start-length) + "]"
 }
 
-func traceTotalMS(t api.Trace) float64 {
-	total := t.DurationMS
-	for _, sp := range t.Spans {
-		total = math.Max(total, sp.OffsetMS+sp.DurationMS)
+func barSpan(offsetMS, durationMS, totalMS float64, width int) (int, int) {
+	if totalMS > 0 {
+		return int(math.Floor(offsetMS / totalMS * float64(width))), int(math.Round(durationMS / totalMS * float64(width)))
 	}
-	return total
+	return 0, 1
+}
+
+func traceTotalMS(t api.Trace) float64 {
+	return lo.Reduce(t.Spans, func(total float64, sp api.Span, _ int) float64 { return math.Max(total, sp.OffsetMS+sp.DurationMS) }, t.DurationMS)
 }
 
 func spanProblems(sp api.Span) []string {
-	var out []string
-	if sp.StatusMessage != "" {
-		out = append(out, "error: "+oneLine(sp.StatusMessage))
+	return slices.Concat(statusProblems(sp.StatusMessage), lo.FlatMap(sp.Events, func(ev api.SpanEvent, _ int) []string { return exceptionLines(ev) }))
+}
+
+func statusProblems(message string) []string {
+	if message == "" {
+		return nil
 	}
-	for _, ev := range sp.Events {
-		if ev.Name != "exception" {
-			continue
-		}
-		msg, _ := ev.Attributes["exception.message"].(string)
-		typ, _ := ev.Attributes["exception.type"].(string)
-		switch {
-		case typ != "" && msg != "":
-			out = append(out, "exception: "+oneLine(typ+": "+msg))
-		case msg != "" || typ != "":
-			out = append(out, "exception: "+oneLine(msg+typ))
-		}
+	return []string{"error: " + oneLine(message)}
+}
+
+func exceptionLines(ev api.SpanEvent) []string {
+	if ev.Name != "exception" {
+		return nil
 	}
-	return out
+	msg, _ := ev.Attributes["exception.message"].(string)
+	typ, _ := ev.Attributes["exception.type"].(string)
+	switch {
+	case typ != "" && msg != "":
+		return []string{"exception: " + oneLine(typ+": "+msg)}
+	case msg != "" || typ != "":
+		return []string{"exception: " + oneLine(msg+typ)}
+	}
+	return nil
 }
 
 func oneLine(s string) string {
 	return truncate(strings.Join(strings.Fields(s), " "), 200)
 }
 
-func renderTrace(t api.Trace, width int) []string {
-	errs, services := 0, map[string]bool{}
-	for _, sp := range t.Spans {
-		if sp.Status == "error" {
-			errs++
-		}
-		services[sp.Service] = true
-	}
-	lines := []string{
+func renderTrace(loc *time.Location, t api.Trace, width int) []string {
+	errs := lo.CountBy(t.Spans, func(sp api.Span) bool { return sp.Status == "error" })
+	head := []string{
 		fmt.Sprintf("Trace %s  request %s  %s", t.TraceID, t.RequestID, t.Env),
-		fmt.Sprintf("%s  %s  %d spans, %d errors", t.StartedAt.Local().Format("2006-01-02 15:04:05"), formatMS(t.DurationMS), len(t.Spans), errs),
+		fmt.Sprintf("%s  %s  %d spans, %d errors", t.StartedAt.In(loc).Format("2006-01-02 15:04:05"), formatMS(t.DurationMS), len(t.Spans), errs),
 	}
 	if len(t.Spans) == 0 {
-		return append(lines, "", "No spans of this trace are kept.")
+		return slices.Concat(head, []string{"", "No spans of this trace are kept."})
 	}
-	lines = append(lines, "")
+	services := len(lo.Uniq(lo.Map(t.Spans, func(sp api.Span, _ int) string { return sp.Service })))
 	total := traceTotalMS(t)
-	for _, r := range spanTree(t.Spans) {
-		sp := r.Span
-		mark := " "
-		if sp.Status == "error" {
-			mark = "x"
-		}
-		indent := strings.Repeat("  ", r.Depth)
-		name := sp.Name
-		if len(services) > 1 && sp.Service != "" {
-			name += "  (" + sp.Service + ")"
-		}
-		head := fmt.Sprintf("%9s %9s  %s %s %s", "+"+formatMS(sp.OffsetMS), formatMS(sp.DurationMS), spanBar(sp.OffsetMS, sp.DurationMS, total, width), mark, indent)
-		lines = append(lines, head+name)
-		if sp.Status == "error" {
-			pad := strings.Repeat(" ", len(head)+2)
-			for _, p := range spanProblems(sp) {
-				lines = append(lines, pad+p)
-			}
-		}
+	waterfall := lo.FlatMap(spanTree(t.Spans), func(r spanRow, _ int) []string { return spanLines(r, total, width, services > 1) })
+	more := lo.Ternary(t.Truncated, []string{"", "The trace has more spans than are shown; the first 2000 by start time are kept."}, nil)
+	return slices.Concat(head, []string{""}, waterfall, more)
+}
+
+func spanLines(r spanRow, total float64, width int, several bool) []string {
+	sp := r.Span
+	mark := lo.Ternary(sp.Status == "error", "x", " ")
+	indent := strings.Repeat("  ", r.Depth)
+	name := sp.Name + lo.Ternary(several && sp.Service != "", "  ("+sp.Service+")", "")
+	head := fmt.Sprintf("%9s %9s  %s %s %s", "+"+formatMS(sp.OffsetMS), formatMS(sp.DurationMS), spanBar(sp.OffsetMS, sp.DurationMS, total, width), mark, indent)
+	if sp.Status != "error" {
+		return []string{head + name}
 	}
-	if t.Truncated {
-		lines = append(lines, "", "The trace has more spans than are shown; the first 2000 by start time are kept.")
+	pad := strings.Repeat(" ", len(head)+2)
+	return slices.Concat([]string{head + name}, lo.Map(spanProblems(sp), func(p string, _ int) string { return pad + p }))
+}
+
+func tracesCommand(run func(*cobra.Command, []string) error) *cobra.Command {
+	return &cobra.Command{
+		Use:   "traces",
+		Short: "Where the app's time went, request by request",
+		Long: `Lists the traces the app sent: when, how long, the status code, the request, how many spans
+and how many of them failed, and the request id. The platform points the app's OpenTelemetry SDK
+at Whisk; a trace's id is the request's X-Whisk-Request-Id, so a log line's request_id opens it
+with whisk traces show. --since and --until take a duration (30m, 6h, 7d) or an RFC 3339 time.
+--slowest sorts by duration, --min keeps traces at least that long (500ms, 2s), --q matches the
+request's name or path. Traces are kept 7 days.`,
+		Args: cobra.NoArgs,
+		RunE: run,
 	}
-	return lines
 }

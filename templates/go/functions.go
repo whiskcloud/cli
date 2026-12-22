@@ -1,8 +1,9 @@
+//purity:shell
+
 package main
 
 import (
 	"context"
-	"strings"
 
 	"github.com/inngest/inngestgo"
 	"github.com/inngest/inngestgo/step"
@@ -15,15 +16,16 @@ func registerFunctions(client inngestgo.Client, db *DB) error {
 			id := int64(raw)
 			words, err := step.Run(ctx, "count-words", func(ctx context.Context) (int, error) {
 				note, ok, err := db.GetNote(ctx, systemCaller, id)
-				if err != nil || !ok {
+				if err != nil {
 					return -1, err
 				}
-				return len(strings.Fields(note.Body)), nil
+				return wordCount(note, ok), nil
 			})
 			if err != nil {
 				return nil, err
 			}
-			if words < 0 {
+			switch words {
+			case -1:
 				return map[string]any{"note_id": id, "found": false}, nil
 			}
 			if _, err := step.Run(ctx, "save-count", func(ctx context.Context) (bool, error) { return true, db.SetWords(ctx, systemCaller, id, words) }); err != nil {

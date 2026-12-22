@@ -2,51 +2,20 @@ package whisk
 
 import (
 	"fmt"
-	"io"
+	"io/fs"
 	"maps"
-	"os"
-	"path/filepath"
 	"slices"
 	"strings"
 	"unicode/utf8"
 
-	"github.com/whisk-run/cli/internal/api"
-
-	"github.com/spf13/cobra"
+	"github.com/samber/lo"
 
 	"github.com/whisk-run/cli/doctor"
 	"github.com/whisk-run/cli/internal/gitcmd"
 	"github.com/whisk-run/cli/internal/output"
 	"github.com/whisk-run/contract/apitypes"
 	"github.com/whisk-run/contract/custom"
-	"github.com/whisk-run/contract/endpoints"
 )
-
-func managedMergeCmd(s *session) *cobra.Command {
-	return &cobra.Command{
-		Use:   "merge",
-		Short: "Bring a fork's newest release into this checkout, naming each of the business's changes it meets",
-		Long: `In a checkout of an app that follows one of Whisk's products as the business's own code (whisk
-clone makes one), on a branch with nothing uncommitted. It fetches the product's newest release
-from the remote whisk and merges it into the branch. Before merging it joins the files the release
-changed with the business's records in custom/changes: each change whose files the release changed
-too is named with what it asked for and the checks that prove it, every other change carries over
-as it is, and a file the release changed that differs here with no record naming it is named. A
-change whose own lines use a name the release's notes in moved/ say it removed or renamed is named
-too, with the note (where it went, what became of the values, the fix) and those lines. A change
-Whisk took into the release, or an earlier one, as the business's newest suggestion of it says, is
-swapped for Whisk's version when its files are the ones that suggestion sent, as they were sent:
-each file only it names is put as the release has it and its record is taken away, so the branch
-no longer carries it, and the merge says what Whisk said becomes of its data. A conflict leaves
-the merge for you to settle and names the changes each conflicted file belongs to
-(MERGE_CONFLICT); git merge --abort puts the branch back as it was.
-
-Then run the checks it names and the app's tests, and whisk deploy, which tries the release's
-migrations on a copy of the live data before they reach it.`,
-		Args: cobra.NoArgs,
-		RunE: func(*cobra.Command, []string) error { return runManagedMerge(s) },
-	}
-}
 
 type metChange struct {
 	Name   string    `json:"name"`
@@ -68,39 +37,34 @@ type mergeJoin struct {
 	Unrecorded []string    `json:"unrecorded"`
 }
 
+type judgedChange struct {
+	change custom.Change
+	files  []string
+	moved  []metNote
+}
+
+func (j judgedChange) met() bool { return len(j.files) > 0 || len(j.moved) > 0 }
+
 func mergePlan(changes []custom.Change, uncovered, released []string, notes []custom.Moved, lines map[string][]custom.Line) mergeJoin {
-	j := mergeJoin{Met: []metChange{}, Carried: []string{}, Checks: []string{}, Unrecorded: []string{}}
-	for _, c := range changes {
-		files, moved := custom.Meets(c, released), notesMet(c, notes, lines)
-		if len(files) == 0 && len(moved) == 0 {
-			j.Carried = append(j.Carried, c.Name)
-			continue
-		}
-		j.Met = append(j.Met, metChange{Name: c.Name, Asked: c.Asked, Files: nonEmpty(files), Moved: moved, Checks: c.Checks})
-		j.Checks = append(j.Checks, c.Checks...)
-	}
-	slices.Sort(j.Checks)
-	j.Checks = slices.Compact(j.Checks)
-	for _, p := range released {
-		if slices.Contains(uncovered, p) {
-			j.Unrecorded = append(j.Unrecorded, p)
-		}
-	}
-	return j
+	judged := lo.Map(changes, func(c custom.Change, _ int) judgedChange {
+		return judgedChange{change: c, files: custom.Meets(c, released), moved: notesMet(c, notes, lines)}
+	})
+	met := lo.FilterMap(judged, func(j judgedChange, _ int) (metChange, bool) {
+		c := j.change
+		return metChange{Name: c.Name, Asked: c.Asked, Files: nonEmpty(j.files), Moved: j.moved, Checks: c.Checks}, j.met()
+	})
+	carried := lo.FilterMap(judged, func(j judgedChange, _ int) (string, bool) { return j.change.Name, !j.met() })
+	checks := lo.FlatMap(met, func(m metChange, _ int) []string { return m.Checks })
+	unrecorded := lo.Filter(released, func(p string, _ int) bool { return slices.Contains(uncovered, p) })
+	return mergeJoin{Met: met, Carried: carried, Checks: nonEmpty(slices.Sorted(slices.Values(lo.Uniq(checks)))), Unrecorded: unrecorded}
 }
 
 func notesMet(c custom.Change, notes []custom.Moved, lines map[string][]custom.Line) []metNote {
-	own := map[string][]custom.Line{}
-	for _, p := range custom.Meets(c, slices.Sorted(maps.Keys(lines))) {
-		own[p] = lines[p]
-	}
-	out := []metNote{}
-	for _, n := range notes {
-		if uses := custom.NoteUses(n, own); len(uses) > 0 {
-			out = append(out, metNote{n, uses})
-		}
-	}
-	return out
+	own := lo.SliceToMap(custom.Meets(c, slices.Sorted(maps.Keys(lines))), func(p string) (string, []custom.Line) { return p, lines[p] })
+	return lo.FilterMap(notes, func(n custom.Moved, _ int) (metNote, bool) {
+		uses := custom.NoteUses(n, own)
+		return metNote{n, uses}, len(uses) > 0
+	})
 }
 
 type returnedChange struct {
@@ -114,36 +78,31 @@ type returnedChange struct {
 }
 
 func returnedOf(changes []custom.Change, changed []string, suggestions []apitypes.ForkSuggestion, number int, sentAsIs func(apitypes.ForkSuggestion, []string) bool) []returnedChange {
-	newest := map[string]apitypes.ForkSuggestion{}
-	for _, sg := range suggestions {
-		if _, ok := newest[sg.Change]; !ok {
-			newest[sg.Change] = sg
-		}
-	}
-	out := []returnedChange{}
-	for _, c := range changes {
+	newest := lo.SliceToMap(lo.UniqBy(suggestions, suggestedChange), func(sg apitypes.ForkSuggestion) (string, apitypes.ForkSuggestion) {
+		return sg.Change, sg
+	})
+	return lo.FilterMap(changes, func(c custom.Change, _ int) (returnedChange, bool) {
 		sg, ok := newest[c.Name]
 		if !ok || sg.Status != apitypes.SuggestionTaken || sg.TakenIn > number {
-			continue
+			return returnedChange{}, false
 		}
-		files := slices.DeleteFunc(custom.Meets(c, changed), custom.Exempt)
-		r := returnedChange{Name: c.Name, Asked: c.Asked, Release: sg.TakenIn, Moves: sg.Moves, Swapped: sentAsIs(sg, files), Files: []string{}, Kept: []string{}}
-		for _, p := range files {
-			if slices.ContainsFunc(changes, func(o custom.Change) bool {
-				return o.Name != c.Name && (len(custom.Meets(o, []string{p})) > 0 || slices.Contains(o.Checks, p))
-			}) {
-				r.Kept = append(r.Kept, p)
-			} else {
-				r.Files = append(r.Files, p)
-			}
-		}
-		out = append(out, r)
-	}
-	return out
+		files := lo.Reject(custom.Meets(c, changed), func(p string, _ int) bool { return custom.Exempt(p) })
+		shared := func(p string, _ int) bool { return namedByOther(changes, c.Name, p) }
+		return returnedChange{Name: c.Name, Asked: c.Asked, Release: sg.TakenIn, Moves: sg.Moves, Swapped: sentAsIs(sg, files),
+			Files: lo.Reject(files, shared), Kept: lo.Filter(files, shared)}, true
+	})
+}
+
+func suggestedChange(sg apitypes.ForkSuggestion) string { return sg.Change }
+
+func namedByOther(changes []custom.Change, name, p string) bool {
+	return slices.ContainsFunc(changes, func(o custom.Change) bool {
+		return o.Name != name && (len(custom.Meets(o, []string{p})) > 0 || slices.Contains(o.Checks, p))
+	})
 }
 
 func swappedOut(changes []custom.Change, returned []returnedChange) []custom.Change {
-	return slices.DeleteFunc(slices.Clone(changes), func(c custom.Change) bool {
+	return lo.Reject(changes, func(c custom.Change, _ int) bool {
 		return slices.ContainsFunc(returned, func(r returnedChange) bool { return r.Swapped && r.Name == c.Name })
 	})
 }
@@ -161,394 +120,234 @@ type conflict struct {
 }
 
 func conflictsOf(files []string, changes []custom.Change, j mergeJoin) []conflict {
-	out := make([]conflict, 0, len(files))
-	for _, f := range files {
-		cf := conflict{File: f, Changes: []metChange{}}
-		for _, c := range custom.Naming(changes, f) {
-			moved := []metNote{}
-			if i := slices.IndexFunc(j.Met, func(m metChange) bool { return m.Name == c.Name }); i >= 0 {
-				moved = j.Met[i].Moved
-			}
-			cf.Changes = append(cf.Changes, metChange{Name: c.Name, Asked: c.Asked, Files: []string{f}, Moved: moved, Checks: c.Checks})
-		}
-		out = append(out, cf)
+	return lo.Map(files, func(f string, _ int) conflict {
+		naming := lo.Map(custom.Naming(changes, f), func(c custom.Change, _ int) metChange {
+			return metChange{Name: c.Name, Asked: c.Asked, Files: []string{f}, Moved: movedFor(j, c.Name), Checks: c.Checks}
+		})
+		return conflict{File: f, Changes: naming}
+	})
+}
+
+func movedFor(j mergeJoin, name string) []metNote {
+	m, found := lo.Find(j.Met, func(m metChange) bool { return m.Name == name })
+	if !found {
+		return []metNote{}
 	}
-	return out
+	return m.Moved
 }
 
 func mergeMessage(product string, number int) string {
 	return fmt.Sprintf("Merge release %d of %s", number, product)
 }
 
-func runManagedMerge(s *session) error {
-	before, err := s.forkChanges("whisk managed merge")
-	if err != nil {
-		return err
-	}
-	if err := s.cleanForMerge(); err != nil {
-		return err
-	}
-	branch, err := s.gitOut("branch", "--show-current")
-	if err != nil {
-		return err
-	}
-	if branch == "" {
-		return output.New("INVALID_REQUEST", "This checkout is on no branch: its HEAD is detached.",
-			"Check out the branch to bring the release into, such as git switch main, then run whisk managed merge again.", nil)
-	}
-	org, app, err := s.target()
-	if err != nil {
-		return err
-	}
-	client, cred, err := s.client()
-	if err != nil {
-		return err
-	}
-	a, err := api.Call(s.ctx, client, endpoints.GetApp, org, app)
-	if err != nil {
-		return wrap(err)
-	}
-	if a.Fork == nil {
-		return output.New("INVALID_REQUEST", fmt.Sprintf("%s/%s does not follow one of Whisk's products.", org, app),
-			"Run whisk managed merge in a checkout of a fork, which whisk clone <org>/<app> makes.", map[string]any{"app": app})
-	}
-	if err := s.checkBoundRemote(org, app, a.GitURL); err != nil {
-		return err
-	}
-	secret, err := s.gitSecret(client, cred)
-	if err != nil {
-		return err
-	}
-	env, cargs, err := gitcmd.Credential(secret, a.GitURL)
-	if err != nil {
-		return output.New("PLATFORM_UNAVAILABLE", err.Error()+".", "Check WHISK_API points at the Whisk platform you meant, then retry.", map[string]any{"git_url": a.GitURL})
-	}
-	line := "refs/remotes/whisk/" + a.Fork.Branch
-	s.printer.Progress("Fetching %s's releases from %s/%s.", a.Fork.Name, org, app)
-	if res, err := s.gitRun(env, gitcmd.Networked(cargs, "fetch", "--quiet", "whisk", "+refs/heads/"+a.Fork.Branch+":"+line)...); err != nil {
-		return err
-	} else if !res.OK() {
-		return gitFailed("git fetch", res)
-	}
-	tip, err := s.gitOut("rev-parse", "--verify", "--quiet", line+"^{commit}")
-	if err != nil {
-		return err
-	}
-	subject, err := s.gitOut("log", "-1", "--format=%s", tip)
-	if err != nil {
-		return err
-	}
-	product, number, ok := custom.LineRelease(subject)
-	if !ok {
-		return output.New("INVALID_REQUEST", fmt.Sprintf("The newest commit of whisk/%s is not a release Whisk made.", a.Fork.Branch),
-			fmt.Sprintf("Point the remote whisk at %s/%s's repository (whisk use %s/%s does), then run whisk managed merge again; if it points there already, tell Whisk, which moves that branch only to its releases.", org, app, org, app),
-			map[string]any{"commit": tip})
-	}
-	if res, err := s.gitRun(nil, "merge-base", "--is-ancestor", tip, "HEAD"); err != nil {
-		return err
-	} else if res.OK() {
-		s.printer.Result(map[string]any{"merged": false, "release": subject, "from": before.Fork.Release}, func(w io.Writer) {
-			fmt.Fprintf(w, "This branch holds %s, the newest release: there is nothing to merge.\n", subject)
-		})
+func detachedHead(branch string) *output.Error {
+	if branch != "" {
 		return nil
 	}
-	released, err := s.gitNames("diff", "--name-only", "--no-renames", "-z", before.Fork.Base, tip, "--")
-	if err != nil {
-		return err
-	}
-	notes, err := s.releaseNotes(tip, released)
-	if err != nil {
-		return err
-	}
-	lines, err := s.ownLines(before)
-	if err != nil {
-		return err
-	}
-	returned := []returnedChange{}
-	if len(before.Changes) > 0 {
-		list, err := api.Call(s.ctx, client, endpoints.ForkSuggestions, org, app)
-		if err != nil {
-			return wrap(err)
-		}
-		returned = returnedOf(before.Changes, before.Fork.Changed, list.Suggestions, number, s.sentAsIs)
-	}
-	carried := swappedOut(before.Changes, returned)
-	join := mergePlan(carried, before.Uncovered, released, notes, lines)
-	s.printer.Progress("Merging %s into %s, after %s.", subject, branch, before.Fork.Release)
-	res, err := s.mergeRelease(tip, mergeMessage(product, number), returned)
-	if err != nil {
-		return err
-	}
-	if !res.OK() {
-		unsettled, err := s.gitNames("diff", "--name-only", "--diff-filter=U", "-z")
-		if err != nil || len(unsettled) == 0 {
-			return gitFailed("git merge", res)
-		}
-		return s.mergeConflict(subject, before.Fork.Release, conflictsOf(unsettled, carried, join), join, returned)
-	}
-	head, err := s.gitOut("rev-parse", "HEAD")
-	if err != nil {
-		return err
-	}
-	s.printer.Result(map[string]any{"merged": true, "release": subject, "from": before.Fork.Release, "commit": head,
-		"met": join.Met, "carried": join.Carried, "checks": join.Checks, "unrecorded": join.Unrecorded, "returned": returned},
-		func(w io.Writer) { printMerged(s.printer, w, subject, before.Fork.Release, join, returned) })
-	return nil
+	return output.New("INVALID_REQUEST", "This checkout is on no branch: its HEAD is detached.",
+		"Check out the branch to bring the release into, such as git switch main, then run whisk managed merge again.", nil)
 }
 
-func (s *session) sentAsIs(sg apitypes.ForkSuggestion, files []string) bool {
-	if sg.Commit == "" || len(sg.Files) == 0 || slices.ContainsFunc(files, func(p string) bool { return !slices.Contains(sg.Files, p) }) {
-		return false
-	}
-	res, err := s.gitRun(nil, append([]string{"--literal-pathspecs", "diff", "--quiet", "--no-ext-diff", "--no-renames", sg.Commit, "HEAD", "--"}, sg.Files...)...)
-	return err == nil && res.OK()
+func notAFork(org, app string) *output.Error {
+	return output.New("INVALID_REQUEST", fmt.Sprintf("%s/%s does not follow one of Whisk's products.", org, app),
+		"Run whisk managed merge in a checkout of a fork, which whisk clone <org>/<app> makes.", map[string]any{"app": app})
 }
 
-func (s *session) mergeRelease(tip, message string, returned []returnedChange) (gitcmd.Result, error) {
-	swaps := slices.DeleteFunc(slices.Clone(returned), func(r returnedChange) bool { return !r.Swapped })
-	if len(swaps) == 0 {
-		return s.gitRun(nil, append(s.identityArgs(), "merge", "--no-edit", "-m", message, tip)...)
-	}
-	res, err := s.gitRun(nil, append(s.identityArgs(), "merge", "--no-ff", "--no-commit", "-m", message, tip)...)
-	if err != nil {
-		return res, err
-	}
-	if under, err := s.gitRun(nil, "rev-parse", "--verify", "--quiet", "MERGE_HEAD"); err != nil || !under.OK() {
-		return res, err
-	}
-	for _, r := range swaps {
-		for _, p := range append(slices.Clone(r.Files), custom.RecordPath(r.Name)) {
-			if err := s.takeRelease(tip, p); err != nil {
-				return res, err
-			}
-		}
-	}
-	if unsettled, err := s.gitNames("diff", "--name-only", "--diff-filter=U", "-z"); err != nil || len(unsettled) > 0 {
-		return gitcmd.Result{Stdout: res.Stdout, Stderr: res.Stderr, ExitCode: 1}, err
-	}
-	return s.gitRun(nil, append(s.identityArgs(), "commit", "--quiet", "--no-edit")...)
+func notARelease(org, app, branch, tip string) *output.Error {
+	return output.New("INVALID_REQUEST", fmt.Sprintf("The newest commit of whisk/%s is not a release Whisk made.", branch),
+		fmt.Sprintf("Point the remote whisk at %s/%s's repository (whisk use %s/%s does), then run whisk managed merge again; if it points there already, tell Whisk, which moves that branch only to its releases.", org, app, org, app),
+		map[string]any{"commit": tip})
 }
 
-func (s *session) takeRelease(tip, p string) error {
-	has, err := s.gitRun(nil, "cat-file", "-e", tip+":"+p)
-	if err != nil {
-		return err
-	}
-	args := []string{"--literal-pathspecs", "rm", "--quiet", "--force", "--ignore-unmatch", "--", p}
-	if has.OK() {
-		args = []string{"--literal-pathspecs", "checkout", tip, "--", p}
-	}
-	res, err := s.gitRun(nil, args...)
-	if err == nil && !res.OK() {
-		err = gitFailed("git "+args[1], res)
-	}
-	return err
+func mergeUnderWay() *output.Error {
+	return output.New("INVALID_REQUEST", "A merge is under way in this checkout.",
+		"Finish it (settle the files git status names, git add them and git commit) or put it back with git merge --abort, then run whisk managed merge again.", nil)
 }
 
-func (s *session) cleanForMerge() error {
-	if res, err := s.gitRun(nil, "rev-parse", "--verify", "--quiet", "MERGE_HEAD"); err != nil {
-		return err
-	} else if res.OK() {
-		return output.New("INVALID_REQUEST", "A merge is under way in this checkout.",
-			"Finish it (settle the files git status names, git add them and git commit) or put it back with git merge --abort, then run whisk managed merge again.", nil)
+func uncommittedFiles(porcelain string) *output.Error {
+	dirty := gitcmd.ParseStatus(porcelain)
+	if len(dirty) == 0 {
+		return nil
 	}
-	res, err := s.gitRun(nil, "status", "--porcelain", "--untracked-files=all")
-	if err != nil {
-		return err
-	}
-	if !res.OK() {
-		return gitFailed("git status", res)
-	}
-	if dirty := gitcmd.ParseStatus(res.Stdout); len(dirty) > 0 {
-		return output.New("INVALID_REQUEST", fmt.Sprintf("%d file(s) have uncommitted changes: %s.", len(dirty), listPreview(dirty, 5)),
-			"Commit them (or git stash them), then run whisk managed merge again.", map[string]any{"uncommitted": dirty})
-	}
-	return nil
+	return output.New("INVALID_REQUEST", fmt.Sprintf("%d file(s) have uncommitted changes: %s.", len(dirty), listPreview(dirty, 5)),
+		"Commit them (or git stash them), then run whisk managed merge again.", map[string]any{"uncommitted": dirty})
 }
 
-func (s *session) gitOut(args ...string) (string, error) {
-	res, err := s.gitRun(nil, args...)
-	if err != nil {
-		return "", err
-	}
-	if !res.OK() {
-		return "", gitFailed("git "+args[0], res)
-	}
-	return strings.TrimSpace(res.Stdout), nil
+func sendable(sg apitypes.ForkSuggestion, files []string) bool {
+	return sg.Commit != "" && len(sg.Files) > 0 && !slices.ContainsFunc(files, func(p string) bool { return !slices.Contains(sg.Files, p) })
 }
 
-func (s *session) releaseNotes(tip string, released []string) ([]custom.Moved, error) {
-	var out []custom.Moved
-	for _, p := range released {
+func sentDiffArgs(sg apitypes.ForkSuggestion) []string {
+	return slices.Concat([]string{"--literal-pathspecs", "diff", "--quiet", "--no-ext-diff", "--no-renames", sg.Commit, "HEAD", "--"}, sg.Files)
+}
+
+func swapsOf(returned []returnedChange) []returnedChange {
+	return lo.Filter(returned, func(r returnedChange, _ int) bool { return r.Swapped })
+}
+
+func swappedPaths(swaps []returnedChange) []string {
+	return lo.FlatMap(swaps, func(r returnedChange, _ int) []string {
+		return slices.Concat(r.Files, []string{custom.RecordPath(r.Name)})
+	})
+}
+
+func takeArgs(has bool, tip, p string) []string {
+	if has {
+		return []string{"--literal-pathspecs", "checkout", tip, "--", p}
+	}
+	return []string{"--literal-pathspecs", "rm", "--quiet", "--force", "--ignore-unmatch", "--", p}
+}
+
+type releasedNote struct {
+	id   string
+	path string
+}
+
+func releasedNotes(released []string) []releasedNote {
+	return lo.FilterMap(released, func(p string, _ int) (releasedNote, bool) {
 		id, ok := custom.MovedID(p)
-		if !ok {
-			continue
-		}
-		res, err := s.gitRun(nil, "cat-file", "blob", tip+":"+p)
-		if err != nil {
-			return nil, err
-		}
-		if !res.OK() {
-			continue
-		}
-		if n, ps := custom.ParseMoved(id, []byte(res.Stdout)); len(ps) == 0 {
-			out = append(out, n)
-		}
-	}
-	return out, nil
+		return releasedNote{id: id, path: p}, ok
+	})
 }
 
 const ownLineMax = 1 << 20
 
-func (s *session) ownLines(ch doctor.Changes) (map[string][]custom.Line, error) {
-	out := map[string][]custom.Line{}
-	for _, p := range ch.Fork.Changed {
-		if !slices.ContainsFunc(ch.Changes, func(c custom.Change) bool { return len(custom.Meets(c, []string{p})) > 0 }) {
-			continue
-		}
-		if slices.Contains(ch.Fork.Added, p) {
-			if body, ok := smallText(filepath.Join(s.env.Dir, filepath.FromSlash(p))); ok {
-				out[p] = custom.FileLines(body)
-			}
-			continue
-		}
-		res, err := s.gitRun(nil, "diff", "--no-color", "--no-ext-diff", "--no-renames", "-U0", ch.Fork.Base, "--", p)
-		if err != nil {
-			return nil, err
-		}
-		if res.OK() && len(res.Stdout) <= ownLineMax {
-			for _, added := range custom.PatchAdded(res.Stdout) {
-				out[p] = append(out[p], added...)
-			}
-		}
-	}
-	return out, nil
+func ownPaths(ch doctor.Changes) []string {
+	return lo.Filter(ch.Fork.Changed, func(p string, _ int) bool {
+		return slices.ContainsFunc(ch.Changes, func(c custom.Change) bool { return len(custom.Meets(c, []string{p})) > 0 })
+	})
 }
 
-func smallText(path string) ([]byte, bool) {
-	info, err := os.Lstat(path)
-	if err != nil || !info.Mode().IsRegular() || info.Size() > ownLineMax {
-		return nil, false
+func patchedLines(res gitcmd.Result) []custom.Line {
+	if !res.OK() || len(res.Stdout) > ownLineMax {
+		return nil
 	}
-	body, err := os.ReadFile(path)
-	return body, err == nil && utf8.Valid(body) && !slices.Contains(body, 0)
+	added := custom.PatchAdded(res.Stdout)
+	return lo.FlatMap(slices.Sorted(maps.Keys(added)), func(file string, _ int) []custom.Line { return added[file] })
 }
 
-func (s *session) gitNames(args ...string) ([]string, error) {
-	res, err := s.gitRun(nil, args...)
-	if err != nil {
-		return nil, err
-	}
-	if !res.OK() {
-		return nil, gitFailed("git "+args[0], res)
-	}
-	return strings.FieldsFunc(res.Stdout, func(r rune) bool { return r == 0 }), nil
+type ownFile struct {
+	path  string
+	lines []custom.Line
+	held  bool
 }
 
-func (s *session) mergeConflict(release, from string, conflicts []conflict, j mergeJoin, returned []returnedChange) error {
-	files := make([]string, 0, len(conflicts))
-	for _, c := range conflicts {
-		files = append(files, c.File)
+func linesByPath(files []ownFile) map[string][]custom.Line {
+	held := lo.Filter(files, func(f ownFile, _ int) bool { return f.held })
+	return lo.SliceToMap(held, func(f ownFile) (string, []custom.Line) { return f.path, f.lines })
+}
+
+func smallRegularFile(mode fs.FileMode, size int64) bool {
+	return mode.IsRegular() && size <= ownLineMax
+}
+
+func readableText(body []byte, err error) bool {
+	return err == nil && utf8.Valid(body) && !slices.Contains(body, 0)
+}
+
+func nulNames(out string) []string {
+	return strings.FieldsFunc(out, func(r rune) bool { return r == 0 })
+}
+
+func conflictedFiles(conflicts []conflict) []string {
+	return lo.Map(conflicts, func(c conflict, _ int) string { return c.File })
+}
+
+func conflictProgress(conflicts []conflict) []string {
+	return lo.FlatMap(conflicts, func(c conflict, _ int) []string {
 		if len(c.Changes) == 0 {
-			s.printer.Progress("%s was changed here, and no record in custom/changes names it.", c.File)
+			return []string{c.File + " was changed here, and no record in custom/changes names it."}
 		}
-		for _, ch := range c.Changes {
-			s.printer.Progress("%s belongs to %s: %s Checked by %s.", c.File, ch.Name, ch.Asked, strings.Join(ch.Checks, ", "))
-		}
-	}
-	if !s.printer.Quiet {
-		for _, c := range j.Met {
-			if len(c.Moved) > 0 {
-				fmt.Fprintf(s.printer.Err, "%s uses what %s moved:\n", c.Name, release)
-			}
-			for _, n := range c.Moved {
-				printNote(s.printer, s.printer.Err, n)
-			}
-		}
-		for _, r := range returned {
-			printReturned(s.printer, s.printer.Err, r)
-		}
-	}
+		return lo.Map(c.Changes, func(ch metChange, _ int) string {
+			return fmt.Sprintf("%s belongs to %s: %s Checked by %s.", c.File, ch.Name, ch.Asked, strings.Join(ch.Checks, ", "))
+		})
+	})
+}
+
+func conflictNotes(p output.Printer, release string, j mergeJoin, returned []returnedChange) string {
+	moved := lo.Map(j.Met, func(c metChange, _ int) string {
+		head := lo.Ternary(len(c.Moved) > 0, fmt.Sprintf("%s uses what %s moved:\n", c.Name, release), "")
+		return head + renderNotes(p, c.Moved)
+	})
+	back := lo.Map(returned, func(r returnedChange, _ int) string { return renderReturned(p, r) })
+	return strings.Join(moved, "") + strings.Join(back, "")
+}
+
+func conflictError(release, from string, conflicts []conflict, j mergeJoin, returned []returnedChange) *output.Error {
+	files := conflictedFiles(conflicts)
 	return output.New("MERGE_CONFLICT", fmt.Sprintf("Merging %s left %d file(s) to settle: %s.", release, len(files), listPreview(files, 5)),
 		"Settle each file so the release and the change it belongs to both still do what they were for (details.conflicts names each change with what it asked for), git add the files and git commit, run the checks, then whisk deploy. git merge --abort puts the branch back as it was.",
 		map[string]any{"release": release, "from": from, "conflicts": conflicts, "met": j.Met, "unrecorded": j.Unrecorded, "returned": returned})
 }
 
-func printMerged(p output.Printer, w io.Writer, release, from string, j mergeJoin, returned []returnedChange) {
+func mergedHead(release, from string, j mergeJoin) string {
 	total := len(j.Met) + len(j.Carried)
 	switch {
 	case total == 0:
-		fmt.Fprintf(w, "Merged %s, after %s. The branch has no change of the business's own on record.\n", release, from)
+		return fmt.Sprintf("Merged %s, after %s. The branch has no change of the business's own on record.\n", release, from)
 	case len(j.Met) == 0:
-		fmt.Fprintf(w, "Merged %s, after %s. The business's %s %s no file the release changed.\n", release, from, count(total, "change", "changes"), touchVerb(total))
-	default:
-		fmt.Fprintf(w, "Merged %s, after %s. %d of the business's %s %s files the release changed too:\n", release, from, len(j.Met), count(total, "change", "changes"), touchVerb(len(j.Met)))
+		return fmt.Sprintf("Merged %s, after %s. The business's %s %s no file the release changed.\n", release, from, count(total, "change", "changes"), touchVerb(total))
 	}
-	for _, c := range j.Met {
-		fmt.Fprintf(w, "\n%s\n  %s\n", p.Bold(c.Name), c.Asked)
-		if len(c.Files) > 0 {
-			fmt.Fprintf(w, "  %s\n", p.Dim("the release changed "+strings.Join(c.Files, ", ")))
-		}
-		for _, n := range c.Moved {
-			printNote(p, w, n)
-		}
-		fmt.Fprintf(w, "  %s\n", p.Dim("checked by "+strings.Join(c.Checks, ", ")))
+	return fmt.Sprintf("Merged %s, after %s. %d of the business's %s %s files the release changed too:\n", release, from, len(j.Met), count(total, "change", "changes"), touchVerb(len(j.Met)))
+}
+
+func renderMet(p output.Printer, c metChange) string {
+	files := lo.Ternary(len(c.Files) > 0, "  "+p.Dim("the release changed "+strings.Join(c.Files, ", "))+"\n", "")
+	return fmt.Sprintf("\n%s\n  %s\n", p.Bold(c.Name), c.Asked) + files + renderNotes(p, c.Moved) +
+		fmt.Sprintf("  %s\n", p.Dim("checked by "+strings.Join(c.Checks, ", ")))
+}
+
+func renderMerged(p output.Printer, release, from string, j mergeJoin, returned []returnedChange) string {
+	met := lo.Map(j.Met, func(c metChange, _ int) string { return renderMet(p, c) })
+	took := lo.Ternary(len(returned) > 0, fmt.Sprintf("\nWhisk took %s of the business's into its releases:\n", count(len(returned), "change", "changes")), "")
+	back := lo.Map(returned, func(r returnedChange, _ int) string { return renderReturned(p, r) })
+	unrecorded := lo.Ternary(len(j.Unrecorded) > 0, fmt.Sprintf("\nNo record names %s, which the release and this branch both changed: whisk changes draft <name> writes one.\n", listPreview(j.Unrecorded, 10)), "")
+	return mergedHead(release, from, j) + strings.Join(met, "") + took + strings.Join(back, "") + unrecorded + "\n" + mergedNext(j.Checks)
+}
+
+func mergedNext(checks []string) string {
+	if len(checks) > 0 {
+		return fmt.Sprintf("Next: run %s and the app's tests, then whisk deploy, which tries the release's migrations on a copy of the live data first.\n", sentence(checks, 10))
 	}
-	if len(returned) > 0 {
-		fmt.Fprintf(w, "\nWhisk took %s of the business's into its releases:\n", count(len(returned), "change", "changes"))
-	}
-	for _, r := range returned {
-		printReturned(p, w, r)
-	}
-	if len(j.Unrecorded) > 0 {
-		fmt.Fprintf(w, "\nNo record names %s, which the release and this branch both changed: whisk changes draft <name> writes one.\n", listPreview(j.Unrecorded, 10))
-	}
-	fmt.Fprintln(w)
-	if len(j.Checks) > 0 {
-		fmt.Fprintf(w, "Next: run %s and the app's tests, then whisk deploy, which tries the release's migrations on a copy of the live data first.\n", sentence(j.Checks, 10))
-		return
-	}
-	fmt.Fprintln(w, "Next: run the app's tests, then whisk deploy, which tries the release's migrations on a copy of the live data first.")
+	return "Next: run the app's tests, then whisk deploy, which tries the release's migrations on a copy of the live data first.\n"
 }
 
 const noteUsesShown = 10
 
-func printNote(p output.Printer, w io.Writer, n metNote) {
-	went := make([]string, 0, len(n.Moves))
-	for _, mv := range n.Moves {
-		if mv.To == "" {
-			went = append(went, mv.From+" went away")
-		} else {
-			went = append(went, mv.From+" went to "+mv.To)
-		}
-	}
-	said := slices.DeleteFunc([]string{sentence(went, 10) + ".", n.Values, n.Fix}, func(s string) bool { return s == "" })
-	fmt.Fprintf(w, "  %s: %s\n", n.ID, strings.Join(said, " "))
-	for i, u := range n.Uses {
-		if i == noteUsesShown {
-			fmt.Fprintf(w, "    %s\n", p.Dim(fmt.Sprintf("and %d more", len(n.Uses)-noteUsesShown)))
-			break
-		}
-		fmt.Fprintf(w, "    %s  %s\n", p.Dim(fmt.Sprintf("%s:%d", u.File, u.Line)), u.Text)
-	}
+func renderNotes(p output.Printer, notes []metNote) string {
+	return strings.Join(lo.Map(notes, func(n metNote, _ int) string { return renderNote(p, n) }), "")
 }
 
-func printReturned(p output.Printer, w io.Writer, r returnedChange) {
-	fmt.Fprintf(w, "\n%s %s\n  %s\n", p.Bold(r.Name), p.Dim(fmt.Sprintf("in release %d", r.Release)), r.Asked)
+func renderNote(p output.Printer, n metNote) string {
+	went := lo.Map(n.Moves, func(mv custom.Move, _ int) string {
+		if mv.To == "" {
+			return mv.From + " went away"
+		}
+		return mv.From + " went to " + mv.To
+	})
+	said := lo.Compact([]string{sentence(went, 10) + ".", n.Values, n.Fix})
+	uses := lo.Map(n.Uses[:min(len(n.Uses), noteUsesShown)], func(u custom.Use, _ int) string {
+		return fmt.Sprintf("    %s  %s\n", p.Dim(fmt.Sprintf("%s:%d", u.File, u.Line)), u.Text)
+	})
+	more := lo.Ternary(len(n.Uses) > noteUsesShown, fmt.Sprintf("    %s\n", p.Dim(fmt.Sprintf("and %d more", len(n.Uses)-noteUsesShown))), "")
+	return fmt.Sprintf("  %s: %s\n", n.ID, strings.Join(said, " ")) + strings.Join(uses, "") + more
+}
+
+func renderReturned(p output.Printer, r returnedChange) string {
+	head := fmt.Sprintf("\n%s %s\n  %s\n", p.Bold(r.Name), p.Dim(fmt.Sprintf("in release %d", r.Release)), r.Asked)
+	kept := lo.Ternary(r.Swapped && len(r.Kept) > 0, fmt.Sprintf("  %s %s another change's too, so take %s's lines out of %s by hand.\n", sentence(r.Kept, 10), isVerb(len(r.Kept)), r.Name, them(len(r.Kept))), "")
+	moves := lo.Ternary(r.Moves != "", fmt.Sprintf("  %s %s\n", p.Dim("its data:"), r.Moves), "")
+	return head + returnedFate(r) + kept + moves
+}
+
+func returnedFate(r returnedChange) string {
 	switch {
 	case r.Swapped && len(r.Files) > 0:
-		fmt.Fprintf(w, "  The branch no longer carries it: %s %s as release %d has %s, and its record is gone.\n", sentence(r.Files, 10), isVerb(len(r.Files)), r.Release, them(len(r.Files)))
+		return fmt.Sprintf("  The branch no longer carries it: %s %s as release %d has %s, and its record is gone.\n", sentence(r.Files, 10), isVerb(len(r.Files)), r.Release, them(len(r.Files)))
 	case r.Swapped:
-		fmt.Fprintln(w, "  The branch no longer carries it: its record is gone.")
-	default:
-		fmt.Fprintf(w, "  It changed after it was suggested, so the branch still carries it: once release %d's version does what it is for, put its files as the release has them and delete %s.\n", r.Release, custom.RecordPath(r.Name))
+		return "  The branch no longer carries it: its record is gone.\n"
 	}
-	if r.Swapped && len(r.Kept) > 0 {
-		fmt.Fprintf(w, "  %s %s another change's too, so take %s's lines out of %s by hand.\n", sentence(r.Kept, 10), isVerb(len(r.Kept)), r.Name, them(len(r.Kept)))
-	}
-	if r.Moves != "" {
-		fmt.Fprintf(w, "  %s %s\n", p.Dim("its data:"), r.Moves)
-	}
+	return fmt.Sprintf("  It changed after it was suggested, so the branch still carries it: once release %d's version does what it is for, put its files as the release has them and delete %s.\n", r.Release, custom.RecordPath(r.Name))
 }
 
 func isVerb(n int) string {

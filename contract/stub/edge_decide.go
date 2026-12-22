@@ -7,16 +7,60 @@ import (
 	"strings"
 
 	werrors "github.com/whisk-run/contract/errors"
+	"github.com/whisk-run/contract/routes"
+	"github.com/whisk-run/contract/webpush"
 )
 
 const (
-	routeLogin   = "login"
-	routeLogout  = "logout"
-	routeReady   = "ready"
-	routeMedia   = "media"
-	routeService = "service"
-	routeApp     = "app"
+	routeLogin     = "login"
+	routeLogout    = "logout"
+	routeReady     = "ready"
+	routeMedia     = "media"
+	routeService   = "service"
+	routeApp       = "app"
+	routePush      = "push"
+	routeAmbiguous = "ambiguous"
 )
+
+func entryRoute(escaped, path string, service bool) string {
+	switch {
+	case routes.Ambiguous(escaped):
+		return routeAmbiguous
+	case pushPath(path):
+		return routePush
+	}
+	return edgeRoute(path, service)
+}
+
+func pushPath(path string) bool {
+	return slices.Contains([]string{webpush.PagePath, webpush.WorkerPath, webpush.KeyPath, webpush.InstallPath}, path)
+}
+
+func routeRefusal(route, path string) (int, werrors.Body) {
+	if route == routeAmbiguous {
+		return http.StatusBadRequest, pathAmbiguousBody()
+	}
+	return http.StatusUnauthorized, serviceRouteBody(path)
+}
+
+type refusal struct {
+	status       int
+	location     string
+	authenticate string
+	body         werrors.Body
+}
+
+func accessRefusal(action, method, path, host, requestURI, site string) *refusal {
+	switch action {
+	case actionLogin:
+		return &refusal{location: loginRedirect(requestURI)}
+	case actionDeny:
+		return &refusal{status: http.StatusUnauthorized, authenticate: wwwAuthenticate(host), body: signInRequiredBody(path)}
+	case actionCSRF:
+		return &refusal{status: http.StatusForbidden, body: csrfBody(method, path, site)}
+	}
+	return nil
+}
 
 func edgeRoute(path string, service bool) string {
 	switch {
@@ -95,11 +139,14 @@ func identityHeaders(id identity, org, session string) [][2]string {
 	if id.Audience != "team" {
 		return base
 	}
-	groups := [][2]string{}
-	if len(id.Groups) > 0 {
-		groups = [][2]string{{"X-Whisk-Groups", strings.Join(id.Groups, ",")}}
+	return slices.Concat(base, groupHeaders(id.Groups), [][2]string{{"X-Whisk-Roles", strings.Join(id.Roles, ",")}})
+}
+
+func groupHeaders(groups []string) [][2]string {
+	if len(groups) == 0 {
+		return [][2]string{}
 	}
-	return slices.Concat(base, groups, [][2]string{{"X-Whisk-Roles", strings.Join(id.Roles, ",")}})
+	return [][2]string{{"X-Whisk-Groups", strings.Join(groups, ",")}}
 }
 
 func identityOf(id *identity) identity {

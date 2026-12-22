@@ -2,8 +2,6 @@ package edgetune
 
 import (
 	"fmt"
-	"maps"
-	"sync/atomic"
 	"time"
 )
 
@@ -38,8 +36,6 @@ var Knobs = []Knob{
 	{Key: "edge.cert_lock_ttl", Label: "How long a certificate lock lasts without being renewed", Kind: Duration, Default: int64(time.Minute), Min: int64(15 * time.Second), Max: int64(10 * time.Minute)},
 }
 
-var stored atomic.Pointer[map[string]int64]
-
 func Apply(values map[string]int64) (refused []string) {
 	m := map[string]int64{}
 	for k, v := range values {
@@ -54,13 +50,6 @@ func Apply(values map[string]int64) (refused []string) {
 	return refused
 }
 
-func Values() map[string]int64 {
-	if p := stored.Load(); p != nil {
-		return maps.Clone(*p)
-	}
-	return map[string]int64{}
-}
-
 func ByKey(key string) (Knob, bool) {
 	for _, k := range Knobs {
 		if k.Key == key {
@@ -70,21 +59,17 @@ func ByKey(key string) (Knob, bool) {
 	return Knob{}, false
 }
 
-func (k Knob) Get() int64 {
-	if p := stored.Load(); p != nil {
-		if v, ok := (*p)[k.Key]; ok {
-			return v
-		}
+func (k Knob) in(values map[string]int64) int64 {
+	if v, ok := values[k.Key]; ok {
+		return v
 	}
 	return k.Default
 }
 
-func Of(key string) int64 {
+func named(key string) Knob {
 	k, ok := ByKey(key)
 	if !ok {
 		panic(fmt.Sprintf("edgetune: no knob %q", key))
 	}
-	return k.Get()
+	return k
 }
-
-func DurationOf(key string) time.Duration { return time.Duration(Of(key)) }

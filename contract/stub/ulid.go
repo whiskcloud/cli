@@ -1,51 +1,27 @@
 package stub
 
 import (
-	"crypto/rand"
-	"encoding/base64"
-	"time"
+	"encoding/binary"
+
+	"github.com/whisk-run/contract/over"
 )
 
 const crockford = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
 
-func newULID() string {
-	var b [16]byte
-	ms := uint64(time.Now().UnixMilli())
-	for i := 5; i >= 0; i-- {
-		b[i] = byte(ms)
-		ms >>= 8
-	}
-	if _, err := rand.Read(b[6:]); err != nil {
-		panic(err)
-	}
-	var out [26]byte
-	var acc uint64
-	bits := 0
-	pos := 25
-	for i := 15; i >= 0; i-- {
-		acc |= uint64(b[i]) << bits
-		bits += 8
-		for bits >= 5 && pos >= 0 {
-			out[pos] = crockford[acc&31]
-			acc >>= 5
-			bits -= 5
-			pos--
-		}
-	}
-	for pos >= 0 {
-		out[pos] = crockford[acc&31]
-		acc >>= 5
-		pos--
-	}
-	return string(out[:])
+const ulidLength = 26
+
+func ulidText(ms uint64, entropy []byte) string {
+	hi := ms<<16 | uint64(binary.BigEndian.Uint16(entropy))
+	lo := binary.BigEndian.Uint64(entropy[2:])
+	var places [ulidLength]struct{}
+	return string(over.MapAt(places[:], func(i int, _ struct{}) byte {
+		return crockford[bitsAt(hi, lo, 5*(ulidLength-1-i))&31]
+	}))
 }
 
-func randomToken(n int) string { return base64.RawURLEncoding.EncodeToString(randomBytes(n)) }
-
-func randomBytes(n int) []byte {
-	b := make([]byte, n)
-	if _, err := rand.Read(b); err != nil {
-		panic(err)
+func bitsAt(hi, lo uint64, offset int) uint64 {
+	if offset >= 64 {
+		return hi >> (offset - 64)
 	}
-	return b
+	return lo>>offset | hi<<(64-offset)
 }

@@ -1,20 +1,16 @@
 package whisk
 
 import (
-	"context"
 	"fmt"
 	"net/http"
-	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
-	"time"
 
 	"github.com/samber/lo"
+	"github.com/spf13/cobra"
 
 	"github.com/whisk-run/cli/internal/output"
 	"github.com/whisk-run/cli/internal/release"
-	"github.com/whisk-run/contract/run"
 )
 
 type updatePlan struct{ UpToDate, Available bool }
@@ -104,35 +100,6 @@ func releaseFetchError(url string, status int, readErr error) *output.Error {
 	return nil
 }
 
-func releasedAt() int64 {
-	var t int64
-	if _, err := fmt.Sscan(Released, &t); err != nil {
-		return 0
-	}
-	return t
-}
-
-func (s *session) releaseBase() string {
-	if v := s.env.Getenv("WHISK_RELEASE_URL"); v != "" {
-		return strings.TrimRight(v, "/")
-	}
-	return s.dashboard() + "/dl"
-}
-
-func (s *session) executable() (string, error) {
-	path := s.env.Executable
-	if path == "" {
-		var err error
-		if path, err = os.Executable(); err != nil {
-			return "", output.New("UPDATE_FAILED", "The running binary's path is unknown: "+err.Error(), "Reinstall with the install script from CLI.md §2.", nil)
-		}
-	}
-	if resolved, err := filepath.EvalSymlinks(path); err == nil {
-		path = resolved
-	}
-	return path, nil
-}
-
 func signatureState() string {
 	if ReleasePublicKey == "" {
 		return "signatures unverified: this build embeds no release key"
@@ -145,43 +112,6 @@ func signatureWords(signed bool) string {
 		return "signature verified"
 	}
 	return "signature unverified: this build embeds no release key"
-}
-
-func releaseAddress(raw string) bool { return webAddress(raw) }
-
-const releaseFetch = 5 * time.Minute
-
-const tryRun = 60 * time.Second
-
-func (s *session) install(exe string, data []byte, served string) error {
-	unwritable := func(err error) error {
-		return output.New("UPDATE_FAILED", "The new binary could not be put in place: "+err.Error(), "Check that "+filepath.Dir(exe)+" is writable, or reinstall with the install script from CLI.md §2.", map[string]any{"path": exe})
-	}
-	staged, err := stageExecutable(exe, data, runtime.GOOS)
-	if err != nil {
-		return unwritable(err)
-	}
-	s.printer.Progress("checking whisk %s runs on this computer", served)
-	if err := s.tryBinary(staged); err != nil {
-		_ = os.Remove(staged)
-		return refusedToRun(served, Version, runtime.GOOS, err)
-	}
-	if err := swapExecutable(exe, staged, runtime.GOOS); err != nil {
-		_ = os.Remove(staged)
-		return unwritable(err)
-	}
-	return nil
-}
-
-func (s *session) tryBinary(path string) error {
-	try := s.env.TryBinary
-	if try == nil {
-		try = func(ctx context.Context, path string, args ...string) ([]byte, error) {
-			return run.Command(ctx, tryRun, path, args...).CombinedOutput()
-		}
-	}
-	out, err := try(s.ctx, path, "version")
-	return triedOutput(s.program(), out, err)
 }
 
 func triedOutput(program string, out []byte, err error) error {
@@ -198,11 +128,19 @@ func triedOutput(program string, out []byte, err error) error {
 }
 
 func shortLine(s string) string {
-	s = strings.TrimSpace(firstLine(s))
-	if len(s) > 200 {
-		s = s[:200]
+	line := strings.TrimSpace(firstLine(s))
+	return line[:min(len(line), 200)]
+}
+
+func unwritableBinary(exe string, err error) error {
+	return output.New("UPDATE_FAILED", "The new binary could not be put in place: "+err.Error(), "Check that "+filepath.Dir(exe)+" is writable, or reinstall with the install script from CLI.md §2.", map[string]any{"path": exe})
+}
+
+func stagePattern(goos string) string {
+	if goos == "windows" {
+		return ".whisk-update-*.exe"
 	}
-	return s
+	return ".whisk-update-*"
 }
 
 func refusedToRun(served, current, goos string, err error) error {
@@ -215,51 +153,11 @@ func refusedToRun(served, current, goos string, err error) error {
 		"Nothing to undo. Report it with whisk feedback --kind bug --code UPDATE_FAILED, and run whisk update again once a new release is out.", details)
 }
 
-func stageExecutable(path string, data []byte, goos string) (string, error) {
-	dir := filepath.Dir(path)
-	pattern := ".whisk-update-*"
-	if goos == "windows" {
-		pattern += ".exe"
+func selfUpdateCommand(run func(*cobra.Command, []string) error) *cobra.Command {
+	return &cobra.Command{
+		Use:   "update [--check] [--force]",
+		Short: "Self-update from the platform, with checksum and signature verification",
+		Args:  cobra.NoArgs,
+		RunE:  run,
 	}
-	tmp, err := os.CreateTemp(dir, pattern)
-	if err != nil {
-		return "", err
-	}
-	tmpName := tmp.Name()
-	cleanup := func() { _ = os.Remove(tmpName) }
-	if _, err := tmp.Write(data); err != nil {
-		tmp.Close()
-		cleanup()
-		return "", err
-	}
-	if err := tmp.Sync(); err != nil {
-		tmp.Close()
-		cleanup()
-		return "", err
-	}
-	if err := tmp.Close(); err != nil {
-		cleanup()
-		return "", err
-	}
-	if err := os.Chmod(tmpName, 0o755); err != nil {
-		cleanup()
-		return "", err
-	}
-	return tmpName, nil
-}
-
-func swapExecutable(path, staged, goos string) error {
-	old := path + ".old"
-	_ = os.Remove(old)
-	if goos == "windows" {
-		if err := os.Rename(path, old); err != nil && !os.IsNotExist(err) {
-			return err
-		}
-		if err := os.Rename(staged, path); err != nil {
-			_ = os.Rename(old, path)
-			return err
-		}
-		return nil
-	}
-	return os.Rename(staged, path)
 }

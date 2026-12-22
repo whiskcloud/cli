@@ -2,188 +2,68 @@ package whisk
 
 import (
 	"fmt"
-	"io"
+	"slices"
 	"strings"
 	"time"
 
+	"github.com/samber/lo"
 	"github.com/spf13/cobra"
 
 	"github.com/whisk-run/cli/internal/api"
 	"github.com/whisk-run/cli/internal/output"
-	"github.com/whisk-run/contract/endpoints"
 )
 
-func (s *session) secretScope(scope string) (org, app string, err error) {
-	org, err = s.org()
-	if err != nil {
-		return "", "", err
-	}
-	switch scope {
-	case "org":
-		return org, "", nil
-	case "", "app":
-		app = s.appIfBound()
-		if app == "" && scope == "app" {
-			return "", "", output.New("INVALID_REQUEST", "No app for --scope app.", "Run from a bound directory or pass --app <slug>.", nil)
-		}
-		return org, app, nil
-	}
-	return "", "", output.New("INVALID_REQUEST", fmt.Sprintf("--scope %q is not a scope.", scope), "Pass --scope org or --scope app.", nil)
+func secretsCommand() *cobra.Command {
+	return &cobra.Command{Use: "secrets", Short: "Set secret values; list names, versions and reads, never values"}
 }
 
-func secretsCmd(s *session) *cobra.Command {
-	secrets := &cobra.Command{Use: "secrets", Short: "Set secret values; list names, versions and reads, never values"}
-	var scope string
-	secrets.PersistentFlags().StringVar(&scope, "scope", "", "org for org-scoped secrets, app for the bound app (default: app when bound, else org)")
-
-	list := &cobra.Command{
+func secretsListCommand(run func(*cobra.Command, []string) error) *cobra.Command {
+	return &cobra.Command{
 		Use:   "list",
 		Short: "List secrets: name, scope, whether set, version, consumers, last read",
 		Args:  cobra.NoArgs,
-		RunE: func(cmd *cobra.Command, args []string) error {
-			org, app, err := s.secretScope(scope)
-			if err != nil {
-				return err
-			}
-			client, _, err := s.client()
-			if err != nil {
-				return err
-			}
-			var all []api.Secret
-			if app == "" {
-				all, err = api.All(s.ctx, client, endpoints.ListOrgSecrets, org)
-			} else {
-				all, err = api.All(s.ctx, client, endpoints.ListAppSecrets, org, app)
-			}
-			if err != nil {
-				return wrap(err)
-			}
-			slugs, err := s.appSlugs(client, org, app == "" && heldByApps(all))
-			if err != nil {
-				return err
-			}
-			s.printer.Result(map[string]any{"org": org, "app": app, "secrets": all, "url": secretsURL(s.dashboard(), org, app)}, func(w io.Writer) {
-				s.secretsTable(w, all, org, app, slugs)
-			})
-			return nil
-		},
+		RunE:  run,
 	}
+}
 
-	declare := &cobra.Command{
+func secretsDeclareCommand(run func(*cobra.Command, []string) error) *cobra.Command {
+	return &cobra.Command{
 		Use:   "declare NAME",
 		Short: "Create the slot for a secret without a value; whisk secrets set gives it one",
 		Args:  cobra.ExactArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			org, app, err := s.secretScope(scope)
-			if err != nil {
-				return err
-			}
-			client, _, err := s.client()
-			if err != nil {
-				return err
-			}
-			req := api.DeclareSecret{Name: args[0], Scope: "org"}
-			if app != "" {
-				req.Scope, req.AppID = "app", app
-			}
-			sec, err := client.DeclareSecret(s.ctx, org, req)
-			if err != nil {
-				return wrap(err)
-			}
-			url := secretsURL(s.dashboard(), org, app)
-			s.printer.Result(map[string]any{"org": org, "app": app, "secret": sec, "url": url}, func(w io.Writer) {
-				state := "has no value yet; set it with whisk secrets set " + sec.Name + " or at " + url
-				if sec.Set {
-					state = "already has a value"
-				}
-				fmt.Fprintf(w, "Declared %s (%s scope); it %s\n", sec.Name, sec.Scope, state)
-			})
-			return nil
-		},
+		RunE:  run,
 	}
+}
 
-	set := secretsSetCmd(s, &scope)
-
-	link := &cobra.Command{
+func secretsLinkCommand(run func(*cobra.Command, []string) error) *cobra.Command {
+	return &cobra.Command{
 		Use:   "link NAME",
 		Short: "Print the dashboard URL where a person sets the value",
 		Args:  cobra.ExactArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			org, app, err := s.secretScope(scope)
-			if err != nil {
-				return err
-			}
-			url := keyURL(secretsURL(s.dashboard(), org, app), args[0])
-			s.printer.Result(map[string]any{"org": org, "app": app, "name": args[0], "url": url}, func(w io.Writer) {
-				fmt.Fprintf(w, "Set %s at %s\n", args[0], url)
-			})
-			return nil
-		},
+		RunE:  run,
 	}
+}
 
-	versions := &cobra.Command{
+func secretsVersionsCommand(run func(*cobra.Command, []string) error) *cobra.Command {
+	return &cobra.Command{
 		Use:   "versions NAME",
 		Short: "List the stored versions of a secret (lengths and authors, never values)",
 		Args:  cobra.ExactArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			org, app, err := s.secretScope(scope)
-			if err != nil {
-				return err
-			}
-			client, _, err := s.client()
-			if err != nil {
-				return err
-			}
-			all, err := client.SecretVersions(s.ctx, org, args[0], app)
-			if err != nil {
-				return wrap(err)
-			}
-			s.printer.Result(map[string]any{"org": org, "app": app, "name": args[0], "versions": all}, func(w io.Writer) {
-				if len(all) == 0 {
-					fmt.Fprintf(w, "%s has no value yet.\n", args[0])
-					return
-				}
-				rows := make([][]string, len(all))
-				for i, v := range all {
-					rows[i] = []string{fmt.Sprint(v.Version), fmt.Sprint(v.Length), orDash(v.CreatedBy), at(v.CreatedAt), v.Note}
-				}
-				s.printer.Table(w, []string{"VERSION", "LENGTH", "BY", "CREATED", "NOTE"}, rows)
-			})
-			return nil
-		},
+		RunE:  run,
 	}
+}
 
-	var to int
-	rollback := &cobra.Command{
+func secretsRollbackCommand(run func(*cobra.Command, []string) error) *cobra.Command {
+	return &cobra.Command{
 		Use:   "rollback NAME --to N",
 		Short: "Make an earlier version current; consumers restart",
 		Args:  cobra.ExactArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			if to <= 0 {
-				return output.New("INVALID_REQUEST", "--to names the version to make current.", "Run whisk secrets versions "+args[0]+" and pass --to <version>.", nil)
-			}
-			org, app, err := s.secretScope(scope)
-			if err != nil {
-				return err
-			}
-			client, _, err := s.client()
-			if err != nil {
-				return err
-			}
-			sec, err := client.RollbackSecret(s.ctx, org, args[0], to, app)
-			if err != nil {
-				return wrap(err)
-			}
-			s.printer.Result(map[string]any{"org": org, "app": app, "secret": sec}, func(w io.Writer) {
-				fmt.Fprintf(w, "%s is now version %d; apps that read it restart.\n", sec.Name, sec.Version)
-			})
-			return nil
-		},
+		RunE:  run,
 	}
-	rollback.Flags().IntVar(&to, "to", 0, "version to make current")
+}
 
-	var from string
-	share := &cobra.Command{
+func secretsShareCommand(run func(*cobra.Command, []string) error) *cobra.Command {
+	return &cobra.Command{
 		Use:   "share NAME --from <app>",
 		Short: "Make the value another app already has under NAME the business's",
 		Long: `Moves the value an app already has under NAME to the business. The app it came from keeps
@@ -191,92 +71,95 @@ reading it; any other app that names NAME reads it once it is on its list (whisk
 NAME), which the one approval of its production deploy adds. One key per service is simplest for
 a business, so share an existing key rather than asking for a new one. No value is sent or shown. An app with its own value keeps it.`,
 		Args: cobra.ExactArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			if from == "" {
-				return output.New("INVALID_REQUEST", "--from names the app that has the value.", "Run whisk secrets list --scope org to see which app has "+args[0]+", then pass --from <app>.", nil)
-			}
-			client, org, err := s.orgClient()
-			if err != nil {
-				return err
-			}
-			out, err := client.ShareSecret(s.ctx, org, args[0], from)
-			if err != nil {
-				return wrap(err)
-			}
-			s.printer.Result(map[string]any{"org": org, "from": from, "secret": out.Secret, "apps": out.Apps}, func(w io.Writer) {
-				fmt.Fprintf(w, "%s from %s is now the business's; %s keeps reading it.\n", out.Secret.Name, from, from)
-				if len(out.Apps) > 0 {
-					fmt.Fprintf(w, "Waiting for an owner or admin to add them to its apps: %s\n", strings.Join(out.Apps, ", "))
-				}
-			})
-			return nil
-		},
+		RunE: run,
 	}
-	share.Flags().StringVar(&from, "from", "", "the app that already has the value")
+}
 
-	del := &cobra.Command{
+func secretsDeleteCommand(run func(*cobra.Command, []string) error) *cobra.Command {
+	return &cobra.Command{
 		Use:   "delete NAME",
 		Short: "Delete a secret and every version of it",
 		Args:  cobra.ExactArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			org, app, err := s.secretScope(scope)
-			if err != nil {
-				return err
-			}
-			client, _, err := s.client()
-			if err != nil {
-				return err
-			}
-			if err := client.DeleteSecret(s.ctx, org, args[0], app); err != nil {
-				return wrap(err)
-			}
-			s.printer.Result(map[string]any{"org": org, "app": app, "name": args[0], "deleted": true}, func(w io.Writer) {
-				fmt.Fprintf(w, "Deleted %s.\n", args[0])
-			})
-			return nil
-		},
+		RunE:  run,
 	}
+}
 
-	var since string
-	reads := &cobra.Command{
+func secretsReadsCommand(run func(*cobra.Command, []string) error) *cobra.Command {
+	return &cobra.Command{
 		Use:   "reads NAME [--since 7d]",
 		Short: "When and by which container the value was delivered",
 		Args:  cobra.ExactArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			from, err := parseSince(since, time.Now())
-			if err != nil {
-				return sinceFlagError(since)
-			}
-			org, app, err := s.secretScope(scope)
-			if err != nil {
-				return err
-			}
-			client, _, err := s.client()
-			if err != nil {
-				return err
-			}
-			all, err := client.SecretReads(s.ctx, org, args[0], app, from)
-			if err != nil {
-				return wrap(err)
-			}
-			s.printer.Result(map[string]any{"org": org, "app": app, "name": args[0], "since": from.UTC(), "reads": all}, func(w io.Writer) {
-				if len(all) == 0 {
-					fmt.Fprintf(w, "%s was not read since %s.\n", args[0], at(from))
-					return
-				}
-				rows := make([][]string, len(all))
-				for i, r := range all {
-					rows[i] = []string{at(r.ReadAt), fmt.Sprint(r.Version), string(r.ReadByKind), r.ReadByID}
-				}
-				s.printer.Table(w, []string{"READ AT", "VERSION", "BY", "ID"}, rows)
-			})
-			return nil
-		},
+		RunE:  run,
 	}
-	reads.Flags().StringVar(&since, "since", "30d", "how far back: a duration (6h, 7d) or an RFC 3339 time")
+}
 
-	secrets.AddCommand(list, declare, set, link, versions, rollback, share, del, reads, secretAppsCmd(s))
-	return secrets
+func appScope(scope, org, app string) (string, string, error) {
+	if app == "" && scope == "app" {
+		return "", "", output.New("INVALID_REQUEST", "No app for --scope app.", "Run from a bound directory or pass --app <slug>.", nil)
+	}
+	return org, app, nil
+}
+
+func unknownScope(scope string) error {
+	return output.New("INVALID_REQUEST", fmt.Sprintf("--scope %q is not a scope.", scope), "Pass --scope org or --scope app.", nil)
+}
+
+func declaration(name, app string) api.DeclareSecret {
+	if app != "" {
+		return api.DeclareSecret{Name: name, Scope: "app", AppID: app}
+	}
+	return api.DeclareSecret{Name: name, Scope: "org"}
+}
+
+func declaredSentence(sec api.Secret, url string) string {
+	return fmt.Sprintf("Declared %s (%s scope); it %s", sec.Name, sec.Scope, valueState(sec, url))
+}
+
+func valueState(sec api.Secret, url string) string {
+	if sec.Set {
+		return "already has a value"
+	}
+	return "has no value yet; set it with whisk secrets set " + sec.Name + " or at " + url
+}
+
+func versionBlocks(name string, all []api.SecretVersion, loc *time.Location) []reportBlock {
+	if len(all) == 0 {
+		return []reportBlock{{Text: name + " has no value yet."}}
+	}
+	return []reportBlock{{Header: []string{"VERSION", "LENGTH", "BY", "CREATED", "NOTE"}, Rows: lo.Map(all, func(v api.SecretVersion, _ int) []string {
+		return []string{fmt.Sprint(v.Version), fmt.Sprint(v.Length), orDash(v.CreatedBy), atIn(loc, v.CreatedAt), v.Note}
+	})}}
+}
+
+func versionNamed(to int, name string) error {
+	if to <= 0 {
+		return output.New("INVALID_REQUEST", "--to names the version to make current.", "Run whisk secrets versions "+name+" and pass --to <version>.", nil)
+	}
+	return nil
+}
+
+func sourceNamed(from, name string) error {
+	if from == "" {
+		return output.New("INVALID_REQUEST", "--from names the app that has the value.", "Run whisk secrets list --scope org to see which app has "+name+", then pass --from <app>.", nil)
+	}
+	return nil
+}
+
+func sharedBlocks(name, from string, apps []string) []reportBlock {
+	shared := reportBlock{Text: fmt.Sprintf("%s from %s is now the business's; %s keeps reading it.", name, from, from)}
+	if len(apps) > 0 {
+		return []reportBlock{shared, {Text: "Waiting for an owner or admin to add them to its apps: " + strings.Join(apps, ", ")}}
+	}
+	return []reportBlock{shared}
+}
+
+func readBlocks(name string, since time.Time, all []api.SecretRead, loc *time.Location) []reportBlock {
+	if len(all) == 0 {
+		return []reportBlock{{Text: fmt.Sprintf("%s was not read since %s.", name, atIn(loc, since))}}
+	}
+	return []reportBlock{{Header: []string{"READ AT", "VERSION", "BY", "ID"}, Rows: lo.Map(all, func(r api.SecretRead, _ int) []string {
+		return []string{atIn(loc, r.ReadAt), fmt.Sprint(r.Version), string(r.ReadByKind), r.ReadByID}
+	})}}
 }
 
 func holderLabel(appID string, slugs map[string]string) string {
@@ -289,54 +172,35 @@ func holderLabel(appID string, slugs map[string]string) string {
 	return appID
 }
 
-func (s *session) appSlugs(client *api.Client, org string, want bool) (map[string]string, error) {
-	slugs := map[string]string{}
-	if !want {
-		return slugs, nil
-	}
-	apps, err := api.All(s.ctx, client, endpoints.ListApps, org)
-	if err != nil {
-		return nil, wrap(err)
-	}
-	for _, a := range apps {
-		slugs[a.ID] = a.Slug
-	}
-	return slugs, nil
-}
-
-func (s *session) secretsTable(w io.Writer, all []api.Secret, org, app string, slugs map[string]string) {
+func secretBlocks(all []api.Secret, app, page string, slugs map[string]string, loc *time.Location) []reportBlock {
 	if len(all) == 0 {
-		fmt.Fprintln(w, "No secrets declared. Declare one with whisk secrets declare NAME.")
-		return
+		return []reportBlock{{Text: "No secrets declared. Declare one with whisk secrets declare NAME."}}
 	}
 	business := app == ""
-	rows := make([][]string, len(all))
-	for i, sec := range all {
-		set := "unset"
-		if sec.Set {
-			set = "set"
-		}
-		rows[i] = []string{sec.Name, string(sec.Scope), set, fmt.Sprint(sec.Version), fmt.Sprint(len(sec.Consumers)), when(sec.LastReadAt)}
+	rows := lo.Map(all, func(sec api.Secret, _ int) []string {
+		row := []string{sec.Name, string(sec.Scope), lo.Ternary(sec.Set, "set", "unset"), fmt.Sprint(sec.Version), fmt.Sprint(len(sec.Consumers)), inZone(loc, sec.LastReadAt)}
 		if business {
-			rows[i] = append(rows[i], holderLabel(sec.AppID, slugs))
+			return slices.Concat(row, []string{holderLabel(sec.AppID, slugs)})
 		}
-	}
+		return row
+	})
 	head := []string{"NAME", "SCOPE", "VALUE", "VERSION", "CONSUMERS", "LAST READ"}
+	note := []reportBlock{{Text: "Values are set at " + page}}
 	if business {
-		head = append(head, "HELD BY")
+		return slices.Concat([]reportBlock{{Header: slices.Concat(head, []string{"HELD BY"}), Rows: rows}}, note,
+			[]reportBlock{{Text: "An app that needs one of these keys names it exactly as listed and uses the same value (whisk secrets share NAME --from <app>)."}})
 	}
-	s.printer.Table(w, head, rows)
-	fmt.Fprintf(w, "Values are set at %s\n", secretsURL(s.dashboard(), org, app))
-	if business {
-		fmt.Fprintln(w, "An app that needs one of these keys names it exactly as listed and uses the same value (whisk secrets share NAME --from <app>).")
-	}
+	return slices.Concat([]reportBlock{{Header: head, Rows: rows}}, note)
 }
 
 func heldByApps(all []api.Secret) bool {
-	for _, sec := range all {
-		if sec.AppID != "" {
-			return true
-		}
-	}
-	return false
+	return slices.ContainsFunc(all, func(sec api.Secret) bool { return sec.AppID != "" })
+}
+
+func orgListing(app string) bool {
+	return app == ""
+}
+
+func needsHolders(app string, all []api.Secret) bool {
+	return orgListing(app) && heldByApps(all)
 }

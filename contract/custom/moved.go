@@ -10,6 +10,8 @@ import (
 	"unicode/utf8"
 
 	"gopkg.in/yaml.v3"
+
+	"github.com/whisk-run/contract/over"
 )
 
 const MovedDir = "moved"
@@ -38,55 +40,46 @@ func MovedID(p string) (string, bool) {
 
 func InMoved(p string) bool { return strings.HasPrefix(p, MovedDir+"/") }
 
-func ParseMoved(id string, src []byte) (Moved, []Problem) {
-	m := Moved{ID: id}
-	switch {
-	case len(src) > RecordMax:
-		return m, []Problem{{Message: fmt.Sprintf("is over %d KiB, and a note says what moved in a few lines", RecordMax>>10)}}
-	case !utf8.Valid(src) || slices.Contains(src, 0):
-		return m, []Problem{{Message: "is not UTF-8 text"}}
-	}
-	var doc yaml.Node
-	if err := yaml.Unmarshal(src, &doc); err != nil {
-		line, text := yamlError(err)
-		return m, []Problem{{Line: line, Message: "does not parse as YAML: " + text}}
-	}
-	if len(doc.Content) == 0 {
-		return m, []Problem{{Message: "is empty: name each name that moved in moved, with where it went, and say what code that used it does instead in fix"}}
-	}
-	root := doc.Content[0]
-	if root.Kind != yaml.MappingNode {
-		return m, []Problem{{Line: root.Line, Message: "is not a mapping of moved, values and fix"}}
-	}
-	var out []Problem
-	seen := map[string]bool{}
-	for i := 0; i+1 < len(root.Content); i += 2 {
-		k, v := root.Content[i], root.Content[i+1]
-		if seen[k.Value] {
-			out = append(out, Problem{k.Line, k.Value + " is there twice"})
-			continue
+type noteField struct {
+	key, text string
+	moves     []Move
+	problems  []Problem
+}
+
+func movedFrom(id string, pairs []yamlPair) (Moved, []Problem) {
+	first := firstKeys(pairs)
+	fields := over.MapAt(pairs, func(i int, p yamlPair) noteField {
+		if first[p.key.Value] != i {
+			return noteField{key: p.key.Value, problems: []Problem{{p.key.Line, p.key.Value + " is there twice"}}}
 		}
-		seen[k.Value] = true
-		var ps []Problem
-		switch k.Value {
-		case "moved":
-			m.Moves, ps = moves(k, v)
-		case "values":
-			m.Values, ps = noteText("values", k, v)
-		case "fix":
-			m.Fix, ps = noteText("fix", k, v)
-		default:
-			ps = []Problem{{k.Line, fmt.Sprintf("has %s, which a note does not take: it takes moved, values and fix", k.Value)}}
-		}
-		out = append(out, ps...)
+		return noteFieldFrom(p.key, p.value)
+	})
+	named := over.Table(slices.Sorted(maps.Values(first)), func(i int) (string, noteField) { return fields[i].key, fields[i] })
+	m := Moved{ID: id, Moves: named["moved"].moves, Values: named["values"].text, Fix: named["fix"].text}
+	return m, slices.Concat(
+		over.Flat(fields, func(f noteField) []Problem { return f.problems }),
+		unsaid(first, "moved", "names nothing in moved: name each name that moved, with from and, unless it went away, to"),
+		unsaid(first, "fix", "says nothing in fix: say what code that used what moved does instead"),
+	)
+}
+
+func unsaid(said map[string]int, key, why string) []Problem {
+	if _, ok := said[key]; ok {
+		return nil
 	}
-	if !seen["moved"] {
-		out = append(out, Problem{Message: "names nothing in moved: name each name that moved, with from and, unless it went away, to"})
+	return []Problem{{Message: why}}
+}
+
+func noteFieldFrom(k, v *yaml.Node) noteField {
+	switch k.Value {
+	case "moved":
+		list, ps := moves(k, v)
+		return noteField{key: k.Value, moves: list, problems: ps}
+	case "values", "fix":
+		text, ps := noteText(k.Value, k, v)
+		return noteField{key: k.Value, text: text, problems: ps}
 	}
-	if !seen["fix"] {
-		out = append(out, Problem{Message: "says nothing in fix: say what code that used what moved does instead"})
-	}
-	return m, out
+	return noteField{key: k.Value, problems: []Problem{{k.Line, fmt.Sprintf("has %s, which a note does not take: it takes moved, values and fix", k.Value)}}}
 }
 
 func noteText(key string, k, v *yaml.Node) (string, []Problem) {
@@ -110,47 +103,52 @@ func moves(k, v *yaml.Node) ([]Move, []Problem) {
 	if len(v.Content) > ListMax {
 		return nil, []Problem{{k.Line, fmt.Sprintf("moved names over %d names: write a note for each change of the migrations", ListMax)}}
 	}
-	var out []Move
-	var ps []Problem
-	for _, item := range v.Content {
-		if item.Kind != yaml.MappingNode {
-			ps = append(ps, Problem{item.Line, "moved has an entry that is not a mapping of from and to"})
-			continue
-		}
-		var mv Move
-		keys := map[string]bool{}
-		bad := false
-		for i := 0; i+1 < len(item.Content); i += 2 {
-			ek, ev := item.Content[i], item.Content[i+1]
-			if ek.Value != "from" && ek.Value != "to" {
-				ps, bad = append(ps, Problem{ek.Line, fmt.Sprintf("moved has %s, which an entry does not take: it takes from and to", ek.Value)}), true
-				continue
-			}
-			if keys[ek.Value] {
-				ps, bad = append(ps, Problem{ek.Line, "moved has an entry with " + ek.Value + " twice"}), true
-				continue
-			}
-			keys[ek.Value] = true
-			name := strings.TrimSpace(ev.Value)
-			if why := movedNameProblem(name, ev); why != "" {
-				ps, bad = append(ps, Problem{ev.Line, fmt.Sprintf("moved has a %s that %s", ek.Value, why)}), true
-				continue
-			}
-			if ek.Value == "from" {
-				mv.From = name
-			} else {
-				mv.To = name
-			}
-		}
-		if !keys["from"] {
-			ps = append(ps, Problem{item.Line, "moved has an entry with no from: name what moved"})
-			continue
-		}
-		if !bad {
-			out = append(out, mv)
-		}
+	entries := over.Map(v.Content, moveFrom)
+	out := over.Flat(entries, func(e moveEntry) []Move { return e.moves })
+	return out, over.Flat(entries, func(e moveEntry) []Problem { return e.problems })
+}
+
+type moveEntry struct {
+	moves    []Move
+	problems []Problem
+}
+
+type moveWord struct {
+	key, name string
+	problems  []Problem
+}
+
+func moveFrom(item *yaml.Node) moveEntry {
+	if item.Kind != yaml.MappingNode {
+		return moveEntry{problems: []Problem{{item.Line, "moved has an entry that is not a mapping of from and to"}}}
 	}
-	return out, ps
+	pairs := yamlPairs(item)
+	first := firstKeys(pairs)
+	words := over.MapAt(pairs, func(i int, p yamlPair) moveWord { return moveWordFrom(p, first[p.key.Value] != i) })
+	problems := over.Flat(words, func(w moveWord) []Problem { return w.problems })
+	if _, ok := first["from"]; !ok {
+		return moveEntry{problems: slices.Concat(problems, []Problem{{item.Line, "moved has an entry with no from: name what moved"}})}
+	}
+	if len(problems) > 0 {
+		return moveEntry{problems: problems}
+	}
+	named := over.Table(words, func(w moveWord) (string, string) { return w.key, w.name })
+	return moveEntry{moves: []Move{{From: named["from"], To: named["to"]}}}
+}
+
+func moveWordFrom(p yamlPair, again bool) moveWord {
+	ek, ev := p.key, p.value
+	if ek.Value != "from" && ek.Value != "to" {
+		return moveWord{problems: []Problem{{ek.Line, fmt.Sprintf("moved has %s, which an entry does not take: it takes from and to", ek.Value)}}}
+	}
+	if again {
+		return moveWord{problems: []Problem{{ek.Line, "moved has an entry with " + ek.Value + " twice"}}}
+	}
+	name := strings.TrimSpace(ev.Value)
+	if why := movedNameProblem(name, ev); why != "" {
+		return moveWord{problems: []Problem{{ev.Line, fmt.Sprintf("moved has a %s that %s", ek.Value, why)}}}
+	}
+	return moveWord{key: ek.Value, name: name}
 }
 
 func movedNameProblem(name string, v *yaml.Node) string {
@@ -168,27 +166,34 @@ func movedNameProblem(name string, v *yaml.Node) string {
 func SameName(a, b string) bool { return normalName(a) == normalName(b) }
 
 func normalName(n string) string {
-	n, _, _ = strings.Cut(strings.TrimSpace(n), "(")
-	parts := strings.Split(n, ".")
-	for i, p := range parts {
-		if unq, ok := strings.CutPrefix(p, `"`); ok {
-			parts[i] = strings.ReplaceAll(strings.TrimSuffix(unq, `"`), `""`, `"`)
-			continue
-		}
-		parts[i] = strings.ToLower(p)
-	}
+	bare, _, _ := strings.Cut(strings.TrimSpace(n), "(")
+	parts := over.Map(strings.Split(bare, "."), normalPart)
 	if len(parts) > 1 && parts[0] == "public" {
-		parts = parts[1:]
+		return strings.Join(parts[1:], ".")
 	}
 	return strings.Join(parts, ".")
 }
 
+func normalPart(p string) string {
+	if unq, ok := strings.CutPrefix(p, `"`); ok {
+		return strings.ReplaceAll(strings.TrimSuffix(unq, `"`), `""`, `"`)
+	}
+	return strings.ToLower(p)
+}
+
 func Unexplained(moves []SQLMove, notes []Moved) []SQLMove {
-	return slices.DeleteFunc(slices.Clone(moves), func(m SQLMove) bool {
-		return slices.ContainsFunc(notes, func(n Moved) bool {
+	if moves == nil {
+		return nil
+	}
+	left := over.Keep(moves, func(m SQLMove) bool {
+		return !slices.ContainsFunc(notes, func(n Moved) bool {
 			return slices.ContainsFunc(n.Moves, func(mv Move) bool { return normalName(mv.From) == m.Name })
 		})
 	})
+	if left == nil {
+		return []SQLMove{}
+	}
+	return left
 }
 
 type Use struct {
@@ -205,35 +210,39 @@ type Line struct {
 const useTextMax = 200
 
 func NoteUses(n Moved, lines map[string][]Line) []Use {
-	words := make([]*regexp.Regexp, 0, len(n.Moves))
-	var paths []string
-	for _, mv := range n.Moves {
-		if strings.Contains(mv.From, "/") {
-			paths = append(paths, mv.From, strings.TrimSuffix(mv.From, path.Ext(mv.From)))
-			continue
-		}
-		parts := strings.Split(normalName(mv.From), ".")
-		words = append(words, regexp.MustCompile(`(?i)(^|[^A-Za-z0-9_$])`+regexp.QuoteMeta(parts[len(parts)-1])+`($|[^A-Za-z0-9_$])`))
+	words := over.Flat(n.Moves, moveWords)
+	paths := over.Flat(n.Moves, movePaths)
+	used := func(l Line) bool {
+		return slices.ContainsFunc(words, func(w *regexp.Regexp) bool { return w.MatchString(l.Text) }) ||
+			slices.ContainsFunc(paths, func(f string) bool { return strings.Contains(l.Text, f) })
 	}
-	var out []Use
-	for _, p := range slices.Sorted(maps.Keys(lines)) {
-		for _, l := range lines[p] {
-			if slices.ContainsFunc(words, func(w *regexp.Regexp) bool { return w.MatchString(l.Text) }) ||
-				slices.ContainsFunc(paths, func(f string) bool { return strings.Contains(l.Text, f) }) {
-				out = append(out, Use{File: p, Line: l.Number, Text: clip(strings.TrimSpace(l.Text), useTextMax)})
+	return over.Flat(slices.Sorted(maps.Keys(lines)), func(p string) []Use {
+		return over.Flat(lines[p], func(l Line) []Use {
+			if !used(l) {
+				return nil
 			}
-		}
+			return []Use{{File: p, Line: l.Number, Text: clip(strings.TrimSpace(l.Text), useTextMax)}}
+		})
+	})
+}
+
+func movePaths(mv Move) []string {
+	if !strings.Contains(mv.From, "/") {
+		return nil
 	}
-	return out
+	return []string{mv.From, strings.TrimSuffix(mv.From, path.Ext(mv.From))}
+}
+
+func moveWords(mv Move) []*regexp.Regexp {
+	if strings.Contains(mv.From, "/") {
+		return nil
+	}
+	parts := strings.Split(normalName(mv.From), ".")
+	return []*regexp.Regexp{regexp.MustCompile(`(?i)(^|[^A-Za-z0-9_$])` + regexp.QuoteMeta(parts[len(parts)-1]) + `($|[^A-Za-z0-9_$])`)}
 }
 
 func FileLines(text []byte) []Line {
-	split := strings.Split(strings.TrimSuffix(string(text), "\n"), "\n")
-	out := make([]Line, 0, len(split))
-	for i, l := range split {
-		out = append(out, Line{i + 1, l})
-	}
-	return out
+	return over.MapAt(strings.Split(strings.TrimSuffix(string(text), "\n"), "\n"), func(i int, l string) Line { return Line{i + 1, l} })
 }
 
 func clip(s string, n int) string {

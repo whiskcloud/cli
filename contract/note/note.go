@@ -7,6 +7,8 @@ import (
 	"strings"
 	"unicode"
 	"unicode/utf8"
+
+	"github.com/whisk-run/contract/over"
 )
 
 const (
@@ -68,30 +70,26 @@ func countProblems(n int) []string {
 }
 
 func lineProblems(changes []string) []string {
-	out := []string{}
-	for i, c := range changes {
-		n := utf8.RuneCountInString(strings.TrimSpace(c))
-		switch {
-		case n == 0:
-			out = append(out, fmt.Sprintf("Line %d under the title is empty.", i+1))
-		case strings.ContainsAny(c, "\r\n"):
-			out = append(out, fmt.Sprintf("Line %d under the title is more than one line.", i+1))
-		case n > MaxChange:
-			out = append(out, fmt.Sprintf("Line %d under the title is %d characters, and a line is at most %d.", i+1, n, MaxChange))
-		}
+	return slices.Concat(over.MapAt(changes, lineProblem)...)
+}
+
+func lineProblem(i int, c string) []string {
+	n := utf8.RuneCountInString(strings.TrimSpace(c))
+	switch {
+	case n == 0:
+		return []string{fmt.Sprintf("Line %d under the title is empty.", i+1)}
+	case strings.ContainsAny(c, "\r\n"):
+		return []string{fmt.Sprintf("Line %d under the title is more than one line.", i+1)}
+	case n > MaxChange:
+		return []string{fmt.Sprintf("Line %d under the title is %d characters, and a line is at most %d.", i+1, n, MaxChange)}
 	}
-	return out
+	return nil
 }
 
 func Fit(n Note) Note {
 	title, moved := fitTitle(oneLine(n.Title))
-	changes := slices.Concat(moved, n.Changes)
-	fitted := make([]string, 0, len(changes))
-	for _, c := range changes {
-		if line := clip(oneLine(c), MaxChange); line != "" {
-			fitted = append(fitted, line)
-		}
-	}
+	clipped := over.Map(slices.Concat(moved, n.Changes), func(c string) string { return clip(oneLine(c), MaxChange) })
+	fitted := append([]string{}, over.Keep(clipped, filled)...)
 	return Note{Title: title, Changes: fitted[:min(len(fitted), MaxChanges)]}
 }
 
@@ -103,11 +101,7 @@ func Message(n Note) string {
 	if len(n.Changes) == 0 {
 		return n.Title
 	}
-	lines := make([]string, len(n.Changes))
-	for i, c := range n.Changes {
-		lines[i] = "- " + c
-	}
-	return n.Title + "\n\n" + strings.Join(lines, "\n")
+	return n.Title + "\n\n- " + strings.Join(n.Changes, "\n- ")
 }
 
 func Advice(message, called string) string {
@@ -149,11 +143,14 @@ func clip(s string, limit int) string {
 	if len(r) <= limit {
 		return s
 	}
-	cut := string(r[:limit-1])
+	return strings.TrimRight(wholeWords(string(r[:limit-1])), " ,;:-–") + "…"
+}
+
+func wholeWords(cut string) string {
 	if i := strings.LastIndexByte(cut, ' '); i > len(cut)/2 {
-		cut = cut[:i]
+		return cut[:i]
 	}
-	return strings.TrimRight(cut, " ,;:-–") + "…"
+	return cut
 }
 
 func filled(line string) bool {
@@ -161,8 +158,8 @@ func filled(line string) bool {
 }
 
 func lastFilled(lines []string) int {
-	for i := len(lines) - 1; i >= 0; i-- {
-		if filled(lines[i]) {
+	for i, l := range slices.Backward(lines) {
+		if filled(l) {
 			return i
 		}
 	}
@@ -170,8 +167,8 @@ func lastFilled(lines []string) int {
 }
 
 func lastBlankBefore(lines []string, end int) int {
-	for i := end - 1; i >= 0; i-- {
-		if !filled(lines[i]) {
+	for i, l := range slices.Backward(lines[:end]) {
+		if !filled(l) {
 			return i
 		}
 	}
@@ -192,40 +189,35 @@ func trailer(line string) bool {
 }
 
 func changeLines(body []string) []string {
-	out := []string{}
-	for _, item := range items(body) {
-		for _, s := range sentencesOf(item) {
-			if line := oneLine(s); line != "" {
-				out = append(out, line)
-			}
-		}
-	}
-	return out
+	return append([]string{}, over.Keep(over.Map(over.Flat(items(body), sentencesOf), oneLine), filled)...)
+}
+
+type itemsRead struct {
+	done []string
+	open string
 }
 
 func items(body []string) []string {
-	done, open := []string{}, ""
-	for _, raw := range body {
-		line := oneLine(raw)
-		marked := isMarked(line)
-		text := unmarked(line)
-		switch {
-		case text == "":
-			done, open = closeItem(done, open), ""
-		case open != "" && !marked && continues(open, text):
-			open += " " + text
-		default:
-			done, open = closeItem(done, open), text
-		}
-	}
-	return closeItem(done, open)
+	return over.Fold(body, itemsRead{}, readItem).close().done
 }
 
-func closeItem(done []string, open string) []string {
-	if open == "" {
-		return done
+func readItem(r itemsRead, raw string) itemsRead {
+	line := oneLine(raw)
+	text := unmarked(line)
+	switch {
+	case text == "":
+		return r.close()
+	case r.open != "" && !isMarked(line) && continues(r.open, text):
+		return itemsRead{done: r.done, open: r.open + " " + text}
 	}
-	return slices.Concat(done, []string{open})
+	return itemsRead{done: r.close().done, open: text}
+}
+
+func (r itemsRead) close() itemsRead {
+	if r.open == "" {
+		return r
+	}
+	return itemsRead{done: slices.Concat(r.done, []string{r.open})}
 }
 
 func continues(before, next string) bool {

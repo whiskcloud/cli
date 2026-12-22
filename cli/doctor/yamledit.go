@@ -6,44 +6,53 @@ import (
 	"strings"
 
 	"gopkg.in/yaml.v3"
+
+	"github.com/whisk-run/contract/over"
 )
 
 func yamlLine(root *yaml.Node, pointer string) int {
 	if root == nil {
 		return 0
 	}
-	node := root
-	if node.Kind == yaml.DocumentNode && len(node.Content) > 0 {
-		node = node.Content[0]
+	segments := strings.Split(strings.TrimPrefix(pointer, "/"), "/")
+	return over.Fold(segments, yamlPlace{node: documentBody(root)}, yamlStep).node.Line
+}
+
+type yamlPlace struct {
+	node *yaml.Node
+	lost bool
+}
+
+func yamlStep(at yamlPlace, seg string) yamlPlace {
+	if at.lost || seg == "" {
+		return at
 	}
-	for _, seg := range strings.Split(strings.TrimPrefix(pointer, "/"), "/") {
-		if seg == "" {
-			continue
-		}
-		switch node.Kind {
-		case yaml.MappingNode:
-			next := mappingValue(node, seg)
-			if next == nil {
-				return node.Line
-			}
-			node = next
-		case yaml.SequenceNode:
-			i, err := strconv.Atoi(seg)
-			if err != nil || i < 0 || i >= len(node.Content) {
-				return node.Line
-			}
-			node = node.Content[i]
-		default:
-			return node.Line
-		}
+	next := childNode(at.node, seg)
+	if next == nil {
+		return yamlPlace{node: at.node, lost: true}
 	}
-	return node.Line
+	return yamlPlace{node: next}
+}
+
+func childNode(node *yaml.Node, seg string) *yaml.Node {
+	switch node.Kind {
+	case yaml.MappingNode:
+		return mappingValue(node, seg)
+	case yaml.SequenceNode:
+		i, err := strconv.Atoi(seg)
+		if err != nil || i < 0 || i >= len(node.Content) {
+			return nil
+		}
+		return node.Content[i]
+	default:
+		return nil
+	}
 }
 
 func mappingValue(m *yaml.Node, key string) *yaml.Node {
-	for i := 0; i+1 < len(m.Content); i += 2 {
-		if m.Content[i].Value == key {
-			return m.Content[i+1]
+	for i := range len(m.Content) / 2 {
+		if m.Content[2*i].Value == key {
+			return m.Content[2*i+1]
 		}
 	}
 	return nil

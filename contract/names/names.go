@@ -38,14 +38,7 @@ func Hostname(h string) bool {
 }
 
 func RecordName(name string) bool {
-	if name == "" || len(name) > MaxHostname {
-		return false
-	}
-	labels := strings.Split(name, ".")
-	if labels[0] == "*" {
-		labels = labels[1:]
-	}
-	return len(labels) > 0 && every(labels, RecordLabel)
+	return name != "" && len(name) <= MaxHostname && every(strings.Split(strings.TrimPrefix(name, "*."), "."), RecordLabel)
 }
 
 func every(ls []string, ok func(string) bool) bool {

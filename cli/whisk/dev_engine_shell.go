@@ -55,15 +55,19 @@ func (s *session) downloadedEngine(client *api.Client, k devEngineKind, dir, pat
 	got, err := client.DownloadEngineAt(ctx, k.route, runtime.GOOS, runtime.GOARCH, have)
 	after := engineAfter(have, err, got.Current)
 	switch after {
-	case engineOffline:
-		s.printer.Progress("the platform could not be reached; running the %s kept from before", k.what)
-		return path, nil
 	case engineFailed:
 		return "", wrap(err)
-	case engineUseKept:
+	case engineOffline, engineUseKept:
+		for _, note := range keptNotes(after, k.what) {
+			s.printer.Progress("%s", note)
+		}
 		return path, nil
 	case engineFetch, engineNeedAuth, engineInstall:
 	}
+	return s.installEngine(k, dir, path, got)
+}
+
+func (s *session) installEngine(k devEngineKind, dir, path string, got api.Engine) (string, error) {
 	defer got.Body.Close()
 	s.printer.Progress("downloading Whisk's %s for %s/%s", k.what, runtime.GOOS, runtime.GOARCH)
 	if err := keepEngine(dir, path, got, k.what); err != nil {

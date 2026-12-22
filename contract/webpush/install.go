@@ -1,7 +1,9 @@
 package webpush
 
 import (
+	"cmp"
 	"encoding/json"
+	"maps"
 	"strings"
 
 	"github.com/whisk-run/contract/signinlook"
@@ -18,25 +20,23 @@ type Install struct {
 }
 
 func Manifest(in Install) []byte {
-	name := strings.TrimSpace(in.Name)
-	if name == "" {
-		name = "App"
-	}
-	short := name
-	if r := []rune(short); len(r) > 12 {
-		short = strings.TrimSpace(string(r[:12]))
-	}
-	theme := colourOr(in.Colour, signinlook.DefaultColour)
-	background := colourOr(in.Background, signinlook.DefaultBackground)
-	m := map[string]any{
-		"name": name, "short_name": short, "start_url": "/", "scope": "/", "display": "standalone",
-		"theme_color": theme, "background_color": background,
-	}
-	if in.Icon != "" {
-		m["icons"] = []map[string]string{{"src": in.Icon, "sizes": "any", "type": in.IconType, "purpose": "any"}}
-	}
-	b, _ := json.Marshal(m)
+	name := cmp.Or(strings.TrimSpace(in.Name), "App")
+	b, _ := json.Marshal(maps.Collect(func(yield func(string, any) bool) {
+		_ = yield("name", name) && yield("short_name", shortName(name)) &&
+			yield("start_url", "/") && yield("scope", "/") && yield("display", "standalone") &&
+			yield("theme_color", colourOr(in.Colour, signinlook.DefaultColour)) &&
+			yield("background_color", colourOr(in.Background, signinlook.DefaultBackground)) &&
+			in.Icon != "" && yield("icons", []map[string]string{{"src": in.Icon, "sizes": "any", "type": in.IconType, "purpose": "any"}})
+	}))
 	return b
+}
+
+func shortName(name string) string {
+	r := []rune(name)
+	if len(r) <= 12 {
+		return name
+	}
+	return strings.TrimSpace(string(r[:12]))
 }
 
 func colourOr(v, or string) string {

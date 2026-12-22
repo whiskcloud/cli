@@ -36,7 +36,7 @@ func TestFormatLine(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			if got := formatLine(c.line, c.asJSON); got != c.want {
+			if got := formatLine(time.Local, c.line, c.asJSON); got != c.want {
 				t.Errorf("got  %q\nwant %q", got, c.want)
 			}
 		})

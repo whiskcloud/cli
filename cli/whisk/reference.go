@@ -1,11 +1,10 @@
 package whisk
 
 import (
-	"sort"
+	"slices"
 	"strings"
 
-	"github.com/spf13/cobra"
-	"github.com/spf13/pflag"
+	"github.com/samber/lo"
 )
 
 type RefGroup struct {
@@ -27,44 +26,30 @@ type RefFlag struct {
 
 var refLeftOut = map[string]bool{"operator": true, "completion": true, "help": true}
 
-func Reference(root *cobra.Command) []RefGroup {
-	var groups []RefGroup
-	for _, top := range root.Commands() {
-		if top.Hidden || refLeftOut[top.Name()] {
-			continue
-		}
-		groups = append(groups, RefGroup{Name: top.Name(), Short: top.Short, Commands: refCommands(top)})
-	}
-	sort.Slice(groups, func(i, j int) bool { return groups[i].Name < groups[j].Name })
-	return groups
+type refFlagFact struct {
+	name, kind, usage string
+	hidden            bool
 }
 
-func refCommands(cmd *cobra.Command) []RefCommand {
-	var out []RefCommand
-	if cmd.Runnable() {
-		out = append(out, RefCommand{Usage: strings.TrimSuffix(cmd.UseLine(), " [flags]"), Short: cmd.Short, Flags: refFlags(cmd)})
-	}
-	subs := cmd.Commands()
-	sort.Slice(subs, func(i, j int) bool { return subs[i].Name() < subs[j].Name() })
-	for _, sub := range subs {
-		if !sub.Hidden && sub.Name() != "help" {
-			out = append(out, refCommands(sub)...)
-		}
-	}
-	return out
-}
-
-func refFlags(cmd *cobra.Command) []RefFlag {
-	var out []RefFlag
-	cmd.LocalNonPersistentFlags().VisitAll(func(f *pflag.Flag) {
-		if f.Hidden || f.Name == "help" {
-			return
-		}
-		name := "--" + f.Name
-		if t := f.Value.Type(); t != "bool" {
-			name += " " + t
-		}
-		out = append(out, RefFlag{Name: name, Usage: f.Usage})
+func refFlagsOf(facts []refFlagFact) []RefFlag {
+	flags := lo.FilterMap(facts, func(f refFlagFact, _ int) (RefFlag, bool) {
+		typed := lo.Ternary(f.kind != "bool", " "+f.kind, "")
+		return RefFlag{Name: "--" + f.name + typed, Usage: f.usage}, !f.hidden && f.name != "help"
 	})
-	return out
+	return lo.Ternary(len(flags) == 0, nil, flags)
+}
+
+func sortedGroups(groups []RefGroup) []RefGroup {
+	if len(groups) == 0 {
+		return nil
+	}
+	return slices.SortedFunc(slices.Values(groups), func(a, b RefGroup) int { return strings.Compare(a.Name, b.Name) })
+}
+
+func listedUnder(name string, hidden bool) bool {
+	return !hidden && name != "help"
+}
+
+func referenced(name string, hidden bool) bool {
+	return !hidden && !refLeftOut[name]
 }

@@ -2,11 +2,14 @@ package stub
 
 import (
 	"encoding/json"
+	"maps"
 	"net/http"
 	"net/http/httputil"
+	"slices"
 	"strconv"
 	"strings"
 
+	"github.com/whisk-run/contract/over"
 	"github.com/whisk-run/contract/webhook"
 )
 
@@ -20,17 +23,6 @@ func newInternal(s *stub) *internal {
 }
 
 const stubDeliveryMarker = "Whisk-Stub-Delivery"
-
-func stripIdentityHeaders(h http.Header, ownDelivery bool) {
-	h.Del(stubDeliveryMarker)
-	for name := range h {
-		lower := strings.ToLower(name)
-		delivery := strings.HasPrefix(lower, "x-whisk-webhook-") || lower == strings.ToLower(webhook.DeliverySignatureHeader)
-		if strings.HasPrefix(lower, "x-whisk-") && !(ownDelivery && delivery) {
-			h.Del(name)
-		}
-	}
-}
 
 const (
 	callerPlatform = "platform"
@@ -73,4 +65,12 @@ func jobHeaderPairs(body []byte) [][2]string {
 		return [][2]string{}
 	}
 	return [][2]string{{"X-Whisk-Job-Id", payload.Ctx.RunID}, {"X-Whisk-Job-Attempt", strconv.Itoa(payload.Ctx.Attempt)}}
+}
+
+func foreignIdentity(h http.Header, ownDelivery bool) []string {
+	return over.Keep(slices.Sorted(maps.Keys(h)), func(name string) bool {
+		lower := strings.ToLower(name)
+		delivery := strings.HasPrefix(lower, "x-whisk-webhook-") || lower == strings.ToLower(webhook.DeliverySignatureHeader)
+		return strings.HasPrefix(lower, "x-whisk-") && !(ownDelivery && delivery)
+	})
 }

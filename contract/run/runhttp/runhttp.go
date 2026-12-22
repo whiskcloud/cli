@@ -1,11 +1,8 @@
 package runhttp
 
 import (
-	"context"
-	"errors"
 	"net"
 	"net/http"
-	"syscall"
 	"time"
 
 	"github.com/whisk-run/contract/retry"
@@ -43,30 +40,11 @@ func ClientWith(timeout time.Duration, rt http.RoundTripper) *http.Client {
 	return &http.Client{Timeout: timeout, Transport: rt}
 }
 
-func StreamClient(firstByte time.Duration) *http.Client {
-	t := base()
-	t.ResponseHeaderTimeout = firstByte
-	return &http.Client{Transport: t}
-}
-
-func StreamClientWith(firstByte time.Duration, t *http.Transport) *http.Client {
-	t = t.Clone()
-	t.ResponseHeaderTimeout = firstByte
-	return &http.Client{Transport: t}
-}
-
-func Transport() *http.Transport { return base() }
-
 func RetryStatus(code int) bool {
 	return retry.Unreached(code)
 }
 
 var SocketWaits = []time.Duration{100 * time.Millisecond, 200 * time.Millisecond, 400 * time.Millisecond, 500 * time.Millisecond}
-
-func ended(ctx context.Context, err error) bool {
-	var ne net.Error
-	return ctx.Err() != nil || errors.As(err, &ne) && ne.Timeout()
-}
 
 type dialStep struct {
 	conn   net.Conn
@@ -87,8 +65,4 @@ func nextDial(c net.Conn, err, missed error, over, absent bool) dialStep {
 
 func socketWait(waits []time.Duration, i int) time.Duration {
 	return waits[min(i, len(waits)-1)]
-}
-
-func notYetServed(err error) bool {
-	return errors.Is(err, syscall.ENOENT) || errors.Is(err, syscall.ECONNREFUSED)
 }

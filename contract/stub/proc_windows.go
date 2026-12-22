@@ -1,5 +1,7 @@
 //go:build windows
 
+//purity:shell
+
 package stub
 
 import (

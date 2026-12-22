@@ -3,7 +3,6 @@ package whisk
 import (
 	"errors"
 	"fmt"
-	"io"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -16,41 +15,48 @@ import (
 	"github.com/whisk-run/contract/apitypes"
 )
 
-func printQuery(s *session, org, app string, res api.QueryResult) {
+func queryResultFields(org, app string, res api.QueryResult) map[string]any {
 	v := map[string]any{"org": org, "app": app, "environment": res.Environment, "database": res.Database, "columns": res.Columns, "rows": res.Rows,
 		"row_count": res.RowCount, "truncated": res.Truncated, "command": res.Command, "effect": res.Effect, "duration_ms": res.DurationMS}
 	if res.RestorePoint != nil {
-		v["restore_point"] = res.RestorePoint
+		return lo.Assign(v, map[string]any{"restore_point": res.RestorePoint})
 	}
-	s.printer.Result(v, func(w io.Writer) { printRows(s, w, res) })
+	return v
 }
 
-func printRows(s *session, w io.Writer, res api.QueryResult) {
+func queryBlocks(res api.QueryResult) []reportBlock {
+	return slices.Concat(rowBlocks(res), restorePointBlocks(res.RestorePoint))
+}
+
+func rowBlocks(res api.QueryResult) []reportBlock {
 	if len(res.Columns) == 0 {
-		fmt.Fprintln(w, res.Command)
-	} else {
-		rows := make([][]string, 0, len(res.Rows))
-		for _, r := range res.Rows {
-			cells := make([]string, len(r))
-			for i, v := range r {
-				if v == nil {
-					cells[i] = "null"
-				} else {
-					cells[i] = strings.ReplaceAll(*v, "\n", `\n`)
-				}
-			}
-			rows = append(rows, cells)
-		}
-		s.printer.Table(w, res.Columns, rows)
-		if res.Truncated {
-			fmt.Fprintf(w, "(%d rows, first %d shown; raise --limit for more)\n", res.RowCount, len(res.Rows))
-		} else {
-			fmt.Fprintf(w, "(%d rows)\n", res.RowCount)
-		}
+		return []reportBlock{{Text: res.Command}}
 	}
-	if res.RestorePoint != nil {
-		fmt.Fprintf(w, "Restore point %s taken first. %s\n", res.RestorePoint.ID, undoLine(*res.RestorePoint))
+	rows := lo.Map(res.Rows, func(r []*string, _ int) []string {
+		return lo.Map(r, func(v *string, _ int) string { return cellText(v) })
+	})
+	return []reportBlock{{Header: res.Columns, Rows: rows}, {Text: rowCountText(res)}}
+}
+
+func rowCountText(res api.QueryResult) string {
+	if res.Truncated {
+		return fmt.Sprintf("(%d rows, first %d shown; raise --limit for more)", res.RowCount, len(res.Rows))
 	}
+	return fmt.Sprintf("(%d rows)", res.RowCount)
+}
+
+func cellText(v *string) string {
+	if v == nil {
+		return "null"
+	}
+	return strings.ReplaceAll(*v, "\n", `\n`)
+}
+
+func restorePointBlocks(snap *api.Snapshot) []reportBlock {
+	if snap == nil {
+		return nil
+	}
+	return []reportBlock{{Text: fmt.Sprintf("Restore point %s taken first. %s", snap.ID, undoLine(*snap))}}
 }
 
 func schemaText(sc api.DBSchema, bold, dim func(string) string) string {
@@ -185,4 +191,9 @@ func confirmCodeOf(err error) (string, string, bool) {
 	}
 	code, _ := ae.Details["code"].(string)
 	return code, ae.Message, true
+}
+
+type typing struct {
+	buf   string
+	ended bool
 }

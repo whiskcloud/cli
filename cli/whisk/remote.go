@@ -1,6 +1,7 @@
 package whisk
 
 import (
+	"cmp"
 	"fmt"
 	"math"
 	"net/url"
@@ -8,37 +9,24 @@ import (
 	"strings"
 	"time"
 
-	"github.com/whisk-run/cli/internal/api"
-	"github.com/whisk-run/contract/endpoints"
+	"github.com/samber/lo"
 
 	"github.com/whisk-run/cli/internal/config"
 	"github.com/whisk-run/cli/internal/output"
 )
 
-func (s *session) dashboard() string {
-	if v := s.env.Getenv("WHISK_DASHBOARD"); v != "" {
-		return strings.TrimRight(v, "/")
-	}
-	if s.cfg.Dashboard != "" {
-		return strings.TrimRight(s.cfg.Dashboard, "/")
-	}
-	base := s.cfg.API
-	if cred, ok, err := s.credential(); err == nil && ok && cred.API != "" && s.env.Getenv("WHISK_API") == "" {
-		base = cred.API
-	}
-	return dashboardFrom(base)
-}
-
-func dashboardFrom(apiBase string) string {
-	u, err := url.Parse(strings.TrimRight(apiBase, "/"))
+func dashboardAt(apiBase string, u *url.URL, err error) string {
 	if err != nil || u.Host == "" {
 		return strings.TrimRight(apiBase, "/")
 	}
-	host := u.Host
+	return u.Scheme + "://" + dashboardHost(u.Host)
+}
+
+func dashboardHost(host string) string {
 	if rest, ok := strings.CutPrefix(host, "api."); ok && strings.Contains(rest, ".") {
-		host = rest
+		return rest
 	}
-	return u.Scheme + "://" + host
+	return host
 }
 
 func orgPage(dash, org, page string) string {
@@ -64,10 +52,7 @@ func pasteURL(page string, names []string) string {
 	if len(names) == 0 {
 		return page
 	}
-	escaped := make([]string, len(names))
-	for i, n := range names {
-		escaped[i] = url.QueryEscape(n)
-	}
+	escaped := lo.Map(names, func(n string, _ int) string { return url.QueryEscape(n) })
 	return page + "?set=" + strings.Join(escaped, ",")
 }
 
@@ -82,35 +67,6 @@ func needsHumanSecrets(names []string, page string) *output.Error {
 	}
 }
 
-func (s *session) org() (string, error) {
-	if s.orgFlag != "" {
-		return s.orgFlag, nil
-	}
-	if b, ok, _ := config.LoadBinding(s.env.Dir); ok {
-		return b.Org, nil
-	}
-	if cred, ok, err := s.credential(); err == nil && ok && cred.Org != "" {
-		return cred.Org, nil
-	}
-	return s.onlyOrg()
-}
-
-func (s *session) onlyOrg() (string, error) {
-	client, _, err := s.client()
-	if err != nil {
-		return "", err
-	}
-	me, err := api.Call(s.ctx, client, endpoints.Whoami)
-	if err != nil {
-		return "", wrap(err)
-	}
-	names := make([]string, len(me.Orgs))
-	for i, o := range me.Orgs {
-		names[i] = o.Slug
-	}
-	return pickOrg(names)
-}
-
 func pickOrg(names []string) (string, error) {
 	switch len(names) {
 	case 0:
@@ -122,24 +78,14 @@ func pickOrg(names []string) (string, error) {
 		"Pass --org <slug>, or run from a directory bound with whisk use <org>/<app>.", map[string]any{"orgs": names})
 }
 
-func (s *session) appIfBound() string {
-	if s.appFlag != "" {
-		return s.appFlag
-	}
-	if b, ok, _ := config.LoadBinding(s.env.Dir); ok {
-		return b.App
-	}
-	return ""
-}
-
-func when(t *time.Time) string {
+func when(loc *time.Location, t *time.Time) string {
 	if t == nil || t.IsZero() {
 		return "-"
 	}
-	return t.Local().Format("2006-01-02 15:04")
+	return t.In(loc).Format("2006-01-02 15:04")
 }
 
-func at(t time.Time) string { return when(&t) }
+func at(loc *time.Location, t time.Time) string { return when(loc, &t) }
 
 func short(sha string) string {
 	if len(sha) > 7 {
@@ -155,23 +101,16 @@ func orDash(s string) string {
 	return s
 }
 
-func parseSince(v string, now time.Time) (time.Time, error) {
-	v = strings.TrimSpace(v)
+func parseSince(loc *time.Location, given string, now time.Time) (time.Time, error) {
+	v := strings.TrimSpace(given)
 	if v == "" {
 		return time.Time{}, fmt.Errorf("empty")
 	}
-	if t, err := time.Parse(time.RFC3339, v); err == nil {
+	if t, err := time.ParseInLocation(time.RFC3339, v, loc); err == nil {
 		return t, nil
 	}
 	if strings.HasSuffix(v, "d") {
-		days, err := strconv.Atoi(strings.TrimSuffix(v, "d"))
-		if err != nil {
-			return time.Time{}, err
-		}
-		if days < 0 || int64(days) > int64(math.MaxInt64/(24*time.Hour)) {
-			return time.Time{}, fmt.Errorf("%d days is not a duration ago", days)
-		}
-		return now.Add(-time.Duration(days) * 24 * time.Hour), nil
+		return daysAgo(strings.TrimSuffix(v, "d"), now)
 	}
 	d, err := time.ParseDuration(v)
 	if err != nil {
@@ -183,6 +122,37 @@ func parseSince(v string, now time.Time) (time.Time, error) {
 	return now.Add(-d), nil
 }
 
+func daysAgo(number string, now time.Time) (time.Time, error) {
+	days, err := strconv.Atoi(number)
+	if err != nil {
+		return time.Time{}, err
+	}
+	if days < 0 || int64(days) > int64(math.MaxInt64/(24*time.Hour)) {
+		return time.Time{}, fmt.Errorf("%d days is not a duration ago", days)
+	}
+	return now.Add(-time.Duration(days) * 24 * time.Hour), nil
+}
+
 func sinceFlagError(v string) error {
 	return output.New("INVALID_REQUEST", fmt.Sprintf("--since %q is not a duration or a time.", v), "Pass a duration like 30m, 6h or 7d, or an RFC 3339 time like 2026-09-07T10:00:00Z.", nil)
+}
+
+func given(v string) (string, bool) {
+	return v, v != ""
+}
+
+func namedDashboard(env, configured string) (string, bool) {
+	page, ok := given(cmp.Or(env, configured))
+	return strings.TrimRight(page, "/"), ok
+}
+
+func dashboardAPI(cred config.Credential, found bool, err error, envAPI, cfgAPI string) string {
+	if err == nil && found && cred.API != "" && envAPI == "" {
+		return cred.API
+	}
+	return cfgAPI
+}
+
+func credentialOrg(cred config.Credential, found bool, err error) (string, bool) {
+	return cred.Org, err == nil && found && cred.Org != ""
 }

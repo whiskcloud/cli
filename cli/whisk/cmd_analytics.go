@@ -2,7 +2,6 @@ package whisk
 
 import (
 	"fmt"
-	"io"
 	"math"
 	"slices"
 	"strconv"
@@ -15,14 +14,19 @@ import (
 	"github.com/whisk-run/cli/internal/api"
 )
 
-func readingFlags(c *cobra.Command, q *api.AnalyticsQuery) {
-	c.Flags().StringVar(&q.Period, "period", "", "the period: 24h, 7d, 30d or 90d (default 7d)")
-	c.Flags().StringVar(&q.From, "from", "", "start at a date, 2026-11-01, or a time, 2026-11-01T09:00:00Z, in place of --period")
-	c.Flags().StringVar(&q.To, "to", "", "end with a date (its whole day) or a time; default now")
-	c.Flags().StringVar(&q.TZ, "tz", "", "the time zone dates and days are in, such as America/New_York (default UTC)")
-}
-
 const unreferred = "(direct or own pages)"
+
+func visitorCommand(run func(*cobra.Command, []string) error) *cobra.Command {
+	return &cobra.Command{
+		Use:   "visitor <id>",
+		Short: "What one visitor did, page by page and event by event",
+		Long: `Prints what one visitor did over a period, earliest first: each page they viewed and each event
+the app sent, with the time, the site the visit came from and which visit it was. The id comes
+from whisk analytics visitors. At most the latest 500 steps are listed.`,
+		Args: cobra.ExactArgs(1),
+		RunE: run,
+	}
+}
 
 func noVisits(f api.AnalyticsFilters) string {
 	if f.Source != "" || f.Page != "" || f.Event != "" {
@@ -32,24 +36,24 @@ func noVisits(f api.AnalyticsFilters) string {
 }
 
 func breakdownTable(by string, rows []api.AnalyticsRow) ([]string, [][]string) {
-	out := make([][]string, len(rows))
 	if by == "hour" || by == "day" || by == "month" {
-		for i, r := range rows {
-			out[i] = []string{r.Name, strconv.Itoa(r.Views), strconv.Itoa(r.Visitors)}
-		}
-		return []string{strings.ToUpper(by), "VIEWS", "VISITORS"}, out
+		return []string{strings.ToUpper(by), "VIEWS", "VISITORS"}, lo.Map(rows, func(r api.AnalyticsRow, _ int) []string {
+			return []string{r.Name, strconv.Itoa(r.Views), strconv.Itoa(r.Visitors)}
+		})
 	}
-	for i, r := range rows {
-		name := r.Name
-		if name == "" {
-			name = "(none)"
-			if by == "source" {
-				name = unreferred
-			}
-		}
-		out[i] = []string{name, strconv.Itoa(r.Count)}
+	return []string{strings.ToUpper(strings.ReplaceAll(by, "-", " ")), "COUNT"}, lo.Map(rows, func(r api.AnalyticsRow, _ int) []string {
+		return []string{rowName(by, r.Name), strconv.Itoa(r.Count)}
+	})
+}
+
+func rowName(by, name string) string {
+	switch {
+	case name == "" && by == "source":
+		return unreferred
+	case name == "":
+		return "(none)"
 	}
-	return []string{strings.ToUpper(strings.ReplaceAll(by, "-", " ")), "COUNT"}, out
+	return name
 }
 
 func place(country, city string) string {
@@ -62,59 +66,36 @@ func place(country, city string) string {
 	return city + ", " + country
 }
 
-func visitorCmd(s *session) *cobra.Command {
-	var q api.AnalyticsQuery
-	c := &cobra.Command{
-		Use:   "visitor <id>",
-		Short: "What one visitor did, page by page and event by event",
-		Long: `Prints what one visitor did over a period, earliest first: each page they viewed and each event
-the app sent, with the time, the site the visit came from and which visit it was. The id comes
-from whisk analytics visitors. At most the latest 500 steps are listed.`,
-		Args: cobra.ExactArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			client, org, app, err := s.appClient()
-			if err != nil {
-				return err
-			}
-			d, err := client.VisitorSteps(s.ctx, org, app, args[0], q)
-			if err != nil {
-				return wrap(err)
-			}
-			if d.Steps == nil {
-				d.Steps = []api.AnalyticsStep{}
-			}
-			s.printer.Result(map[string]any{"org": org, "app": app, "visitor": d}, func(w io.Writer) {
-				if len(d.Steps) == 0 {
-					fmt.Fprintln(w, "This visitor did nothing in that period. Try a longer --period or --from.")
-					return
-				}
-				s.printer.Table(w, []string{"TIME", "VISIT", "DID", "PAGE", "FROM"}, stepRows(d.Steps))
-			})
-			return nil
-		},
-	}
-	readingFlags(c, &q)
-	return c
+func stepRows(steps []api.AnalyticsStep, loc *time.Location) [][]string {
+	visits := lo.Uniq(lo.Map(steps, func(st api.AnalyticsStep, _ int) string { return st.Visit }))
+	return lo.Map(steps, func(st api.AnalyticsStep, _ int) []string {
+		return []string{st.At.In(loc).Format("2006-01-02 15:04:05"), strconv.Itoa(slices.Index(visits, st.Visit) + 1), stepDid(st), stepPage(st), orDash(st.Source)}
+	})
 }
 
-func stepRows(steps []api.AnalyticsStep) [][]string {
-	visits := map[string]int{}
-	rows := make([][]string, len(steps))
-	for i, st := range steps {
-		if _, ok := visits[st.Visit]; !ok {
-			visits[st.Visit] = len(visits) + 1
-		}
-		did := "viewed"
-		if st.Kind == "event" {
-			did = "sent " + st.Event
-		}
-		page := st.Path
-		if st.Query != "" {
-			page += "?" + strings.TrimPrefix(st.Query, "?")
-		}
-		rows[i] = []string{st.At.Local().Format("2006-01-02 15:04:05"), strconv.Itoa(visits[st.Visit]), did, page, orDash(st.Source)}
+func stepDid(st api.AnalyticsStep) string {
+	if st.Kind == "event" {
+		return "sent " + st.Event
 	}
-	return rows
+	return "viewed"
+}
+
+func stepPage(st api.AnalyticsStep) string {
+	if st.Query != "" {
+		return st.Path + "?" + strings.TrimPrefix(st.Query, "?")
+	}
+	return st.Path
+}
+
+func normalizedSteps(d api.AnalyticsVisitorSteps) api.AnalyticsVisitorSteps {
+	return api.AnalyticsVisitorSteps{ID: d.ID, From: d.From, To: d.To, Steps: orEmpty(d.Steps)}
+}
+
+func stepBlocks(steps []api.AnalyticsStep, loc *time.Location) []reportBlock {
+	if len(steps) == 0 {
+		return []reportBlock{{Text: "This visitor did nothing in that period. Try a longer --period or --from."}}
+	}
+	return []reportBlock{{Header: []string{"TIME", "VISIT", "DID", "PAGE", "FROM"}, Rows: stepRows(steps, loc)}}
 }
 
 var crawlerKinds = map[string]string{
@@ -205,14 +186,7 @@ func normalizedVisitors(v api.AppVisitors) api.AppVisitors {
 
 func countRows(rows []api.AnalyticsCount, head string) [][]string {
 	return lo.Map(rows, func(r api.AnalyticsCount, _ int) []string {
-		name := r.Name
-		switch {
-		case name == "" && head == "SOURCE":
-			name = unreferred
-		case name == "":
-			name = "(none)"
-		}
-		return []string{name, strconv.Itoa(r.Count)}
+		return []string{rowName(strings.ToLower(head), r.Name), strconv.Itoa(r.Count)}
 	})
 }
 

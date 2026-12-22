@@ -3,6 +3,7 @@
 package whisk
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -69,13 +70,11 @@ type session struct {
 	forkUpdate  map[string]any
 	followsData bool
 	name        string
+	helpWords   []string
 }
 
 func (s *session) program() string {
-	if s.name == "" {
-		return "whisk"
-	}
-	return s.name
+	return cmp.Or(s.name, "whisk")
 }
 
 func Run(ctx context.Context, args []string, env Env) int {
@@ -83,39 +82,60 @@ func Run(ctx context.Context, args []string, env Env) int {
 }
 
 func runProgram(ctx context.Context, args []string, env Env, name string, build func(*session) *cobra.Command) int {
+	s := newSession(ctx, filledEnv(env), name)
+	root := build(s)
+	s.wire(root, args)
+	if err := root.ExecuteContext(ctx); err != nil {
+		return s.failed(err, root, args)
+	}
+	return s.succeeded(root)
+}
+
+func filledEnv(env Env) Env {
 	if env.Getenv == nil {
 		env.Getenv = os.Getenv
 	}
 	if env.Stdin == nil {
 		env.Stdin = strings.NewReader("")
 	}
+	return env
+}
+
+func newSession(ctx context.Context, env Env, name string) *session {
 	s := &session{ctx: ctx, env: env, git: env.Git, update: &output.UpdateCheck{Current: Version}, security: &output.SecurityNotices{}, name: name}
 	if s.git == nil {
 		s.git = gitcmd.Exec{}
 	}
 	s.printer = output.Printer{Out: env.Stdout, Err: env.Stderr, Version: Version, Update: s.update, Security: s.security}
-	root := build(s)
+	return s
+}
+
+func (s *session) wire(root *cobra.Command, args []string) {
 	markUsage(root)
-	var helped []string
 	help := root.HelpFunc()
-	root.SetHelpFunc(func(c *cobra.Command, a []string) { helped = a; help(c, a) })
+	root.SetHelpFunc(func(c *cobra.Command, a []string) { s.helpWords = a; help(c, a) })
 	root.SetArgs(args)
-	root.SetIn(env.Stdin)
-	root.SetOut(env.Stdout)
-	root.SetErr(env.Stderr)
-	if err := root.ExecuteContext(ctx); err != nil {
-		if !s.printer.JSON && hasJSONFlag(args) {
-			s.printer.JSON, s.printer.Quiet = true, true
-		}
-		code := s.printer.Fail(unknownInput(err))
-		if m, ok := missOf(err, root, args); ok {
-			s.reportMiss(m)
-		}
-		s.noticeUpdate()
-		s.noticeSecurity()
-		return code
+	root.SetIn(s.env.Stdin)
+	root.SetOut(s.env.Stdout)
+	root.SetErr(s.env.Stderr)
+}
+
+func (s *session) failed(err error, root *cobra.Command, args []string) int {
+	asked := jsonAsked(s.printer.JSON, args)
+	if asked {
+		s.printer.JSON, s.printer.Quiet = true, true
 	}
-	if m, ok := helpMiss(root, helped); ok {
+	code := s.printer.Fail(unknownInput(err))
+	if m, ok := missOf(err, root, args); ok {
+		s.reportMiss(m)
+	}
+	s.noticeUpdate()
+	s.noticeSecurity()
+	return code
+}
+
+func (s *session) succeeded(root *cobra.Command) int {
+	if m, ok := helpMiss(root, s.helpWords); ok {
 		s.reportMiss(m)
 	}
 	s.noticeUpdate()
@@ -141,50 +161,15 @@ func unknownInput(err error) error {
 
 func usageFactsOf(err error) usageFacts {
 	var uf *usageFault
-	if !errors.As(err, &uf) || uf.cmd == nil {
-		return usageFacts{}
+	if errors.As(err, &uf) && uf.cmd != nil {
+		return usageFacts{Has: true, Kind: uf.kind, Path: uf.cmd.CommandPath(), Line: useLine(uf.cmd)}
 	}
-	return usageFacts{Has: true, Kind: uf.kind, Path: uf.cmd.CommandPath(), Line: useLine(uf.cmd)}
+	return usageFacts{}
 }
 
 func useLine(c *cobra.Command) string {
 	own := *c
 	return own.UseLine()
-}
-
-func unknownFlag(msg string) string {
-	if rest, ok := strings.CutPrefix(msg, "unknown flag: "); ok {
-		name, _, _ := strings.Cut(strings.TrimSpace(rest), "=")
-		return name
-	}
-	if rest, ok := strings.CutPrefix(msg, "unknown shorthand flag: "); ok {
-		if len(rest) >= 3 && rest[0] == '\'' && rest[2] == '\'' {
-			return "-" + rest[1:2]
-		}
-	}
-	return ""
-}
-
-func flagHint(command, flag string) string {
-	switch {
-	case flag == "--output" || flag == "--format" || flag == "-o":
-		return "whisk has no " + flag + ": machine output is --json, one JSON object on stdout. Run " + command + " --json."
-	case command == "whisk status" && (flag == "--env" || flag == "--environment"):
-		return "whisk status shows the app as a whole and its current deploy, with no --env; run whisk envs list for every environment's state, URL and live deploy."
-	}
-	return ""
-}
-
-func hasJSONFlag(args []string) bool {
-	for _, a := range args {
-		if a == "--" {
-			return false
-		}
-		if a == "--json" || a == "--json=true" {
-			return true
-		}
-	}
-	return false
 }
 
 func newRoot(s *session) *cobra.Command {
@@ -225,32 +210,35 @@ func (s *session) preRun(cmd *cobra.Command, _ []string) error {
 
 var machineProtocol = map[string]bool{"mcp": true, "git-credential": true}
 
-func (s *session) prepare() error {
-	dir := s.env.ConfigDir
-	if dir == "" {
-		dir = config.Dir(s.env.Getenv)
+func configDirOf(env Env) string {
+	given := env.ConfigDir != ""
+	if given {
+		return env.ConfigDir
 	}
+	return config.Dir(env.Getenv)
+}
+
+func (s *session) prepare() error {
+	dir := configDirOf(s.env)
 	s.cfgDir = dir
 	cfg, err := config.Load(dir)
 	if err != nil {
 		return err
 	}
-	if v := s.env.Getenv("WHISK_API"); v != "" {
-		cfg.API = v
-	}
-	if s.profile == "" {
-		s.profile = s.env.Getenv("WHISK_PROFILE")
-	}
-	if s.profile == "" {
-		s.profile = cfg.Profile
-	}
-	s.cfg = cfg
-	s.store = s.env.Store
-	if s.store == nil {
-		s.store = config.LazyStore(func() config.Store { return config.OpenStore(dir) })
-	}
-	s.printer = output.Printer{JSON: s.json, Quiet: s.quiet || s.json, Color: s.env.IsTerminal && !s.json && s.env.Getenv("NO_COLOR") == "", Out: s.env.Stdout, Err: s.env.Stderr, Version: Version, Update: s.update, Security: s.security}
+	overridden := withAPI(cfg, s.env.Getenv("WHISK_API"))
+	s.profile = cmp.Or(s.profile, s.env.Getenv("WHISK_PROFILE"), overridden.Profile)
+	s.cfg = overridden
+	s.store = storeOrDefault(s.env.Store, dir)
+	quiet, color := outputModes(s.json, s.quiet, s.env.IsTerminal, s.env.Getenv("NO_COLOR"))
+	s.printer = output.Printer{JSON: s.json, Quiet: quiet, Color: color, Out: s.env.Stdout, Err: s.env.Stderr, Version: Version, Update: s.update, Security: s.security}
 	return nil
+}
+
+func storeOrDefault(given config.Store, dir string) config.Store {
+	if given != nil {
+		return given
+	}
+	return config.LazyStore(func() config.Store { return config.OpenStore(dir) })
 }
 
 func (s *session) credential() (config.Credential, bool, error) {
@@ -265,41 +253,38 @@ func (s *session) client() (*api.Client, config.Credential, error) {
 	if err != nil {
 		return nil, cred, err
 	}
-	if !ok || cred.Token == "" {
-		return nil, cred, output.New("AUTH_REQUIRED", "No token for profile "+s.profile+".", "Run whisk login, or set WHISK_TOKEN.", map[string]any{"profile": s.profile})
+	plan, err := planClient(s.profile, s.cfg.API, cred, ok, s.env.Getenv("WHISK_TOKEN"), s.env.Getenv("WHISK_API"))
+	if err != nil {
+		return nil, cred, err
 	}
-	base := s.cfg.API
-	if cred.API != "" {
-		if s.env.Getenv("WHISK_TOKEN") == "" && s.env.Getenv("WHISK_API") != "" && !sameAPI(cred.API, s.cfg.API) {
-			return nil, cred, output.New("AUTH_REQUIRED", "The token stored for profile "+s.profile+" was issued by "+cred.API+", and WHISK_API points at "+s.cfg.API+"; it is not sent there.",
-				"Run whisk login with WHISK_API set to sign in to "+s.cfg.API+" under another profile (--profile or WHISK_PROFILE), set WHISK_TOKEN to a token for it, or unset WHISK_API.",
-				map[string]any{"profile": s.profile, "token_api": cred.API, "api": s.cfg.API})
-		}
-		base = cred.API
+	c := s.newClient(plan.Base, cred.Token)
+	if !plan.Bound {
+		return c, cred, nil
 	}
-	c := s.newClient(base, cred.Token)
-	if cred.PrivateKey != "" && s.env.Getenv("WHISK_TOKEN") == "" {
-		key, err := tokensig.ParsePrivate(cred.PrivateKey)
-		if err != nil {
-			return nil, cred, output.New("AUTH_REQUIRED", "The key stored with profile "+s.profile+"'s token cannot be read: "+err.Error()+".",
-				"Run whisk login again on this computer.", map[string]any{"profile": s.profile})
-		}
-		c.Key = key
-		s.renewIfDue(c, &cred)
+	key, err := tokensig.ParsePrivate(cred.PrivateKey)
+	if err != nil {
+		return nil, cred, keyUnreadable(s.profile, err)
 	}
+	c.Key = key
+	s.renewIfDue(c, &cred)
 	return c, cred, nil
 }
 
 const renewTimeout = 5 * time.Second
 
 func (s *session) renewIfDue(c *api.Client, cred *config.Credential) {
-	if !config.RenewDue(*cred, s.now()) {
+	due := config.RenewDue(*cred, s.now())
+	if !due {
 		return
 	}
 	ctx, cancel := context.WithTimeout(s.ctx, renewTimeout)
 	defer cancel()
 	out, err := api.Call(ctx, c, endpoints.RenewSelf)
-	if err != nil || !out.ExpiresAt.After(cred.ExpiresAt) {
+	if err != nil {
+		return
+	}
+	extended := out.ExpiresAt.After(cred.ExpiresAt)
+	if !extended {
 		return
 	}
 	if kept, _ := config.Renew(s.store, s.profile, cred.Token, out.ExpiresAt); kept {
@@ -311,10 +296,6 @@ type Credential = config.Credential
 
 func MemoryStore(profile string, c Credential) config.Store {
 	return config.NewMemoryStore(profile, c)
-}
-
-func sameAPI(a, b string) bool {
-	return strings.EqualFold(strings.TrimRight(a, "/"), strings.TrimRight(b, "/"))
 }
 
 func (s *session) newClient(base, token string) *api.Client {
@@ -346,28 +327,6 @@ func (s *session) target() (org, app string, err error) {
 	return plan.Org, plan.App, nil
 }
 
-func needsHumanLogin(ae *api.Error) *output.Error {
-	if ae.Code != "BUSINESS_NOT_IN_LOGIN" {
-		return nil
-	}
-	link, _ := ae.Details["url"].(string)
-	if link == "" {
-		return nil
-	}
-	name, _ := ae.Details["org_name"].(string)
-	if name == "" {
-		name, _ = ae.Details["org"].(string)
-	}
-	details := map[string]any{"reason": ae.Code}
-	for k, v := range ae.Details {
-		details[k] = v
-	}
-	return &output.Error{Code: "NEEDS_HUMAN", Message: ae.Message,
-		Fix:     "Ask the person to open this link signed in, check the login is theirs and tap Add " + name + ", then run the command again. No new login is needed.",
-		Docs:    "https://skill.whisk.run/errors/BUSINESS_NOT_IN_LOGIN",
-		Details: details, Status: ae.Status}
-}
-
 func wrap(err error) error {
 	if err == nil {
 		return nil
@@ -389,20 +348,22 @@ func wrap(err error) error {
 	return err
 }
 
-func (s *session) appClient() (client *api.Client, org, app string, err error) {
-	if org, app, err = s.target(); err != nil {
+func (s *session) appClient() (*api.Client, string, string, error) {
+	org, app, err := s.target()
+	if err != nil {
 		return nil, "", "", err
 	}
-	client, _, err = s.client()
-	return client, org, app, err
+	client, _, cerr := s.client()
+	return client, org, app, cerr
 }
 
-func (s *session) orgClient() (client *api.Client, org string, err error) {
-	if org, err = s.org(); err != nil {
+func (s *session) orgClient() (*api.Client, string, error) {
+	org, err := s.org()
+	if err != nil {
 		return nil, "", err
 	}
-	client, _, err = s.client()
-	return client, org, err
+	client, _, cerr := s.client()
+	return client, org, cerr
 }
 
 func aliasLookups(root *cobra.Command) {

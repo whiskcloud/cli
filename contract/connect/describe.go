@@ -1,10 +1,13 @@
 package connect
 
 import (
+	"cmp"
 	"net"
 	"net/url"
-	"sort"
+	"slices"
 	"strings"
+
+	"github.com/whisk-run/contract/over"
 )
 
 type Use struct {
@@ -23,93 +26,106 @@ func oneWay(fn string, i int) bool {
 	return false
 }
 
-func Usage(c Connection) []Use {
-	c = c.WithDefaults()
-	sent := map[string]map[string]bool{}
-	seen := map[string]bool{}
-	visit := func(src, host string, ctx Context) {
-		t, _, err := ParseTemplate(src, ctx)
-		if err != nil {
-			return
-		}
-		for _, p := range t.parts {
-			walk(p, true, func(name string, exposed bool) {
-				seen[name] = true
-				if exposed {
-					if sent[name] == nil {
-						sent[name] = map[string]bool{}
-					}
-					sent[name][host] = true
-				}
-			})
-		}
-	}
-	call := Context{Request: true, Token: c.Auth.HasToken()}
-	host := hostOf(c.URL)
-	for _, k := range sortedKeys(c.Auth.Headers) {
-		visit(c.Auth.Headers[k], host, call)
-	}
-	for _, k := range sortedKeys(c.Auth.Query) {
-		visit(c.Auth.Query[k], host, call)
-	}
-	for _, k := range sortedKeys(c.Auth.Body) {
-		visit(c.Auth.Body[k], host, Context{Token: c.Auth.HasToken()})
-	}
-	if si := c.Auth.SignIn; si != nil {
-		th := hostOf(si.Token)
-		visit(si.ClientID, th, Context{})
-		if si.ClientSecret != "" {
-			visit(si.ClientSecret, th, Context{})
-		}
-	}
-	if t := c.Auth.Token; t != nil {
-		th := hostOf(t.URL)
-		for _, m := range []map[string]string{t.Headers, t.Form, t.JSON} {
-			for _, k := range sortedKeys(m) {
-				visit(m[k], th, Context{})
-			}
-		}
-		if r := t.Revoke; r != nil {
-			for _, m := range []map[string]string{r.Headers, r.Form} {
-				for _, k := range sortedKeys(m) {
-					visit(m[k], th, Context{Token: true})
-				}
-			}
-		}
-		if l := t.Logout; l != nil {
-			for _, k := range sortedKeys(l.Headers) {
-				visit(l.Headers[k], th, Context{Token: true})
-			}
-		}
-	}
-	names := make([]string, 0, len(seen))
-	for n := range seen {
-		names = append(names, n)
-	}
-	sort.Strings(names)
-	out := make([]Use, 0, len(names))
-	for _, n := range names {
-		to := make([]string, 0, len(sent[n]))
-		for h := range sent[n] {
-			to = append(to, h)
-		}
-		sort.Strings(to)
-		out = append(out, Use{Name: n, Sent: len(to) > 0, To: to})
-	}
-	return out
+func usageOf(d Connection, at urls) []Use {
+	reads := over.Flat(placesOf(d, at), readsOf)
+	read := over.Table(reads, func(r secretRead) (string, bool) { return r.name, true })
+	return over.Map(sortedKeys(read), func(name string) Use { return useOf(name, reads) })
 }
 
-func walk(n node, exposed bool, see func(string, bool)) {
+type place struct {
+	src  string
+	host string
+	ctx  Context
+}
+
+type secretRead struct {
+	name    string
+	exposed bool
+	host    string
+}
+
+func placesOf(c Connection, at urls) []place {
+	call := Context{Request: true, Token: c.Auth.HasToken()}
+	host := at.host(c.URL)
+	return slices.Concat(
+		placesIn(c.Auth.Headers, host, call),
+		placesIn(c.Auth.Query, host, call),
+		placesIn(c.Auth.Body, host, Context{Token: c.Auth.HasToken()}),
+		signInPlaces(c.Auth.SignIn, at),
+		tokenPlaces(c.Auth.Token, at),
+	)
+}
+
+func placesIn(templates map[string]string, host string, ctx Context) []place {
+	return over.Map(sortedKeys(templates), func(k string) place { return place{templates[k], host, ctx} })
+}
+
+func signInPlaces(si *SignIn, at urls) []place {
+	if si == nil {
+		return nil
+	}
+	th := at.host(si.Token)
+	id := place{si.ClientID, th, Context{}}
+	if si.ClientSecret == "" {
+		return []place{id}
+	}
+	return []place{id, {si.ClientSecret, th, Context{}}}
+}
+
+func tokenPlaces(t *TokenStep, at urls) []place {
+	if t == nil {
+		return nil
+	}
+	th := at.host(t.URL)
+	return slices.Concat(
+		placesIn(t.Headers, th, Context{}),
+		placesIn(t.Form, th, Context{}),
+		placesIn(t.JSON, th, Context{}),
+		revokePlaces(t.Revoke, th),
+		logoutPlaces(t.Logout, th),
+	)
+}
+
+func revokePlaces(r *RevokeStep, host string) []place {
+	if r == nil {
+		return nil
+	}
+	return slices.Concat(placesIn(r.Headers, host, Context{Token: true}), placesIn(r.Form, host, Context{Token: true}))
+}
+
+func logoutPlaces(l *LogoutStep, host string) []place {
+	if l == nil {
+		return nil
+	}
+	return placesIn(l.Headers, host, Context{Token: true})
+}
+
+func readsOf(p place) []secretRead {
+	t, _, err := ParseTemplate(p.src, p.ctx)
+	if err != nil {
+		return nil
+	}
+	return over.Flat(t.parts, func(n node) []secretRead { return walk(n, true, p.host) })
+}
+
+func useOf(name string, reads []secretRead) Use {
+	sent := over.Keep(reads, func(r secretRead) bool { return r.name == name && r.exposed })
+	to := sortedKeys(over.Table(sent, func(r secretRead) (string, bool) { return r.host, true }))
+	return Use{Name: name, Sent: len(to) > 0, To: to}
+}
+
+func walk(n node, exposed bool, host string) []secretRead {
 	switch v := n.(type) {
 	case ref:
 		if v.path[0] == "secret" {
-			see(v.path[1], exposed)
+			return []secretRead{{v.path[1], exposed, host}}
 		}
 	case call:
-		for i, a := range v.args {
-			walk(a, exposed && !oneWay(v.fn, i), see)
-		}
+		return slices.Concat(over.MapAt(v.args, func(i int, a node) []secretRead {
+			return walk(a, exposed && !oneWay(v.fn, i), host)
+		})...)
 	}
+	return nil
 }
 
 func hostOf(raw string) string {
@@ -147,36 +163,76 @@ type SummaryOperation struct {
 
 var verbs = map[string]string{"GET": "Read", "HEAD": "Read", "POST": "Create", "PUT": "Replace", "PATCH": "Change", "DELETE": "Delete", "*": "Any method"}
 
-func Describe(c Connection) Summary {
-	c = c.WithDefaults()
-	u, _ := url.Parse(c.URL)
-	s := Summary{Secrets: Usage(c), SignsBody: UsesBody(c), Operations: []SummaryOperation{}, BodyFields: sortedKeys(c.Auth.Body), Pin: c.Pin, AI: describeAI(c.AI)}
-	if c.Keypair != nil {
-		s.Keypair = c.Keypair.Secret
+func described(d Connection, at urls) Summary {
+	own := addressOf(at[d.URL].u)
+	return Summary{
+		Host:       own.host,
+		Port:       own.port,
+		BasePath:   own.basePath,
+		Insecure:   own.insecure,
+		Pin:        d.Pin,
+		Keypair:    keypairSecret(d.Keypair),
+		TokenHost:  tokenHostOf(d.Auth, at),
+		Revokes:    revokes(d.Auth),
+		Operations: over.Map(d.Operations, summaryOf),
+		Secrets:    usageOf(d, at),
+		SignsBody:  UsesBody(d),
+		BodyFields: sortedKeys(d.Auth.Body),
+		AI:         describeAI(d.AI),
+		SignIn:     describeSignIn(d.Auth.SignIn, at),
 	}
-	if u != nil {
-		s.Host, s.Port, s.Insecure = u.Hostname(), u.Port(), u.Scheme != "https"
-		if s.Port == "" {
-			s.Port = map[bool]string{true: "443", false: "80"}[u.Scheme == "https"]
-		}
-		s.BasePath = strings.TrimSuffix(u.EscapedPath(), "/")
-		if s.BasePath == "" {
-			s.BasePath = "/"
-		}
+}
+
+type address struct {
+	host     string
+	port     string
+	basePath string
+	insecure bool
+}
+
+func addressOf(u *url.URL) address {
+	if u == nil {
+		return address{}
 	}
-	if c.Auth.Token != nil {
-		s.TokenHost = hostOf(c.Auth.Token.URL)
-		s.Revokes = c.Auth.Token.Revoke != nil || c.Auth.Token.Logout != nil
+	return address{u.Hostname(), portOf(u), cmp.Or(strings.TrimSuffix(u.EscapedPath(), "/"), "/"), u.Scheme != "https"}
+}
+
+func portOf(u *url.URL) string {
+	if u.Scheme == "https" {
+		return cmp.Or(u.Port(), "443")
 	}
-	if si := c.Auth.SignIn; si != nil {
-		s.TokenHost = hostOf(si.Token)
-		s.Revokes = si.Revoke != ""
-		s.SignIn = describeSignIn(si)
+	return cmp.Or(u.Port(), "80")
+}
+
+func keypairSecret(k *Keypair) string {
+	if k == nil {
+		return ""
 	}
-	for _, o := range c.Operations {
-		s.Operations = append(s.Operations, SummaryOperation{Method: o.Method, Path: o.Path, Verb: verbs[o.Method], Label: o.Name, Body: o.Body})
+	return k.Secret
+}
+
+func tokenHostOf(a Auth, at urls) string {
+	switch {
+	case a.SignIn != nil:
+		return at.host(a.SignIn.Token)
+	case a.Token != nil:
+		return at.host(a.Token.URL)
 	}
-	return s
+	return ""
+}
+
+func revokes(a Auth) bool {
+	switch {
+	case a.SignIn != nil:
+		return a.SignIn.Revoke != ""
+	case a.Token != nil:
+		return a.Token.Revoke != nil || a.Token.Logout != nil
+	}
+	return false
+}
+
+func summaryOf(o Operation) SummaryOperation {
+	return SummaryOperation{Method: o.Method, Path: o.Path, Verb: verbs[o.Method], Label: o.Name, Body: o.Body}
 }
 
 func Upstream(base, path, rawQuery string) (*url.URL, error) {
@@ -196,9 +252,5 @@ func Upstream(base, path, rawQuery string) (*url.URL, error) {
 }
 
 func HostPort(u *url.URL) string {
-	port := u.Port()
-	if port == "" {
-		port = map[bool]string{true: "443", false: "80"}[u.Scheme == "https"]
-	}
-	return net.JoinHostPort(u.Hostname(), port)
+	return net.JoinHostPort(u.Hostname(), portOf(u))
 }

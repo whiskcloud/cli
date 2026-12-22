@@ -1,23 +1,20 @@
 package whisk
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"io"
-	"runtime/debug"
-	"sort"
+	"maps"
+	"slices"
 	"strings"
 	"sync"
 
-	"github.com/spf13/cobra"
-	"github.com/spf13/pflag"
+	"github.com/samber/lo"
 
 	"github.com/whisk-run/contract"
 	"github.com/whisk-run/contract/errors"
-	"github.com/whisk-run/contract/run"
 )
 
 const mcpProtocolVersion = "2025-06-18"
@@ -38,7 +35,7 @@ type mcpTool struct {
 	flagTypes   map[string]string
 }
 
-func mcpResources() []mcpResource {
+func mcpResources(skills []contract.SkillFile) []mcpResource {
 	docs := []mcpResource{
 		{URI: "whisk://contract/SKILL.md", Name: "SKILL.md", Description: "The skill: what an agent reads first to build and deploy on Whisk", MimeType: "text/markdown", text: contract.Skill},
 		{URI: "whisk://contract/errors.md", Name: "errors.md", Description: "The error catalogue: every code, when it occurs and its fix", MimeType: "text/markdown", text: contract.ErrorsDoc},
@@ -50,15 +47,15 @@ func mcpResources() []mcpResource {
 		{URI: "whisk://contract/webhook-presets.yaml", Name: "webhook-presets.yaml", Description: "The webhook presets: how each provider signs its deliveries", MimeType: "application/yaml", text: string(contract.PresetsYAML)},
 		{URI: "whisk://contract/workflows.md", Name: "workflows.md", Description: "What the workflow engine supports, with its limits", MimeType: "text/markdown", text: contract.WorkflowsDoc},
 	}
-	for _, f := range contract.SkillFiles() {
-		docs = append(docs, mcpResource{URI: "whisk://contract/" + f.Name, Name: f.Name, Description: skillFileWhat(f.Text), MimeType: "text/markdown", text: f.Text})
-	}
-	for _, code := range errors.Codes() {
+	skillDocs := lo.Map(skills, func(f contract.SkillFile, _ int) mcpResource {
+		return mcpResource{URI: "whisk://contract/" + f.Name, Name: f.Name, Description: skillFileWhat(f.Text), MimeType: "text/markdown", text: f.Text}
+	})
+	errorDocs := lo.Map(errors.Codes(), func(code string, _ int) mcpResource {
 		entry, _ := errors.Lookup(code)
 		section, _ := errors.Section(code)
-		docs = append(docs, mcpResource{URI: "whisk://errors/" + code, Name: code, Description: firstSentence(entry.When), MimeType: "text/markdown", text: section})
-	}
-	return docs
+		return mcpResource{URI: "whisk://errors/" + code, Name: code, Description: firstSentence(entry.When), MimeType: "text/markdown", text: section}
+	})
+	return slices.Concat(docs, skillDocs, errorDocs)
 }
 
 func skillFileWhat(text string) string {
@@ -67,11 +64,11 @@ func skillFileWhat(text string) string {
 }
 
 func firstSentence(s string) string {
-	s = strings.Join(strings.Fields(s), " ")
-	if i := strings.Index(s, ". "); i > 0 {
-		return s[:i+1]
+	joined := strings.Join(strings.Fields(s), " ")
+	if i := strings.Index(joined, ". "); i > 0 {
+		return joined[:i+1]
 	}
-	return s
+	return joined
 }
 
 var mcpExcluded = map[string]bool{"mcp": true, "completion": true, "help": true, "dev": true, "db shell": true, "db connect": true}
@@ -84,74 +81,78 @@ var mcpCurated = map[string]bool{
 	"runs_list": true, "runs_show": true, "runs_replay": true, "feedback_send": true,
 }
 
-func mcpToolsFor(root *cobra.Command, all bool) []mcpTool {
-	tools := mcpTools(root)
+type toolSource struct {
+	Path                 []string
+	UseLine, Short, Long string
+	Flags                []flagFact
+}
+
+type flagFact struct {
+	Name, Type, Usage string
+	Hidden            bool
+}
+
+func mcpSkips(hidden bool, path []string) bool {
+	return hidden || mcpExcluded[strings.Join(path, " ")]
+}
+
+func offeredTools(tools []mcpTool, all bool) []mcpTool {
 	if all {
 		return tools
 	}
-	out := make([]mcpTool, 0, len(mcpCurated))
-	for _, t := range tools {
-		if mcpCurated[t.Name] {
-			out = append(out, t)
+	return slices.AppendSeq(make([]mcpTool, 0, len(mcpCurated)), func(yield func(mcpTool) bool) {
+		for _, t := range tools {
+			if mcpCurated[t.Name] && !yield(t) {
+				return
+			}
 		}
-	}
-	return out
+	})
 }
 
-func mcpTools(root *cobra.Command) []mcpTool {
-	var tools []mcpTool
-	var walk func(cmd *cobra.Command, path []string)
-	walk = func(cmd *cobra.Command, path []string) {
-		if cmd.Hidden || mcpExcluded[strings.Join(path, " ")] {
-			return
-		}
-		if cmd.Runnable() && len(path) > 0 {
-			tools = append(tools, toolOf(cmd, path))
-		}
-		for _, sub := range cmd.Commands() {
-			walk(sub, append(append([]string{}, path...), sub.Name()))
-		}
-	}
-	walk(root, nil)
-	sort.Slice(tools, func(i, j int) bool { return tools[i].Name < tools[j].Name })
-	return tools
+func sortedTools(tools []mcpTool) []mcpTool {
+	return slices.SortedFunc(slices.Values(tools), func(a, b mcpTool) int { return strings.Compare(a.Name, b.Name) })
 }
 
-func toolOf(cmd *cobra.Command, path []string) mcpTool {
-	props := map[string]any{
-		"args": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "positional arguments, as in: whisk " + cmd.UseLine()},
+func offeredFlag(f flagFact) bool {
+	switch f.Name {
+	case "json", "help", "quiet", "follow":
+		return false
 	}
-	types := map[string]string{}
-	add := func(f *pflag.Flag) {
-		if f.Hidden || f.Name == "json" || f.Name == "help" || f.Name == "quiet" {
-			return
-		}
-		if f.Name == "follow" {
-			return
-		}
-		typ, schema := flagSchema(f)
-		types[f.Name] = typ
-		props[f.Name] = schema
-	}
-	cmd.LocalFlags().VisitAll(add)
-	cmd.InheritedFlags().VisitAll(add)
-	desc := cmd.Short
-	if cmd.Long != "" {
-		desc += "\n\n" + cmd.Long
-	}
-	if mcpNoWait[strings.Join(path, "_")] {
-		desc += "\n\nThrough MCP this returns as soon as the deploy is queued, with its deploy_id; follow it with deploys_info <deploy_id> until its status is live or failed. Pass no-wait: false to wait for the end in this call instead (deploys can take several minutes)."
-	}
+	return !f.Hidden
+}
+
+func toolOf(c toolSource) mcpTool {
+	offered := lo.Filter(c.Flags, func(f flagFact, _ int) bool { return offeredFlag(f) })
+	types := lo.SliceToMap(offered, func(f flagFact) (string, string) {
+		typ, _ := flagSchema(f)
+		return f.Name, typ
+	})
+	flagProps := lo.SliceToMap(offered, func(f flagFact) (string, any) {
+		_, schema := flagSchema(f)
+		return f.Name, schema
+	})
+	props := lo.Assign(map[string]any{
+		"args": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "positional arguments, as in: whisk " + c.UseLine},
+	}, flagProps)
+	name := strings.Join(c.Path, "_")
 	return mcpTool{
-		Name:        strings.Join(path, "_"),
-		Description: desc,
+		Name:        name,
+		Description: toolDescription(c.Short, c.Long, name),
 		InputSchema: map[string]any{"type": "object", "properties": props, "additionalProperties": false},
-		path:        path, flagTypes: types,
+		path:        c.Path, flagTypes: types,
 	}
 }
 
-func flagSchema(f *pflag.Flag) (string, map[string]any) {
-	switch f.Value.Type() {
+func toolDescription(short, long, name string) string {
+	full := strings.Join(lo.Ternary(long != "", []string{short, long}, []string{short}), "\n\n")
+	if mcpNoWait[name] {
+		return full + "\n\nThrough MCP this returns as soon as the deploy is queued, with its deploy_id; follow it with deploys_info <deploy_id> until its status is live or failed. Pass no-wait: false to wait for the end in this call instead (deploys can take several minutes)."
+	}
+	return full
+}
+
+func flagSchema(f flagFact) (string, map[string]any) {
+	switch f.Type {
 	case "bool":
 		return "bool", map[string]any{"type": "boolean", "description": f.Usage}
 	case "int", "int64", "int32", "uint", "uint64":
@@ -162,56 +163,52 @@ func flagSchema(f *pflag.Flag) (string, map[string]any) {
 	return "string", map[string]any{"type": "string", "description": f.Usage}
 }
 
+type argumentWords struct {
+	flags, positional []string
+	err               error
+}
+
 func toolArgv(t mcpTool, arguments map[string]any) ([]string, error) {
-	argv := append([]string{}, t.path...)
-	keys := make([]string, 0, len(arguments))
-	for k := range arguments {
-		keys = append(keys, k)
+	words := lo.Map(slices.Sorted(maps.Keys(arguments)), func(k string, _ int) argumentWords {
+		return wordsOf(t, k, arguments[k])
+	})
+	if bad, failed := lo.Find(words, func(w argumentWords) bool { return w.err != nil }); failed {
+		return nil, bad.err
 	}
-	sort.Strings(keys)
-	var positional []string
-	for _, k := range keys {
-		v := arguments[k]
-		if k == "args" {
-			list, ok := v.([]any)
-			if !ok {
-				return nil, fmt.Errorf("args must be an array of strings")
-			}
-			for _, item := range list {
-				positional = append(positional, fmt.Sprint(item))
-			}
-			continue
-		}
-		typ, ok := t.flagTypes[k]
+	flags := lo.FlatMap(words, func(w argumentWords, _ int) []string { return w.flags })
+	positional := lo.FlatMap(words, func(w argumentWords, _ int) []string { return w.positional })
+	_, chosen := arguments["no-wait"]
+	queued := mcpNoWait[strings.Join(t.path, "_")] && t.flagTypes["no-wait"] == "bool" && !chosen
+	return slices.Concat(t.path, flags, lo.Ternary(queued, []string{"--no-wait"}, nil), []string{"--json", "--"}, positional), nil
+}
+
+func wordsOf(t mcpTool, k string, v any) argumentWords {
+	if k == "args" {
+		list, ok := v.([]any)
 		if !ok {
-			return nil, fmt.Errorf("%s is not a flag of whisk %s", k, strings.Join(t.path, " "))
+			return argumentWords{err: fmt.Errorf("args must be an array of strings")}
 		}
-		switch typ {
-		case "bool":
-			b, ok := v.(bool)
-			if !ok {
-				return nil, fmt.Errorf("%s must be true or false", k)
-			}
-			if b {
-				argv = append(argv, "--"+k)
-			}
-		case "list":
-			list, ok := v.([]any)
-			if !ok {
-				return nil, fmt.Errorf("%s must be an array of strings", k)
-			}
-			for _, item := range list {
-				argv = append(argv, "--"+k+"="+fmt.Sprint(item))
-			}
-		default:
-			argv = append(argv, "--"+k+"="+fmt.Sprint(v))
+		return argumentWords{positional: lo.Map(list, func(item any, _ int) string { return fmt.Sprint(item) })}
+	}
+	typ, ok := t.flagTypes[k]
+	if !ok {
+		return argumentWords{err: fmt.Errorf("%s is not a flag of whisk %s", k, strings.Join(t.path, " "))}
+	}
+	switch typ {
+	case "bool":
+		b, ok := v.(bool)
+		if !ok {
+			return argumentWords{err: fmt.Errorf("%s must be true or false", k)}
 		}
+		return argumentWords{flags: lo.Ternary(b, []string{"--" + k}, nil)}
+	case "list":
+		list, ok := v.([]any)
+		if !ok {
+			return argumentWords{err: fmt.Errorf("%s must be an array of strings", k)}
+		}
+		return argumentWords{flags: lo.Map(list, func(item any, _ int) string { return "--" + k + "=" + fmt.Sprint(item) })}
 	}
-	if _, chosen := arguments["no-wait"]; mcpNoWait[strings.Join(t.path, "_")] && t.flagTypes["no-wait"] == "bool" && !chosen {
-		argv = append(argv, "--no-wait")
-	}
-	argv = append(argv, "--json", "--")
-	return append(argv, positional...), nil
+	return argumentWords{flags: []string{"--" + k + "=" + fmt.Sprint(v)}}
 }
 
 type rpcRequest struct {
@@ -259,77 +256,36 @@ type mcpServer struct {
 	tools     []mcpTool
 }
 
-func newMCPServer(env Env, all bool) *mcpServer {
-	return &mcpServer{env: env, resources: mcpResources(), tools: mcpToolsFor(newRoot(&session{env: env}), all)}
+type mcpRoute struct {
+	Kind, ID, Cancels string
 }
 
-func (m *mcpServer) serve(ctx context.Context, in io.Reader, out io.Writer) error {
-	sc := bufio.NewScanner(in)
-	sc.Buffer(make([]byte, 1<<20), 64<<20)
-	enc := json.NewEncoder(out)
-	enc.SetEscapeHTML(false)
-	var mu sync.Mutex
-	var failed error
-	send := func(v any) {
-		mu.Lock()
-		defer mu.Unlock()
-		if err := enc.Encode(v); err != nil && failed == nil {
-			failed = err
-		}
+const (
+	routeNothing = "nothing"
+	routeCancel  = "cancel"
+	routeCall    = "call"
+	routeHandle  = "handle"
+)
+
+func routeOf(unmarshal func([]byte, any) error, line []byte) mcpRoute {
+	if len(line) == 0 {
+		return mcpRoute{Kind: routeNothing}
 	}
-	calls := &mcpCalls{cancel: map[string]context.CancelFunc{}}
-	var wg sync.WaitGroup
-	for sc.Scan() {
-		line := bytes.TrimSpace(sc.Bytes())
-		if len(line) == 0 {
-			continue
-		}
-		var peek struct {
-			ID     json.RawMessage `json:"id"`
-			Method string          `json:"method"`
-			Params struct {
-				RequestID json.RawMessage `json:"requestId"`
-			} `json:"params"`
-		}
-		_ = json.Unmarshal(line, &peek)
-		switch {
-		case peek.Method == "notifications/cancelled":
-			calls.stop(string(peek.Params.RequestID))
-			continue
-		case peek.Method == "tools/call" && len(peek.ID) > 0 && string(peek.ID) != "null":
-			id := string(peek.ID)
-			callCtx, cancel := context.WithCancel(ctx)
-			calls.start(id, cancel)
-			msg := append([]byte{}, line...)
-			wg.Add(1)
-			run.Spawn(callCtx, "mcp tools/call", func(callCtx context.Context) (err error) {
-				defer wg.Done()
-				defer cancel()
-				defer func() {
-					if r := recover(); r != nil {
-						if cancelled := calls.end(id); !cancelled {
-							send(panicResponse(json.RawMessage(id), r))
-						}
-						err = run.Panic{Value: r, Stack: string(debug.Stack())}
-					}
-				}()
-				resp, ok := m.handle(callCtx, msg, send)
-				if cancelled := calls.end(id); ok && !cancelled {
-					send(resp)
-				}
-				return nil
-			})
-			continue
-		}
-		if resp, ok := m.handle(ctx, line, send); ok {
-			send(resp)
-		}
+	var peek struct {
+		ID     json.RawMessage `json:"id"`
+		Method string          `json:"method"`
+		Params struct {
+			RequestID json.RawMessage `json:"requestId"`
+		} `json:"params"`
 	}
-	wg.Wait()
-	if failed != nil {
-		return failed
+	_ = unmarshal(line, &peek)
+	switch {
+	case peek.Method == "notifications/cancelled":
+		return mcpRoute{Kind: routeCancel, Cancels: string(peek.Params.RequestID)}
+	case peek.Method == "tools/call" && len(peek.ID) > 0 && string(peek.ID) != "null":
+		return mcpRoute{Kind: routeCall, ID: string(peek.ID)}
 	}
-	return sc.Err()
+	return mcpRoute{Kind: routeHandle}
 }
 
 type mcpCalls struct {

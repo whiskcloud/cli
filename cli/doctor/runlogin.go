@@ -4,9 +4,13 @@ import (
 	"fmt"
 	"path"
 	"regexp"
+	"slices"
 	"strings"
 
+	"github.com/samber/lo"
+
 	"github.com/whisk-run/cli/internal/stack"
+	"github.com/whisk-run/contract/over"
 )
 
 var (
@@ -20,13 +24,8 @@ func migrationPath(p string) bool {
 }
 
 func migrationFiles(files []File, migrate string) map[string]bool {
-	var start []string
-	for _, f := range files {
-		if migrationPath(f.Path) || commandNames(migrate, f.Path) {
-			start = append(start, f.Path)
-		}
-	}
-	return importClosure(files, start)
+	start := over.Keep(files, func(f File) bool { return migrationPath(f.Path) || commandNames(migrate, f.Path) })
+	return importClosure(files, pathsOf(start))
 }
 
 func commandNames(command, p string) bool {
@@ -44,19 +43,31 @@ func commandNames(command, p string) bool {
 }
 
 func runLoginHits(files []File, migrations map[string]bool) (roles, ddl []hit) {
-	for _, f := range files {
-		src := blankComments(stack.LangOf(f.Path), f.Content)
-		for _, loc := range reSetRole.FindAllIndex(src, -1) {
-			roles = append(roles, hit{Name: strings.TrimSpace(string(src[loc[0]:loc[1]])), File: f.Path, Line: lineAt(src, loc[0])})
-		}
+	sources := lo.Map(files, func(f File, _ int) File {
+		return File{Path: f.Path, Content: blankComments(stack.LangOf(f.Path), f.Content)}
+	})
+	switched := lo.Map(sources, func(f File, _ int) []hit { return roleHits(f) })
+	changed := lo.Map(sources, func(f File, _ int) []hit {
 		if migrations[f.Path] {
-			continue
+			return nil
 		}
-		if loc := reRunDDL.FindIndex(src); loc != nil {
-			ddl = append(ddl, hit{Name: strings.Join(strings.Fields(string(src[loc[0]:loc[1]])), " "), File: f.Path, Line: lineAt(src, loc[0])})
-		}
+		return ddlHits(f)
+	})
+	return slices.Concat(switched...), slices.Concat(changed...)
+}
+
+func roleHits(f File) []hit {
+	return lo.Map(reSetRole.FindAllIndex(f.Content, -1), func(loc []int, _ int) hit {
+		return hit{Name: strings.TrimSpace(string(f.Content[loc[0]:loc[1]])), File: f.Path, Line: lineAt(f.Content, loc[0])}
+	})
+}
+
+func ddlHits(f File) []hit {
+	loc := reRunDDL.FindIndex(f.Content)
+	if loc == nil {
+		return nil
 	}
-	return roles, ddl
+	return []hit{{Name: strings.Join(strings.Fields(string(f.Content[loc[0]:loc[1]])), " "), File: f.Path, Line: lineAt(f.Content, loc[0])}}
 }
 
 func w105(r Repo, _ Context) outcome {
@@ -65,12 +76,11 @@ func w105(r Repo, _ Context) outcome {
 	}
 	code := r.AllCode()
 	roles, ddl := runLoginHits(code, migrationFiles(code, r.Manifest.Migrate))
-	var out outcome
-	for _, h := range roles {
-		out = out.add("W105", h.File, h.Line, fmt.Sprintf("%s switches role at line %d; with database_role: restricted the app's login is a member of no role, so it fails.", h.File, h.Line))
-	}
-	for _, h := range ddl {
-		out = out.add("W105", h.File, h.Line, fmt.Sprintf("%s runs %s outside the migrations; with database_role: restricted the app's login cannot change the schema, so it fails with permission denied.", h.File, strings.ToLower(h.Name)))
-	}
-	return out
+	switched := lo.Map(roles, func(h hit, _ int) outcome {
+		return one("W105", h.File, h.Line, fmt.Sprintf("%s switches role at line %d; with database_role: restricted the app's login is a member of no role, so it fails.", h.File, h.Line))
+	})
+	changed := lo.Map(ddl, func(h hit, _ int) outcome {
+		return one("W105", h.File, h.Line, fmt.Sprintf("%s runs %s outside the migrations; with database_role: restricted the app's login cannot change the schema, so it fails with permission denied.", h.File, strings.ToLower(h.Name)))
+	})
+	return gathered(slices.Concat(switched, changed))
 }

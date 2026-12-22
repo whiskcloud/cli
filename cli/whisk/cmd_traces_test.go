@@ -4,6 +4,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/whisk-run/cli/internal/api"
 )
@@ -190,7 +191,7 @@ func testTrace() api.Trace {
 }
 
 func TestRenderTrace(t *testing.T) {
-	lines := renderTrace(testTrace(), 10)
+	lines := renderTrace(time.Local, testTrace(), 10)
 	want := []string{
 		"Trace " + testTraceID + "  request " + testRequestID + "  production",
 		"",
@@ -211,11 +212,11 @@ func TestRenderTrace(t *testing.T) {
 	several := testTrace()
 	several.Spans[1].Service = "billing"
 	several.Truncated = true
-	lines = renderTrace(several, 10)
+	lines = renderTrace(time.Local, several, 10)
 	if !strings.Contains(strings.Join(lines, "\n"), "SELECT orders  (billing)") || !strings.Contains(lines[len(lines)-1], "first 2000") {
 		t.Fatalf("services and truncation: %q", lines)
 	}
-	empty := renderTrace(api.Trace{TraceID: testTraceID}, 10)
+	empty := renderTrace(time.Local, api.Trace{TraceID: testTraceID}, 10)
 	if !strings.Contains(empty[len(empty)-1], "No spans") {
 		t.Fatalf("empty: %q", empty)
 	}

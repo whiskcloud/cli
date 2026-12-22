@@ -7,16 +7,14 @@ import (
 	"io"
 
 	"github.com/spf13/cobra"
+
+	"github.com/whisk-run/cli/internal/api"
+	"github.com/whisk-run/contract/endpoints"
 )
 
 func agentTokenCommand(run func(*cobra.Command, []string) error) (*cobra.Command, *cobra.Command) {
-	root := &cobra.Command{Use: "agent-token", Short: "Agent tokens for CI or a second agent"}
-	create := &cobra.Command{
-		Use:   "create --label \"claude on laptop\" [--scopes deploy,logs:read,secrets:declare]",
-		Short: "Mint an agent token acting for you; its value is shown once",
-		Args:  cobra.NoArgs,
-		RunE:  run,
-	}
+	root := agentTokenRootCommand()
+	create := agentTokenCreateCommand(run)
 	root.AddCommand(create)
 	return root, create
 }
@@ -50,4 +48,45 @@ func (s *session) createAgentToken(label string, scopes []string) error {
 		}
 	})
 	return nil
+}
+
+func tokensCmd(s *session) *cobra.Command {
+	tokens := tokensCommand()
+
+	list := tokensListCommand(func(cmd *cobra.Command, args []string) error {
+		client, org, err := s.orgClient()
+		if err != nil {
+			return err
+		}
+		all, err := api.All(s.ctx, client, endpoints.ListTokens, org)
+		if err != nil {
+			return wrap(err)
+		}
+		s.printer.Result(map[string]any{"org": org, "tokens": all}, func(w io.Writer) {
+			s.printTabled(w, tokensView(localZone(), all))
+		})
+		return nil
+	})
+
+	revoke := &cobra.Command{
+		Use:   "revoke <id>",
+		Short: "Revoke a token; every call with it fails from now on",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			client, org, err := s.orgClient()
+			if err != nil {
+				return err
+			}
+			if err := api.Exec(s.ctx, client, endpoints.RevokeToken, org, args[0]); err != nil {
+				return wrap(err)
+			}
+			s.printer.Result(map[string]any{"org": org, "id": args[0], "revoked": true}, func(w io.Writer) {
+				fmt.Fprintf(w, "Revoked %s.\n", args[0])
+			})
+			return nil
+		},
+	}
+
+	tokens.AddCommand(list, revoke)
+	return tokens
 }

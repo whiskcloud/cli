@@ -1,22 +1,21 @@
+//purity:shell
+
 package main
 
 import (
 	"context"
-	"errors"
 	"net/http"
-	"os"
-	"strconv"
 	"time"
 
 	"github.com/redis/go-redis/v9"
 )
 
 func cache() *redis.Client {
-	url := os.Getenv("WHISK_KV_URL")
-	if url == "" {
+	url := ptrIfSet("WHISK_KV_URL")
+	if url == nil {
 		return nil
 	}
-	opts, err := redis.ParseURL(url)
+	opts, err := redis.ParseURL(*url)
 	if err != nil {
 		return nil
 	}
@@ -33,39 +32,31 @@ func kvRoute(w http.ResponseWriter, req *http.Request) {
 	ctx, cancel := context.WithTimeout(req.Context(), 5*time.Second)
 	defer cancel()
 
-	key := req.URL.Query().Get("key")
-	if key == "" {
-		key = "diag"
-	}
-	out := map[string]any{"configured": true, "key": key}
-	if value := req.URL.Query().Get("value"); value != "" {
-		ttl := time.Duration(0)
-		if seconds, err := strconv.Atoi(req.URL.Query().Get("ttl")); err == nil && seconds > 0 {
-			ttl = time.Duration(seconds) * time.Second
-		}
-		if err := c.Set(ctx, key, value, ttl).Err(); err != nil {
-			writeJSON(w, 500, map[string]any{"configured": true, "error": err.Error()})
-			return
-		}
-		out["ttl_seconds"] = int(ttl.Seconds())
-	}
-	switch value, err := c.Get(ctx, key).Result(); {
-	case errors.Is(err, redis.Nil):
-		out["value"] = nil
-	case err != nil:
+	ask := kvAskFrom(req.URL.Query())
+	if err := kvWrite(ctx, c, ask); err != nil {
 		writeJSON(w, 500, map[string]any{"configured": true, "error": err.Error()})
 		return
-	default:
-		out["value"] = value
 	}
-	if n, err := c.Incr(ctx, "diag:visits").Result(); err == nil {
-		out["visits"] = n
+	value, err := kvValue(c.Get(ctx, ask.key).Result())
+	if err != nil {
+		writeJSON(w, 500, map[string]any{"configured": true, "error": err.Error()})
+		return
 	}
-	if n, err := c.DBSize(ctx).Result(); err == nil {
-		out["keys"] = n
+	found := map[string]any{"configured": true, "key": ask.key, "value": value}
+	writeJSON(w, 200, merged(merged(found, kvWritten(ask)), kvStats(ctx, c)))
+}
+
+func kvWrite(ctx context.Context, c *redis.Client, ask kvAsk) error {
+	if ask.value == nil {
+		return nil
 	}
-	if conf, err := c.ConfigGet(ctx, "maxmemory-policy").Result(); err == nil {
-		out["policy"] = conf["maxmemory-policy"]
-	}
-	writeJSON(w, 200, out)
+	return c.Set(ctx, ask.key, *ask.value, ask.ttl).Err()
+}
+
+func kvStats(ctx context.Context, c *redis.Client) map[string]any {
+	visits, visitsErr := c.Incr(ctx, "diag:visits").Result()
+	keys, keysErr := c.DBSize(ctx).Result()
+	config, configErr := c.ConfigGet(ctx, "maxmemory-policy").Result()
+	counts := merged(ifKnown("visits", visits, visitsErr), ifKnown("keys", keys, keysErr))
+	return merged(counts, ifKnown("policy", config["maxmemory-policy"], configErr))
 }

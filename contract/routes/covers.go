@@ -1,22 +1,19 @@
 package routes
 
-import "strings"
+import (
+	"slices"
+	"strings"
+
+	"github.com/whisk-run/contract/over"
+)
 
 func CoversAll(patterns []string) bool {
-	var open []string
-	deepest := 0
-	for _, p := range patterns {
-		segs := segments(p)
-		if !allWildcards(segs) {
-			continue
-		}
-		open = append(open, p)
-		deepest = max(deepest, len(segs))
-	}
+	open := over.Keep(patterns, func(p string) bool { return allWildcards(segments(p)) })
 	if len(open) == 0 {
 		return false
 	}
-	for depth := 0; depth <= deepest+1; depth++ {
+	deepest := slices.Max(over.Map(open, func(p string) int { return len(segments(p)) }))
+	for depth := range deepest + 2 {
 		if !MatchAny(open, "/"+strings.Repeat("x/", depth)) {
 			return false
 		}

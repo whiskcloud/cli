@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	werrors "github.com/whisk-run/contract/errors"
+	"github.com/whisk-run/contract/webpush"
 )
 
 func TestEdgeRoute(t *testing.T) {
@@ -269,6 +270,24 @@ func TestErrorReply(t *testing.T) {
 	} {
 		if got := pageWanted(tc.r); got != tc.want {
 			t.Errorf("%s: pageWanted = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
+func TestEntryRoute(t *testing.T) {
+	for _, tc := range []struct {
+		escaped, path string
+		service       bool
+		want          string
+	}{
+		{"/a/../.whisk/push/key", "/.whisk/push/key", false, routeAmbiguous},
+		{webpush.KeyPath, webpush.KeyPath, true, routePush},
+		{"/.whisk/login", "/.whisk/login", true, routeLogin},
+		{"/hooks/x", "/hooks/x", true, routeService},
+		{"/.whisk/push/nothing", "/.whisk/push/nothing", false, routeApp},
+	} {
+		if got := entryRoute(tc.escaped, tc.path, tc.service); got != tc.want {
+			t.Errorf("entryRoute(%q, %q, %v) = %q, want %q", tc.escaped, tc.path, tc.service, got, tc.want)
 		}
 	}
 }

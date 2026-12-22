@@ -14,15 +14,6 @@ var reporter atomic.Pointer[Reporter]
 
 func SetReporter(r Reporter) { reporter.Store(&r) }
 
-func Report(name string, err error) {
-	if err == nil {
-		return
-	}
-	if r := reporter.Load(); r != nil && *r != nil {
-		(*r)(name, err)
-	}
-}
-
 type Panic struct {
 	Value any
 	Stack string
@@ -41,34 +32,9 @@ func Safely(ctx context.Context, fn func(context.Context) error) (err error) {
 
 const healthy = time.Minute
 
-func Go(ctx context.Context, name string, fn func(context.Context) error) {
-	go loop(ctx, name, fn, time.After)
-}
-
-func loop(ctx context.Context, name string, fn func(context.Context) error, after func(time.Duration) <-chan time.Time) {
-	failures := 0
-	for ctx.Err() == nil {
-		start := time.Now()
-		err := Safely(ctx, fn)
-		if err == nil || ctx.Err() != nil {
-			return
-		}
-		Report(name, err)
-		if time.Since(start) >= healthy {
-			failures = 0
-		}
-		failures++
-		select {
-		case <-ctx.Done():
-			return
-		case <-after(Backoff(failures)):
-		}
+func failuresAfter(failures int, ran time.Duration) int {
+	if ran >= healthy {
+		return 1
 	}
+	return failures + 1
 }
-
-func Detach(ctx context.Context, name string, timeout time.Duration, fn func(context.Context) error) {
-	ctx = context.WithoutCancel(ctx)
-	go func() { _ = once(ctx, name, timeout, fn) }()
-}
-
-func Ticker(every time.Duration) *time.Ticker { return time.NewTicker(every) }

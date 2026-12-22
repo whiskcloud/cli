@@ -1,7 +1,9 @@
 package whisk
 
 import (
+	"cmp"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -57,68 +59,63 @@ func errorShowJSON(org, app, id string, s api.ErrorSample) map[string]any {
 }
 
 func errorShowLines(id string, s api.ErrorSample, now time.Time) []string {
-	title, status := s.Message, ""
-	var out []string
-	if g := s.Group; g != nil {
-		if g.Title != "" {
-			title = g.Title
-		}
-		status = g.Status
-		out = append(out, title,
-			fmt.Sprintf("Group %s, %s: %d time%s (%d user%s), first seen %s, last seen %s.", id, orWord(g.Status, "status unknown"),
-				g.Count, plural(g.Count), g.Users, plural(g.Users), agoAt(g.FirstSeen, now), agoAt(g.LastSeen, now)))
-		if g.Culprit != "" {
-			out = append(out, "Where: "+g.Culprit)
-		}
-	} else {
-		out = append(out, orWord(title, "Error group "+id))
-	}
+	title, heading := errorHeading(id, s, now)
+	message := lo.Ternary(s.Message != "" && s.Message != title, []string{"Message: " + s.Message}, nil)
+	return slices.Concat(heading,
+		[]string{"", fmt.Sprintf("Newest occurrence %s, %s (%s).", orDash(s.ID), agoAt(s.At, now), stamp(s.At))},
+		message,
+		[]string{errorRequestLine(s.RequestID), ""},
+		stackLines(s.Frames),
+		recentLines(s.Recent),
+		[]string{"", errorNextStep(id, s.Group)})
+}
 
-	out = append(out, "", fmt.Sprintf("Newest occurrence %s, %s (%s).", orDash(s.ID), agoAt(s.At, now), stamp(s.At)))
-	if s.Message != "" && s.Message != title {
-		out = append(out, "Message: "+s.Message)
+func errorRequestLine(id string) string {
+	if id == "" {
+		return "Request: none recorded. Tag the error with request_id from the X-Whisk-Request-Id header, as the templates' error handlers do."
 	}
-	if s.RequestID != "" {
-		out = append(out, fmt.Sprintf("Request: %s. Its trace: whisk traces show %s. Its log lines: whisk logs --grep %s.", s.RequestID, s.RequestID, s.RequestID))
-	} else {
-		out = append(out, "Request: none recorded. Tag the error with request_id from the X-Whisk-Request-Id header, as the templates' error handlers do.")
-	}
+	return fmt.Sprintf("Request: %s. Its trace: whisk traces show %s. Its log lines: whisk logs --grep %s.", id, id, id)
+}
 
-	out = append(out, "")
-	if len(s.Frames) == 0 {
-		out = append(out, "No stack: the error carried none.")
-	} else {
-		out = append(out, "Stack, innermost last (> is the app's own code):")
-		for _, f := range s.Frames {
-			mark := " "
-			if f.InApp {
-				mark = ">"
-			}
-			out = append(out, "  "+mark+" "+frameText(f))
-		}
+func errorHeading(id string, s api.ErrorSample, now time.Time) (string, []string) {
+	g := s.Group
+	if g == nil {
+		return s.Message, []string{orWord(s.Message, "Error group "+id)}
 	}
+	title := cmp.Or(g.Title, s.Message)
+	seen := fmt.Sprintf("Group %s, %s: %d time%s (%d user%s), first seen %s, last seen %s.", id, orWord(g.Status, "status unknown"),
+		g.Count, plural(g.Count), g.Users, plural(g.Users), agoAt(g.FirstSeen, now), agoAt(g.LastSeen, now))
+	where := lo.Ternary(g.Culprit != "", []string{"Where: " + g.Culprit}, nil)
+	return title, slices.Concat([]string{title, seen}, where)
+}
 
-	if len(s.Recent) > 0 {
-		out = append(out, "", "Recent occurrences, newest first:")
-		for _, o := range s.Recent {
-			out = append(out, fmt.Sprintf("  %-20s  %-26s  %s", stamp(o.At), orDash(o.RequestID), truncate(o.Message, 60)))
-		}
+func stackLines(frames []api.ErrorFrame) []string {
+	if len(frames) == 0 {
+		return []string{"No stack: the error carried none."}
 	}
+	return slices.Concat([]string{"Stack, innermost last (> is the app's own code):"}, lo.Map(frames, func(f api.ErrorFrame, _ int) string {
+		return "  " + lo.Ternary(f.InApp, ">", " ") + " " + frameText(f)
+	}))
+}
 
-	out = append(out, "")
-	if status == "resolved" {
-		out = append(out, fmt.Sprintf("It is resolved: it comes back as unresolved if it happens again. whisk errors --ignore %s stops it showing.", id))
-	} else {
-		out = append(out, fmt.Sprintf("Once it is fixed: whisk errors --resolve %s. To stop it showing: whisk errors --ignore %s.", id, id))
+func recentLines(recent []api.ErrorOccurrence) []string {
+	if len(recent) == 0 {
+		return nil
 	}
-	return out
+	return slices.Concat([]string{"", "Recent occurrences, newest first:"}, lo.Map(recent, func(o api.ErrorOccurrence, _ int) string {
+		return fmt.Sprintf("  %-20s  %-26s  %s", stamp(o.At), orDash(o.RequestID), truncate(o.Message, 60))
+	}))
+}
+
+func errorNextStep(id string, group *api.ErrorGroup) string {
+	if group != nil && group.Status == "resolved" {
+		return fmt.Sprintf("It is resolved: it comes back as unresolved if it happens again. whisk errors --ignore %s stops it showing.", id)
+	}
+	return fmt.Sprintf("Once it is fixed: whisk errors --resolve %s. To stop it showing: whisk errors --ignore %s.", id, id)
 }
 
 func frameText(f api.ErrorFrame) string {
-	where := f.File
-	if where != "" && f.Line > 0 {
-		where = fmt.Sprintf("%s:%d", where, f.Line)
-	}
+	where := frameWhere(f)
 	switch {
 	case f.Function != "" && where != "":
 		return f.Function + "  " + where
@@ -128,6 +125,13 @@ func frameText(f api.ErrorFrame) string {
 		return where
 	}
 	return "(a frame with no name)"
+}
+
+func frameWhere(f api.ErrorFrame) string {
+	if f.File != "" && f.Line > 0 {
+		return fmt.Sprintf("%s:%d", f.File, f.Line)
+	}
+	return f.File
 }
 
 func stamp(t time.Time) string {

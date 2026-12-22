@@ -75,7 +75,7 @@ func TestForkRules(t *testing.T) {
 			var got []found
 			skips := 0
 			for _, rule := range []func(Repo, Context) outcome{w170, w171, w172, w173} {
-				o := rule(tc.repo, Context{})
+				o := rule(withParsed(tc.repo), Context{})
 				for _, f := range o.findings {
 					got = append(got, found{f.Rule, f.File, f.Message})
 					if f.Fix == "" {

@@ -48,3 +48,10 @@ func (i *internal) jobHeaders(r *http.Request) {
 		r.Header.Set(kv[0], kv[1])
 	}
 }
+
+func stripIdentityHeaders(h http.Header, ownDelivery bool) {
+	h.Del(stubDeliveryMarker)
+	for _, name := range foreignIdentity(h, ownDelivery) {
+		h.Del(name)
+	}
+}

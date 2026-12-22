@@ -1,6 +1,7 @@
 package connect
 
 import (
+	"cmp"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
@@ -10,7 +11,10 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"slices"
 	"strings"
+
+	"github.com/whisk-run/contract/over"
 )
 
 type SignIn struct {
@@ -46,79 +50,116 @@ var paramName = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,64}$`)
 var reservedParams = map[string]bool{"response_type": true, "client_id": true, "redirect_uri": true, "scope": true, "state": true, "code_challenge": true, "code_challenge_method": true}
 
 func (s SignIn) withDefaults() SignIn {
-	if s.ClientAuth == "" {
-		s.ClientAuth = ClientAuthBasic
+	return SignIn{
+		Label:        s.Label,
+		Authorize:    s.Authorize,
+		Token:        s.Token,
+		ClientID:     s.ClientID,
+		ClientSecret: s.ClientSecret,
+		ClientAuth:   strings.ToLower(cmp.Or(s.ClientAuth, ClientAuthBasic)),
+		Scopes:       s.Scopes,
+		Params:       s.Params,
+		Revoke:       s.Revoke,
 	}
-	s.ClientAuth = strings.ToLower(s.ClientAuth)
-	return s
 }
 
-func checkSignIn(c Connection, add func(string, string, ...any), tmpl func(string, string, Context)) {
+func checkSignIn(c Connection, at urls) checked {
 	s := c.Auth.SignIn
 	if s == nil {
-		return
+		return checked{}
 	}
-	if c.Auth.Token != nil {
-		add("/auth/sign_in", "a connection signs in or has a token step, not both")
+	return together(
+		found(
+			signInPlaceProblems(c.Auth),
+			checkAddressAt("/auth/sign_in/authorize", s.Authorize, at),
+			checkAddressAt("/auth/sign_in/token", s.Token, at),
+			checkSignInRevoke(s, at),
+		),
+		checkClientID(s.ClientID),
+		checkClientSecret(s.ClientSecret),
+		found(signInOptionProblems(s)),
+	)
+}
+
+func signInPlaceProblems(a Auth) []Problem {
+	unplaced := len(a.Headers) == 0 && len(a.Query) == 0 && len(a.Body) == 0
+	return slices.Concat(
+		problemIf(a.Token != nil, "/auth/sign_in", "a connection signs in or has a token step, not both"),
+		problemIf(unplaced, "/auth", "the sign-in's token is never placed; use {token} in a header or query value"),
+		problemIf(a.SignIn.Label != "" && !Label.MatchString(a.SignIn.Label), "/auth/sign_in/label", "the system's name in plain words, up to 40 characters, such as Xero"),
+	)
+}
+
+func signInOptionProblems(s *SignIn) []Problem {
+	return slices.Concat(
+		problemIf(s.ClientAuth != ClientAuthBasic && s.ClientAuth != ClientAuthForm, "/auth/sign_in/client_auth", "basic or form"),
+		checkScopes(s.Scopes),
+		checkParams(s.Params),
+	)
+}
+
+func checkAddressAt(path, address string, at urls) []Problem {
+	msg := at.problem(address)
+	return problemIf(msg != "", path, "%s", msg)
+}
+
+func checkSignInRevoke(s *SignIn, at urls) []Problem {
+	if s.Revoke == "" {
+		return nil
 	}
-	if len(c.Auth.Headers) == 0 && len(c.Auth.Query) == 0 && len(c.Auth.Body) == 0 {
-		add("/auth", "the sign-in's token is never placed; use {token} in a header or query value")
+	const path = "/auth/sign_in/revoke"
+	if msg := at.problem(s.Revoke); msg != "" {
+		return problem(path, "%s", msg)
 	}
-	if s.Label != "" && !Label.MatchString(s.Label) {
-		add("/auth/sign_in/label", "the system's name in plain words, up to 40 characters, such as Xero")
+	return problemIf(at.host(s.Revoke) != at.host(s.Token), path, "on the token address's own host, %s", at.host(s.Token))
+}
+
+func checkClientID(id string) checked {
+	if strings.TrimSpace(id) == "" {
+		return found(problem("/auth/sign_in/client_id", "the client ID of the system's app, such as {secret.XERO_CLIENT_ID}"))
 	}
-	if msg := checkURL(s.Authorize); msg != "" {
-		add("/auth/sign_in/authorize", "%s", msg)
+	return checkTemplate("/auth/sign_in/client_id", id, Context{})
+}
+
+func checkClientSecret(secret string) checked {
+	if secret == "" {
+		return checked{}
 	}
-	if msg := checkURL(s.Token); msg != "" {
-		add("/auth/sign_in/token", "%s", msg)
+	return checkTemplate("/auth/sign_in/client_secret", secret, Context{})
+}
+
+func checkScopes(scopes []string) []Problem {
+	backwards := over.MapAt(scopes, func(i int, _ string) int { return len(scopes) - 1 - i })
+	first := over.Table(backwards, func(i int) (string, int) { return scopes[i], i })
+	return slices.Concat(
+		problemIf(len(scopes) > MaxScopes, "/auth/sign_in/scopes", "at most %d scopes", MaxScopes),
+		slices.Concat(over.MapAt(scopes, func(i int, sc string) []Problem {
+			path := fmt.Sprintf("/auth/sign_in/scopes/%d", i)
+			return slices.Concat(
+				problemIf(len(sc) > MaxScope || !scopeToken.MatchString(sc), path, "1 to %d characters without spaces, quotes or backslashes", MaxScope),
+				problemIf(first[sc] < i, path, "%s is listed twice", sc),
+			)
+		})...),
+	)
+}
+
+func checkParams(params map[string]string) []Problem {
+	return slices.Concat(
+		problemIf(len(params) > MaxSignInParams, "/auth/sign_in/params", "at most %d parameters", MaxSignInParams),
+		over.Flat(sortedKeys(params), func(k string) []Problem { return checkParam(k, params[k]) }),
+	)
+}
+
+func checkParam(k, v string) []Problem {
+	p := "/auth/sign_in/params/" + escapePointer(k)
+	value := problemIf(v == "" || len(v) > MaxParam || strings.ContainsAny(v, "\r\n"), p, "a value of 1 to %d characters on one line", MaxParam)
+	switch {
+	case !paramName.MatchString(k):
+		return slices.Concat(problem(p, "a parameter name: letters, digits, _, . and -"), value)
+	case reservedParams[k]:
+		return slices.Concat(problem(p, "Whisk sets %s itself", k), value)
 	}
-	if s.Revoke != "" {
-		if msg := checkURL(s.Revoke); msg != "" {
-			add("/auth/sign_in/revoke", "%s", msg)
-		} else if hostOf(s.Revoke) != hostOf(s.Token) {
-			add("/auth/sign_in/revoke", "on the token address's own host, %s", hostOf(s.Token))
-		}
-	}
-	if strings.TrimSpace(s.ClientID) == "" {
-		add("/auth/sign_in/client_id", "the client ID of the system's app, such as {secret.XERO_CLIENT_ID}")
-	} else {
-		tmpl("/auth/sign_in/client_id", s.ClientID, Context{})
-	}
-	if s.ClientSecret != "" {
-		tmpl("/auth/sign_in/client_secret", s.ClientSecret, Context{})
-	}
-	if s.ClientAuth != ClientAuthBasic && s.ClientAuth != ClientAuthForm {
-		add("/auth/sign_in/client_auth", "basic or form")
-	}
-	if len(s.Scopes) > MaxScopes {
-		add("/auth/sign_in/scopes", "at most %d scopes", MaxScopes)
-	}
-	seen := map[string]bool{}
-	for i, sc := range s.Scopes {
-		if len(sc) > MaxScope || !scopeToken.MatchString(sc) {
-			add(fmt.Sprintf("/auth/sign_in/scopes/%d", i), "1 to %d characters without spaces, quotes or backslashes", MaxScope)
-		}
-		if seen[sc] {
-			add(fmt.Sprintf("/auth/sign_in/scopes/%d", i), "%s is listed twice", sc)
-		}
-		seen[sc] = true
-	}
-	if len(s.Params) > MaxSignInParams {
-		add("/auth/sign_in/params", "at most %d parameters", MaxSignInParams)
-	}
-	for _, k := range sortedKeys(s.Params) {
-		p := "/auth/sign_in/params/" + escapePointer(k)
-		switch {
-		case !paramName.MatchString(k):
-			add(p, "a parameter name: letters, digits, _, . and -")
-		case reservedParams[k]:
-			add(p, "Whisk sets %s itself", k)
-		}
-		if v := s.Params[k]; v == "" || len(v) > MaxParam || strings.ContainsAny(v, "\r\n") {
-			add(p, "a value of 1 to %d characters on one line", MaxParam)
-		}
-	}
+	return value
 }
 
 func SignInHash(c Connection) string {
@@ -136,20 +177,23 @@ func Challenge(verifier string) string {
 }
 
 func AuthorizeURL(s SignIn, clientID, redirect, state, verifier string) string {
-	q := url.Values{}
-	for k, v := range s.Params {
-		q.Set(k, v)
+	params := over.Table(sortedKeys(s.Params), func(k string) (string, []string) { return k, []string{s.Params[k]} })
+	asked := map[string][]string{
+		"response_type":         {"code"},
+		"client_id":             {clientID},
+		"redirect_uri":          {redirect},
+		"state":                 {state},
+		"code_challenge":        {Challenge(verifier)},
+		"code_challenge_method": {"S256"},
 	}
-	q.Set("response_type", "code")
-	q.Set("client_id", clientID)
-	q.Set("redirect_uri", redirect)
-	if len(s.Scopes) > 0 {
-		q.Set("scope", strings.Join(s.Scopes, " "))
+	return s.Authorize + "?" + url.Values(overlaid(overlaid(params, asked), scopeParam(s.Scopes))).Encode()
+}
+
+func scopeParam(scopes []string) map[string][]string {
+	if len(scopes) == 0 {
+		return nil
 	}
-	q.Set("state", state)
-	q.Set("code_challenge", Challenge(verifier))
-	q.Set("code_challenge_method", "S256")
-	return s.Authorize + "?" + q.Encode()
+	return map[string][]string{"scope": {strings.Join(scopes, " ")}}
 }
 
 type Client struct {
@@ -157,40 +201,30 @@ type Client struct {
 	Secret string
 }
 
-func RenderClient(s SignIn, env Env) (Client, error) {
-	env.Request, env.Token = nil, ""
-	id, err := render(s.ClientID, Context{}, env)
-	if err != nil {
-		return Client{}, err
-	}
-	out := Client{ID: id}
-	if s.ClientSecret != "" {
-		if out.Secret, err = render(s.ClientSecret, Context{}, env); err != nil {
-			return Client{}, err
-		}
-	}
-	return out, nil
+func SignInRequest(s SignIn, client Client, to string, form url.Values) TokenRequest {
+	how := s.withDefaults().ClientAuth
+	basic := how == ClientAuthBasic && client.Secret != ""
+	sent := overlaid(form, clientFields(client, basic))
+	h := overlaid(authorization(client, basic), map[string][]string{"Content-Type": {formType}, "Accept": {"application/json"}})
+	return TokenRequest{Method: http.MethodPost, URL: to, Headers: h, Body: []byte(url.Values(sent).Encode())}
 }
 
-func SignInRequest(s SignIn, client Client, to string, form url.Values) TokenRequest {
-	s = s.withDefaults()
-	f := url.Values{}
-	for k, v := range form {
-		f[k] = v
-	}
-	h := http.Header{}
+func clientFields(client Client, basic bool) map[string][]string {
 	switch {
-	case s.ClientAuth == ClientAuthBasic && client.Secret != "":
-		h.Set("Authorization", "Basic "+base64.StdEncoding.EncodeToString([]byte(url.QueryEscape(client.ID)+":"+url.QueryEscape(client.Secret))))
-	default:
-		f.Set("client_id", client.ID)
-		if client.Secret != "" {
-			f.Set("client_secret", client.Secret)
-		}
+	case basic:
+		return nil
+	case client.Secret == "":
+		return map[string][]string{"client_id": {client.ID}}
 	}
-	h.Set("Content-Type", "application/x-www-form-urlencoded")
-	h.Set("Accept", "application/json")
-	return TokenRequest{Method: http.MethodPost, URL: to, Headers: h, Body: []byte(f.Encode())}
+	return map[string][]string{"client_id": {client.ID}, "client_secret": {client.Secret}}
+}
+
+func authorization(client Client, basic bool) map[string][]string {
+	if !basic {
+		return nil
+	}
+	pair := url.QueryEscape(client.ID) + ":" + url.QueryEscape(client.Secret)
+	return map[string][]string{"Authorization": {"Basic " + base64.StdEncoding.EncodeToString([]byte(pair))}}
 }
 
 func ExchangeForm(code, redirect, verifier string) url.Values {
@@ -214,31 +248,29 @@ type Signed struct {
 
 var ErrNoAccessToken = errors.New("the answer has no access token")
 
-func ReadSignIn(body []byte) (Signed, error) {
-	var doc struct {
-		Access    string          `json:"access_token"`
-		Refresh   string          `json:"refresh_token"`
-		ExpiresIn json.RawMessage `json:"expires_in"`
-		Scope     string          `json:"scope"`
-	}
-	if err := json.Unmarshal(body, &doc); err != nil {
-		return Signed{}, errors.New("the answer is not JSON")
-	}
-	if doc.Access == "" || strings.ContainsAny(doc.Access, "\r\n") || strings.ContainsAny(doc.Refresh, "\r\n") {
+func signedFrom(doc signInAnswer, seconds float64) (Signed, error) {
+	if !usableTokens(doc.Access, doc.Refresh) {
 		return Signed{}, ErrNoAccessToken
 	}
-	out := Signed{Access: doc.Access, Refresh: doc.Refresh, Scopes: strings.Fields(doc.Scope)}
-	var n float64
-	if json.Unmarshal(doc.ExpiresIn, &n) != nil {
-		var s string
-		if json.Unmarshal(doc.ExpiresIn, &s) == nil {
-			_, _ = fmt.Sscanf(s, "%g", &n)
-		}
+	return Signed{Access: doc.Access, Refresh: doc.Refresh, Scopes: strings.Fields(doc.Scope), ExpiresIn: lifetimeOf(seconds)}, nil
+}
+
+type signInAnswer struct {
+	Access    string          `json:"access_token"`
+	Refresh   string          `json:"refresh_token"`
+	ExpiresIn json.RawMessage `json:"expires_in"`
+	Scope     string          `json:"scope"`
+}
+
+func usableTokens(access, refresh string) bool {
+	return access != "" && !strings.ContainsAny(access, "\r\n") && !strings.ContainsAny(refresh, "\r\n")
+}
+
+func lifetimeOf(seconds float64) int {
+	if seconds > 0 {
+		return int(min(seconds, 10*365*86400))
 	}
-	if n > 0 {
-		out.ExpiresIn = int(min(n, 10*365*86400))
-	}
-	return out, nil
+	return 0
 }
 
 type TokenError struct {
@@ -276,13 +308,9 @@ func ReadTokenError(body []byte) TokenError {
 }
 
 func (e TokenError) String() string {
-	parts := []string{}
-	for _, p := range []struct{ label, v string }{{"", e.Error}, {"", e.Code}, {"correlation id ", e.Correlation}, {"trace id ", e.Trace}} {
-		if p.v != "" {
-			parts = append(parts, p.label+p.v)
-		}
-	}
-	return strings.Join(parts, ", ")
+	labelled := []struct{ label, v string }{{"", e.Error}, {"", e.Code}, {"correlation id ", e.Correlation}, {"trace id ", e.Trace}}
+	parts := over.Keep(labelled, func(p struct{ label, v string }) bool { return p.v != "" })
+	return strings.Join(over.Map(parts, func(p struct{ label, v string }) string { return p.label + p.v }), ", ")
 }
 
 func (e TokenError) Hint() string {
@@ -320,15 +348,10 @@ type SignInSummary struct {
 	Revokes bool     `json:"revokes"`
 }
 
-func describeSignIn(s *SignIn) *SignInSummary {
+func describeSignIn(s *SignIn, at urls) *SignInSummary {
 	if s == nil {
 		return nil
 	}
-	h := hostOf(s.Authorize)
-	scopes := append([]string{}, s.Scopes...)
-	label := s.Label
-	if label == "" {
-		label = h
-	}
-	return &SignInSummary{Host: h, Label: label, Scopes: scopes, Revokes: s.Revoke != ""}
+	h := at.host(s.Authorize)
+	return &SignInSummary{Host: h, Label: cmp.Or(s.Label, h), Scopes: append([]string{}, s.Scopes...), Revokes: s.Revoke != ""}
 }

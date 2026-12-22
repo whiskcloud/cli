@@ -1,10 +1,13 @@
 package webhook
 
 import (
+	"cmp"
 	"errors"
 	"net/http"
 	"net/url"
 	"regexp"
+
+	"github.com/whisk-run/contract/over"
 )
 
 type Handshake struct {
@@ -18,12 +21,7 @@ func echoable(v string) bool {
 	if len(v) == 0 || len(v) > 1024 {
 		return false
 	}
-	for i := 0; i < len(v); i++ {
-		if v[i] < 0x21 || v[i] > 0x7e {
-			return false
-		}
-	}
-	return true
+	return over.First(0, len(v), func(i int) bool { return v[i] < 0x21 || v[i] > 0x7e }) == len(v)
 }
 
 func (h Handshake) Check() error {
@@ -37,10 +35,7 @@ func (h Handshake) Check() error {
 }
 
 func (h Handshake) Echo(method string, q url.Values) (text string, ok bool) {
-	want := h.Method
-	if want == "" {
-		want = http.MethodPost
-	}
+	want := cmp.Or(h.Method, http.MethodPost)
 	vs := q[h.Query]
 	if method != want || len(vs) != 1 || !echoable(vs[0]) {
 		return "", false

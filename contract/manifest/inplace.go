@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"maps"
 	"slices"
+
+	"github.com/whisk-run/contract/over"
 )
 
 var inPlaceKeys = []string{"accepted_callers", "calls", "category", "description", "redirects", "routes", "title"}
@@ -16,12 +18,5 @@ func SameContainer(before, after map[string]json.RawMessage) bool {
 }
 
 func containerKeys(fields map[string]json.RawMessage) []string {
-	all := slices.Sorted(maps.Keys(fields))
-	out := make([]string, 0, len(all))
-	for _, k := range all {
-		if !slices.Contains(inPlaceKeys, k) {
-			out = append(out, k)
-		}
-	}
-	return out
+	return over.Keep(slices.Sorted(maps.Keys(fields)), func(k string) bool { return !slices.Contains(inPlaceKeys, k) })
 }

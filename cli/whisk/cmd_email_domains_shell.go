@@ -5,26 +5,82 @@ package whisk
 import (
 	"fmt"
 	"io"
+	"time"
 
 	"github.com/spf13/cobra"
 
 	"github.com/whisk-run/cli/internal/api"
 	"github.com/whisk-run/cli/internal/output"
+	"github.com/whisk-run/contract/apitypes"
 	"github.com/whisk-run/contract/endpoints"
 )
 
 func emailDomainsCmd(s *session) *cobra.Command {
-	domains := &cobra.Command{
-		Use:   "domains",
-		Short: "The business's own domains its apps send mail from",
-		Long: `A sending domain lets the business's apps send from an address of its own, such as
-orders@mail.yourbusiness.com, instead of the business's address on Whisk's domain. Add it, create
-the DNS records it prints at the domain's DNS host, then verify it; an app's mail then names a
-from address at it, or whisk email domains set makes one address the sender of mail that names none.
-Adding, verifying, changing and removing need an owner or admin.`,
-	}
+	domains := emailDomainsCommand()
 	domains.AddCommand(emailDomainsListCmd(s), emailDomainsAddCmd(s), emailDomainsVerifyCmd(s), emailDomainsSetCmd(s), emailDomainsRemoveCmd(s))
 	return domains
+}
+
+func (s *session) emailDomainNamed(client *api.Client, org, name, fix string) (api.EmailDomain, error) {
+	all, err := client.EmailDomains(s.ctx, org)
+	if err != nil {
+		return api.EmailDomain{}, wrap(err)
+	}
+	d, ok := findEmailDomain(all, name)
+	if !ok {
+		return api.EmailDomain{}, emailDomainNotFound(org, emailDomainName(name), fix)
+	}
+	return d, nil
+}
+
+func emailDomainsListCmd(s *session) *cobra.Command {
+	return emailDomainsListCommand(func(cmd *cobra.Command, args []string) error {
+		client, org, err := s.orgClient()
+		if err != nil {
+			return err
+		}
+		all, err := client.EmailDomains(s.ctx, org)
+		if err != nil {
+			return wrap(err)
+		}
+		s.printer.Result(map[string]any{"org": org, "domains": all}, func(w io.Writer) { s.printBlocks(w, emailDomainListBlocks(org, all, time.Local)) })
+		return nil
+	})
+}
+
+func emailDomainsAddCmd(s *session) *cobra.Command {
+	return emailDomainsAddCommand(func(cmd *cobra.Command, args []string) error {
+		client, org, err := s.orgClient()
+		if err != nil {
+			return err
+		}
+		d, err := api.Send(s.ctx, client, endpoints.AddEmailDomain, apitypes.AddEmailDomainRequest{Domain: emailDomainName(args[0])}, org)
+		if err != nil {
+			return wrap(err)
+		}
+		s.printer.Result(map[string]any{"org": org, "domain": d, "records": emailDomainRecords(d)}, func(w io.Writer) { s.printBlocks(w, emailDomainBlocks(d)) })
+		return nil
+	})
+}
+
+func emailDomainsVerifyCmd(s *session) *cobra.Command {
+	return emailDomainsVerifyCommand(func(cmd *cobra.Command, args []string) error {
+		client, org, err := s.orgClient()
+		if err != nil {
+			return err
+		}
+		name := emailDomainName(args[0])
+		found, err := s.emailDomainNamed(client, org, name, "Run whisk email domains add "+name+" first; whisk email domains list shows the sending domains.")
+		if err != nil {
+			return err
+		}
+		d, err := api.Call(s.ctx, client, endpoints.VerifyEmailDomain, org, found.ID)
+		if err != nil {
+			return wrap(err)
+		}
+		s.printer.Result(map[string]any{"org": org, "domain": d, "records": emailDomainRecords(d)}, func(w io.Writer) { s.printBlocks(w, emailDomainBlocks(d)) })
+		return nil
+	})
 }
 
 func emailDomainsSetCmd(s *session) *cobra.Command {
@@ -61,4 +117,24 @@ func (s *session) setEmailDomain(cmd *cobra.Command, args []string) error {
 	}
 	s.printer.Result(map[string]any{"org": org, "domain": d}, func(w io.Writer) { fmt.Fprintln(w, emailDomainSays(d)) })
 	return nil
+}
+
+func emailDomainsRemoveCmd(s *session) *cobra.Command {
+	return emailDomainsRemoveCommand(func(cmd *cobra.Command, args []string) error {
+		client, org, err := s.orgClient()
+		if err != nil {
+			return err
+		}
+		d, err := s.emailDomainNamed(client, org, args[0], "whisk email domains list shows the sending domains.")
+		if err != nil {
+			return err
+		}
+		if err := api.Exec(s.ctx, client, endpoints.DeleteEmailDomain, org, d.ID); err != nil {
+			return wrap(err)
+		}
+		s.printer.Result(map[string]any{"org": org, "domain": d.Domain, "removed": true}, func(w io.Writer) {
+			s.printBlocks(w, []reportBlock{{Text: fmt.Sprintf("Removed %s. Nothing is sent from it now; its DNS records can be deleted.", d.Domain)}})
+		})
+		return nil
+	})
 }

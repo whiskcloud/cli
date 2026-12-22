@@ -1,11 +1,9 @@
 package stub
 
 import (
-	"bytes"
 	"errors"
 	"fmt"
-	"image"
-	"image/png"
+	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
@@ -19,34 +17,6 @@ const stubKeyGeneration = 1
 
 func mediaPath(path string) bool {
 	return strings.HasPrefix(path, "/.whisk/img/") || strings.HasPrefix(path, "/.whisk/media/") || strings.HasPrefix(path, "/.whisk/file/")
-}
-
-func (s *stub) judgeLink(path string, q url.Values, now time.Time) (time.Time, *werrors.Body) {
-	invalid := func(msg string) *werrors.Body {
-		b := werrors.New("MEDIA_LINK_INVALID", msg, "Use the link exactly as POST …/uploads/links answered it, changing nothing in its query; ask for another size with a new link.", nil)
-		return &b
-	}
-	resource, ok := medialink.Resource(path, q)
-	if !ok {
-		return time.Time{}, invalid("This address cannot be signed.")
-	}
-	c, err := medialink.Parse(q)
-	if err != nil {
-		return time.Time{}, invalid("The link's exp, kid or sig is missing or malformed.")
-	}
-	if c.Key != stubKeyGeneration {
-		return time.Time{}, invalid("The link was signed with a key this app has since replaced.")
-	}
-	switch err := medialink.Verify(s.mediaKey, s.appID, resource, c, now); {
-	case errors.Is(err, medialink.ErrExpired):
-		at := time.Unix(c.Expires, 0).UTC()
-		b := werrors.New("MEDIA_LINK_EXPIRED", "This link expired at "+at.Format(time.RFC3339)+".",
-			"Draw the page again: the app issues a fresh link with POST …/uploads/links each time it shows the file.", map[string]any{"expired_at": at})
-		return time.Time{}, &b
-	case err != nil:
-		return time.Time{}, invalid("The link's signature does not match what it asks for: it was changed, or it was made for another size, file or app.")
-	}
-	return time.Unix(c.Expires, 0), nil
 }
 
 func stubImageSize(q url.Values) (int, int, error) {
@@ -78,16 +48,6 @@ func stubImageSize(q url.Values) (int, int, error) {
 		return max(1, high*4/3), high, nil
 	}
 	return wide, high, nil
-}
-
-func greyPNG(wide, high int) []byte {
-	img := image.NewGray(image.Rect(0, 0, wide, high))
-	for i := range img.Pix {
-		img.Pix[i] = 0xc8
-	}
-	var buf bytes.Buffer
-	_ = png.Encode(&buf, img)
-	return buf.Bytes()
 }
 
 const (
@@ -134,12 +94,50 @@ func imageSizeBody(err error) werrors.Body {
 	return werrors.New("INVALID_REQUEST", err.Error(), "Ask for /.whisk/img/<id>?w=800, with w and h from 1 to 4096.", nil)
 }
 
-func mediaCacheControl(signed bool, expires, now time.Time) string {
-	maxAge := 300
-	if signed {
-		maxAge = min(maxAge, max(0, int(expires.Sub(now)/time.Second)))
+func linkInvalid(msg string) *werrors.Body {
+	b := werrors.New("MEDIA_LINK_INVALID", msg, "Use the link exactly as POST …/uploads/links answered it, changing nothing in its query; ask for another size with a new link.", nil)
+	return &b
+}
+
+func linkClaim(path string, q url.Values) (string, medialink.Claim, *werrors.Body) {
+	resource, ok := medialink.Resource(path, q)
+	if !ok {
+		return "", medialink.Claim{}, linkInvalid("This address cannot be signed.")
 	}
-	return fmt.Sprintf("private, max-age=%d", maxAge)
+	c, err := medialink.Parse(q)
+	if err != nil {
+		return "", c, linkInvalid("The link's exp, kid or sig is missing or malformed.")
+	}
+	if c.Key != stubKeyGeneration {
+		return "", c, linkInvalid("The link was signed with a key this app has since replaced.")
+	}
+	return resource, c, nil
+}
+
+func verifyRefusal(err error, expires time.Time) *werrors.Body {
+	switch {
+	case errors.Is(err, medialink.ErrExpired):
+		at := expires.UTC()
+		b := werrors.New("MEDIA_LINK_EXPIRED", "This link expired at "+at.Format(time.RFC3339)+".",
+			"Draw the page again: the app issues a fresh link with POST …/uploads/links each time it shows the file.", map[string]any{"expired_at": at})
+		return &b
+	case err != nil:
+		return linkInvalid("The link's signature does not match what it asks for: it was changed, or it was made for another size, file or app.")
+	}
+	return nil
+}
+
+func mediaCacheControl(signed bool, expires, now time.Time) string {
+	return fmt.Sprintf("private, max-age=%d", mediaMaxAge(signed, expires, now))
+}
+
+const unsignedMaxAge = 300
+
+func mediaMaxAge(signed bool, expires, now time.Time) int {
+	if !signed {
+		return unsignedMaxAge
+	}
+	return min(unsignedMaxAge, max(0, int(expires.Sub(now)/time.Second)))
 }
 
 func linksBodyInvalid() werrors.Body {
@@ -166,10 +164,7 @@ type linkPlan struct {
 }
 
 func planLink(i int, raw string, kind string, id string, q url.Values, addressErr error) (linkPlan, *werrors.Body) {
-	err := addressErr
-	if err == nil && kind == medialink.KindImage {
-		_, _, err = stubImageSize(q)
-	}
+	err := linkAddressError(kind, q, addressErr)
 	if err != nil {
 		b := werrors.New("INVALID_REQUEST", err.Error()+".",
 			"Send each address as the page writes it: /.whisk/img/<id>?w=800 for an image, /.whisk/media/<id> for video and audio.",
@@ -179,4 +174,73 @@ func planLink(i int, raw string, kind string, id string, q url.Values, addressEr
 	path, _, _ := strings.Cut(raw, "?")
 	resource, _ := medialink.Resource(path, q)
 	return linkPlan{ID: id, Raw: raw, Resource: resource}, nil
+}
+
+func linkAddressError(kind string, q url.Values, addressErr error) error {
+	if addressErr != nil || kind != medialink.KindImage {
+		return addressErr
+	}
+	_, _, err := stubImageSize(q)
+	return err
+}
+
+type mediaAsk struct {
+	method, path, requestURI      string
+	query                         url.Values
+	present, signedIn, navigation bool
+	refused                       *werrors.Body
+	expires, now                  time.Time
+}
+
+type mediaReply struct {
+	cache    string
+	location string
+	status   int
+	refusal  *werrors.Body
+	logged   string
+	wide     int
+	high     int
+}
+
+const (
+	replyRedirects = "redirect"
+	replyRefuses   = "refuse"
+	replyServes    = "serve"
+)
+
+func (reply mediaReply) way() string {
+	switch {
+	case reply.location != "":
+		return replyRedirects
+	case reply.refusal != nil:
+		return replyRefuses
+	}
+	return replyServes
+}
+
+func planMedia(ask mediaAsk) mediaReply {
+	switch mediaGate(ask.present, ask.refused, ask.signedIn, ask.navigation) {
+	case gateRefuseLink:
+		return mediaReply{cache: "no-store", status: http.StatusForbidden, refusal: ask.refused,
+			logged: fmt.Sprintf("%s %s -> 403 %s", ask.method, ask.path, ask.refused.Error.Code)}
+	case gateLogin:
+		return mediaReply{cache: "private, no-store", location: loginRedirect(ask.requestURI)}
+	case gateUnsigned:
+		unsigned := mediaUnsignedBody()
+		return mediaReply{cache: "private, no-store", status: http.StatusUnauthorized, refusal: &unsigned}
+	}
+	return servedMedia(ask)
+}
+
+func servedMedia(ask mediaAsk) mediaReply {
+	kept := mediaNotKept(ask.path)
+	if kept != nil {
+		return mediaReply{cache: "no-store", status: http.StatusNotFound, refusal: kept}
+	}
+	wide, high, err := stubImageSize(ask.query)
+	if err != nil {
+		body := imageSizeBody(err)
+		return mediaReply{cache: "no-store", status: http.StatusBadRequest, refusal: &body}
+	}
+	return mediaReply{cache: mediaCacheControl(ask.present, ask.expires, ask.now), wide: wide, high: high}
 }

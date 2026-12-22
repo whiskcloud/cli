@@ -88,3 +88,34 @@ func (a *api) decide(w http.ResponseWriter, r *http.Request, id string) {
 	a.stub.logf("approval %s %s by %s", id, req.Decision, actor["email"])
 	writeJSON(w, 200, ap)
 }
+
+func (a *api) flagsOn(w http.ResponseWriter, r *http.Request) {
+	authed := a.bearerOK(r)
+	if !authed {
+		writeError(w, r, 401, authRequired("The flags endpoint needs the service token.", "Send Authorization: Bearer $WHISK_SERVICE_TOKEN."))
+		return
+	}
+	writeJSON(w, 200, map[string]any{"flags": a.stub.flags})
+}
+
+func (a *api) proxyInngest(w http.ResponseWriter, r *http.Request) {
+	if a.inngest == nil {
+		writeError(w, r, 404, noEngineRouteBody(r.Method, r.URL.Path))
+		return
+	}
+	events := sendsEvents(r.Method, r.URL.Path)
+	if events {
+		a.observeRequest(r)
+	}
+	a.inngest.ServeHTTP(w, r)
+}
+
+func (a *api) observeRequest(r *http.Request) {
+	body, err := io.ReadAll(io.LimitReader(r.Body, 8<<20))
+	if err != nil {
+		return
+	}
+	a.stub.observeEvents(body)
+	r.Body = io.NopCloser(bytes.NewReader(body))
+	r.ContentLength = int64(len(body))
+}

@@ -99,7 +99,32 @@ func carry(ctx context.Context, local net.Conn, o Options) error {
 		return err
 	}
 	defer func() { _ = raw.Close() }()
+	remote, err := openProxy(ctx, raw, o, startup)
+	if err != nil {
+		return err
+	}
+	_ = local.SetDeadline(time.Time{})
+	_ = raw.SetDeadline(time.Time{})
+	relay(ctx, local, remote)
+	return nil
+}
+
+func openProxy(ctx context.Context, raw net.Conn, o Options, startup []byte) (*tls.Conn, error) {
 	_ = raw.SetDeadline(time.Now().Add(30 * time.Second))
+	if err := askTLS(raw); err != nil {
+		return nil, err
+	}
+	remote := tls.Client(raw, clientConfig(o.TLS, o.Name))
+	if err := remote.HandshakeContext(ctx); err != nil {
+		return nil, err
+	}
+	if _, err := remote.Write(startup); err != nil {
+		return nil, err
+	}
+	return remote, nil
+}
+
+func askTLS(raw io.ReadWriter) error {
 	if _, err := raw.Write(sslRequestMessage()); err != nil {
 		return err
 	}
@@ -107,18 +132,10 @@ func carry(ctx context.Context, local net.Conn, o Options) error {
 	if err != nil {
 		return err
 	}
-	if err := proxyAccepted(answer); err != nil {
-		return err
-	}
-	remote := tls.Client(raw, clientConfig(o.TLS, o.Name))
-	if err := remote.HandshakeContext(ctx); err != nil {
-		return err
-	}
-	if _, err := remote.Write(startup); err != nil {
-		return err
-	}
-	_ = local.SetDeadline(time.Time{})
-	_ = raw.SetDeadline(time.Time{})
+	return proxyAccepted(answer)
+}
+
+func relay(ctx context.Context, local, remote io.ReadWriter) {
 	done := make(chan struct{}, 2)
 	run.Spawn(ctx, "db connect: to the proxy", func(context.Context) error { _, _ = io.Copy(remote, local); done <- struct{}{}; return nil })
 	run.Spawn(ctx, "db connect: from the proxy", func(context.Context) error { _, _ = io.Copy(local, remote); done <- struct{}{}; return nil })
@@ -126,7 +143,6 @@ func carry(ctx context.Context, local net.Conn, o Options) error {
 	case <-done:
 	case <-ctx.Done():
 	}
-	return nil
 }
 
 func clientConfig(base *tls.Config, name string) *tls.Config {

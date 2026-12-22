@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/samber/lo"
+
 	"github.com/whisk-run/cli/internal/stack"
 	"github.com/whisk-run/contract/ownsignin"
 	"github.com/whisk-run/contract/sourcepath"
@@ -42,8 +43,7 @@ var envHelperPattern = regexp.MustCompile(`\b[A-Za-z_]*[eE]nv[A-Za-z_]*\(\s*["']
 
 func envReads(f File) []hit {
 	lang := stack.LangOf(f.Path)
-	pats := append([]*regexp.Regexp{envHelperPattern}, envReadPatterns[lang]...)
-	return matches(f, pats, 1)
+	return matches(f, slices.Concat([]*regexp.Regexp{envHelperPattern}, envReadPatterns[lang]), 1)
 }
 
 var nameLiteralPattern = regexp.MustCompile("[\"'`]" + envName + "[\"'`]")
@@ -65,48 +65,36 @@ var stepCallPatterns = map[stack.Lang][]*regexp.Regexp{
 }
 
 func stepCalls(f File) []hit {
-	var out []hit
-	for _, h := range matches(f, stepCallPatterns[stack.LangOf(f.Path)], 1) {
-		if strings.Contains(h.Name, "${") {
-			continue
-		}
-		h.Name = strings.TrimSuffix(h.Name, "/request")
-		out = append(out, h)
-	}
-	return out
+	return lo.FilterMap(matches(f, stepCallPatterns[stack.LangOf(f.Path)], 1), func(h hit, _ int) (hit, bool) {
+		return hit{Name: strings.TrimSuffix(h.Name, "/request"), File: h.File, Line: h.Line}, !strings.Contains(h.Name, "${")
+	})
 }
 
 type routeIdiom struct {
-	lang   stack.Lang
-	method string
-	build  func(quoted string) string
+	lang     stack.Lang
+	method   string
+	template string
 }
 
 var routeIdioms = []routeIdiom{
-	{stack.JS, "GET", func(p string) string { return `\.(?:get)\(\s*["'` + "`" + `]` + p + `["'` + "`" + `]` }},
-	{stack.JS, "POST", func(p string) string { return `\.(?:post)\(\s*["'` + "`" + `]` + p + `["'` + "`" + `]` }},
-	{stack.JS, "", func(p string) string {
-		return `\.(?:all|route|use|put|patch|delete)\(\s*["'` + "`" + `]` + p + `["'` + "`" + `]`
-	}},
-	{stack.JS, "", func(p string) string {
-		return `\.on\(\s*["'][A-Za-z]+["']\s*,\s*["'` + "`" + `]` + p + `["'` + "`" + `]`
-	}},
-	{stack.JS, "", func(p string) string {
-		return `\b(?:url|pathname|path)\s*===?\s*["'` + "`" + `]` + p + `["'` + "`" + `]|\bcase\s+["'` + "`" + `]` + p + `["'` + "`" + `]\s*:`
-	}},
-	{stack.PY, "GET", func(p string) string { return `\.(?:get)\(\s*["']` + p + `["']` }},
-	{stack.PY, "POST", func(p string) string { return `\.(?:post)\(\s*["']` + p + `["']` }},
-	{stack.PY, "", func(p string) string {
-		return `\.(?:route|api_route|add_api_route|add_url_rule|put|patch|delete)\(\s*["']` + p + `["']`
-	}},
-	{stack.PY, "", func(p string) string { return `\bpath\(\s*["']` + strings.TrimPrefix(p, `/`) + `/?["']` }},
-	{stack.GO, "GET", func(p string) string { return `\.(?:Get|GET)\(\s*"` + p + `"` }},
-	{stack.GO, "POST", func(p string) string { return `\.(?:Post|POST)\(\s*"` + p + `"` }},
-	{stack.GO, "", func(p string) string {
-		return `\b(?:Handle|HandleFunc|Route|Mount|Any|Put|Patch|Delete)\(\s*"` + p + `"`
-	}},
-	{stack.GO, "", func(p string) string { return `\b(?:Handle|HandleFunc)\(\s*"[A-Z]+ ` + p + `"` }},
-	{stack.GO, "", func(p string) string { return `\.Method\(\s*"[A-Z]+"\s*,\s*"` + p + `"` }},
+	{stack.JS, "GET", `\.(?:get)\(\s*["'` + "`" + `]{path}["'` + "`" + `]`},
+	{stack.JS, "POST", `\.(?:post)\(\s*["'` + "`" + `]{path}["'` + "`" + `]`},
+	{stack.JS, "", `\.(?:all|route|use|put|patch|delete)\(\s*["'` + "`" + `]{path}["'` + "`" + `]`},
+	{stack.JS, "", `\.on\(\s*["'][A-Za-z]+["']\s*,\s*["'` + "`" + `]{path}["'` + "`" + `]`},
+	{stack.JS, "", `\b(?:url|pathname|path)\s*===?\s*["'` + "`" + `]{path}["'` + "`" + `]|\bcase\s+["'` + "`" + `]{path}["'` + "`" + `]\s*:`},
+	{stack.PY, "GET", `\.(?:get)\(\s*["']{path}["']`},
+	{stack.PY, "POST", `\.(?:post)\(\s*["']{path}["']`},
+	{stack.PY, "", `\.(?:route|api_route|add_api_route|add_url_rule|put|patch|delete)\(\s*["']{path}["']`},
+	{stack.PY, "", `\bpath\(\s*["']{relative}/?["']`},
+	{stack.GO, "GET", `\.(?:Get|GET)\(\s*"{path}"`},
+	{stack.GO, "POST", `\.(?:Post|POST)\(\s*"{path}"`},
+	{stack.GO, "", `\b(?:Handle|HandleFunc|Route|Mount|Any|Put|Patch|Delete)\(\s*"{path}"`},
+	{stack.GO, "", `\b(?:Handle|HandleFunc)\(\s*"[A-Z]+ {path}"`},
+	{stack.GO, "", `\.Method\(\s*"[A-Z]+"\s*,\s*"{path}"`},
+}
+
+func idiomPattern(template, quoted string) string {
+	return strings.ReplaceAll(strings.ReplaceAll(template, "{path}", quoted), "{relative}", strings.TrimPrefix(quoted, `/`))
 }
 
 var anyRoutePattern = map[stack.Lang]*regexp.Regexp{
@@ -130,43 +118,25 @@ func routeFound(r Repo, routePath, method string) (found, anyRouter bool) {
 }
 
 func routeFiles(r Repo, routePath, method string) []File {
-	quoted := regexp.QuoteMeta(routePath)
-	var out []File
-	for _, lang := range []stack.Lang{stack.JS, stack.PY, stack.GO} {
-		files := r.Code(lang)
-		for _, idiom := range routeIdioms {
-			if idiom.lang != lang || (idiom.method != "" && idiom.method != method) {
-				continue
-			}
-			re := regexp.MustCompile(idiom.build(quoted))
-			for _, f := range files {
-				if re.Match(f.Content) && !hasPath(out, f.Path) {
-					out = append(out, f)
-				}
-			}
-		}
-	}
-	if len(out) > 0 {
-		return out
+	if written := writtenRoutes(r, regexp.QuoteMeta(routePath), method); len(written) > 0 {
+		return written
 	}
 	code := r.AllCode()
-	for _, p := range templateFiles(routeTemplates(code), routePath, method) {
-		for _, f := range code {
-			if f.Path == p {
-				out = append(out, f)
-			}
-		}
-	}
-	return out
+	return lo.FlatMap(templateFiles(routeTemplates(code), routePath, method), func(p string, _ int) []File {
+		return lo.Filter(code, func(f File, _ int) bool { return f.Path == p })
+	})
 }
 
-func hasPath(files []File, p string) bool {
-	for _, f := range files {
-		if f.Path == p {
-			return true
-		}
-	}
-	return false
+func writtenRoutes(r Repo, quoted, method string) []File {
+	found := lo.FlatMap([]stack.Lang{stack.JS, stack.PY, stack.GO}, func(lang stack.Lang, _ int) []File {
+		files := r.Code(lang)
+		idioms := lo.Filter(routeIdioms, func(i routeIdiom, _ int) bool { return i.lang == lang && (i.method == "" || i.method == method) })
+		return lo.FlatMap(idioms, func(i routeIdiom, _ int) []File {
+			re := regexp.MustCompile(idiomPattern(i.template, quoted))
+			return lo.Filter(files, func(f File, _ int) bool { return re.Match(f.Content) })
+		})
+	})
+	return lo.UniqBy(found, func(f File) string { return f.Path })
 }
 
 func fileRouteExists(r Repo, routePath string) bool {
@@ -204,7 +174,7 @@ func portRead(r Repo) (bool, string) {
 		}
 	}
 	for _, name := range dockerfiles(r) {
-		for _, line := range instructions(r.Read(name)) {
+		for _, line := range instructions(r) {
 			if (strings.HasPrefix(line, "CMD") || strings.HasPrefix(line, "ENTRYPOINT")) && strings.Contains(line, "$PORT") || strings.Contains(line, "${PORT") {
 				return true, name
 			}
@@ -240,57 +210,49 @@ func writesOutsideTmp(r Repo) []hit {
 }
 
 func dockerfiles(r Repo) []string {
-	name := "Dockerfile"
-	if r.ManifestErr == nil && r.Manifest.Build.Dockerfile != "" {
-		name = r.Manifest.Build.Dockerfile
-	}
+	name := dockerfileName(r)
 	if r.Has(name) {
 		return []string{name}
 	}
 	return nil
 }
 
-func instructions(src []byte) []string {
-	lines := instructionLines(src)
-	out := make([]string, len(lines))
-	for i, in := range lines {
-		out[i] = in.Text
+func dockerfileName(r Repo) string {
+	if r.ManifestErr == nil && r.Manifest.Build.Dockerfile != "" {
+		return r.Manifest.Build.Dockerfile
 	}
-	return out
+	return "Dockerfile"
+}
+
+func instructions(r Repo) []string {
+	return lo.Map(r.parsed.dockerfile, func(in instruction, _ int) string { return in.Text })
 }
 
 func literalFound(r Repo, value string) bool {
 	re := regexp.MustCompile(`["'` + "`" + `]` + regexp.QuoteMeta(value) + `["'` + "`" + `]`)
-	for _, f := range r.AllCode() {
-		if re.Match(stripComments(stack.LangOf(f.Path), f.Content)) {
-			return true
-		}
-	}
-	return false
+	return slices.ContainsFunc(r.AllCode(), func(f File) bool { return re.Match(stripComments(stack.LangOf(f.Path), f.Content)) })
 }
 
 func matches(f File, pats []*regexp.Regexp, group int) []hit {
-	var out []hit
-	for _, re := range pats {
-		for _, m := range re.FindAllSubmatchIndex(f.Content, -1) {
-			name := ""
-			if group > 0 && len(m) > 2*group+1 && m[2*group] >= 0 {
-				name = string(f.Content[m[2*group]:m[2*group+1]])
-			} else {
-				name = string(f.Content[m[0]:m[1]])
-			}
-			out = append(out, hit{Name: name, File: f.Path, Line: lineAt(f.Content, m[0])})
-		}
+	return lo.FlatMap(pats, func(re *regexp.Regexp, _ int) []hit {
+		return lo.Map(re.FindAllSubmatchIndex(f.Content, -1), func(m []int, _ int) hit { return hitAt(f, m, group) })
+	})
+}
+
+func hitAt(f File, m []int, group int) hit {
+	from, to := namedSpan(m, group)
+	return hit{Name: string(f.Content[from:to]), File: f.Path, Line: lineAt(f.Content, m[0])}
+}
+
+func namedSpan(m []int, group int) (from, to int) {
+	if group > 0 && len(m) > 2*group+1 && m[2*group] >= 0 {
+		return m[2*group], m[2*group+1]
 	}
-	return out
+	return m[0], m[1]
 }
 
 func matchesAll(files []File, pats []*regexp.Regexp, group int) []hit {
-	var out []hit
-	for _, f := range files {
-		out = append(out, matches(f, pats, group)...)
-	}
-	return out
+	return lo.FlatMap(files, func(f File, _ int) []hit { return matches(f, pats, group) })
 }
 
 func pageFiles(r Repo) []File {
@@ -301,21 +263,13 @@ func pageFiles(r Repo) []File {
 }
 
 func passwordFields(r Repo) []hit {
-	var out []hit
-	for _, f := range pageFiles(r) {
+	return lo.FilterMap(pageFiles(r), func(f File, _ int) (hit, bool) {
 		hs := matches(f, ownsignin.PasswordPatterns, 0)
 		if len(hs) == 0 {
-			continue
+			return hit{}, false
 		}
-		first := hs[0]
-		for _, h := range hs[1:] {
-			if h.Line < first.Line {
-				first = h
-			}
-		}
-		out = append(out, first)
-	}
-	return out
+		return lo.MinBy(hs, func(a, b hit) bool { return a.Line < b.Line }), true
+	})
 }
 
 type routeTemplate struct {
@@ -339,106 +293,114 @@ var (
 )
 
 func routePattern(written string, tail bool) (string, bool) {
-	var b strings.Builder
-	static := false
 	parts := reTplExpr.Split(written, -1)
-	for i, part := range parts {
-		last := 0
-		for _, loc := range reTplParam.FindAllStringIndex(part, -1) {
-			b.WriteString(regexp.QuoteMeta(part[last:loc[0]]))
-			if part[loc[0]:loc[1]] == "*" {
-				b.WriteString(`.*`)
-			} else {
-				b.WriteString(`[^/]+`)
-			}
-			last = loc[1]
-		}
-		b.WriteString(regexp.QuoteMeta(part[last:]))
-		for _, seg := range strings.Split(reTplParam.ReplaceAllString(part, ""), "/") {
-			if strings.Trim(seg, ".-_") != "" {
-				static = true
-			}
-		}
-		if i < len(parts)-1 {
-			b.WriteString(`[^/]+`)
-		}
+	pattern := strings.Join(lo.Map(parts, func(part string, _ int) string { return partPattern(part) }), `[^/]+`)
+	return pattern + lo.Ternary(tail, `.*`, ""), slices.ContainsFunc(parts, hasStaticSegment)
+}
+
+func partPattern(part string) string {
+	params := reTplParam.FindAllStringIndex(part, -1)
+	upTo := lo.Map(params, func(loc []int, i int) string {
+		literal := regexp.QuoteMeta(part[paramEnd(params, i):loc[0]])
+		return literal + lo.Ternary(part[loc[0]:loc[1]] == "*", `.*`, `[^/]+`)
+	})
+	return strings.Join(upTo, "") + regexp.QuoteMeta(part[paramEnd(params, len(params)):])
+}
+
+func paramEnd(params [][]int, before int) int {
+	if before == 0 {
+		return 0
 	}
-	if tail {
-		b.WriteString(`.*`)
-	}
-	return b.String(), static
+	return params[before-1][1]
+}
+
+func hasStaticSegment(part string) bool {
+	return slices.ContainsFunc(strings.Split(reTplParam.ReplaceAllString(part, ""), "/"), func(seg string) bool { return strings.Trim(seg, ".-_") != "" })
 }
 
 func routeTemplates(files []File) []routeTemplate {
-	var out []routeTemplate
-	for _, f := range files {
+	return lo.FlatMap(files, func(f File, _ int) []routeTemplate {
 		lang := stack.LangOf(f.Path)
 		re := routeTemplateCalls[lang]
 		if re == nil {
-			continue
+			return nil
 		}
-		src := blankComments(lang, f.Content)
-		for _, m := range re.FindAllStringSubmatch(string(src), -1) {
-			call, written, tail := m[1], m[2]+m[3]+m[4], m[5] != ""
-			if lang == stack.PY && m[6] != "" {
-				call, written = m[6], m[7]
-			}
-			method := ""
-			switch strings.ToLower(call) {
-			case "get":
-				method = "GET"
-			case "post":
-				method = "POST"
-			}
-			if g := reGoMethod.FindStringSubmatch(written); g != nil {
-				method, written = g[1], g[2]
-			}
-			if !strings.HasPrefix(written, "/") && !strings.HasPrefix(written, "${") {
-				continue
-			}
-			mount := false
-			switch call {
-			case "use", "route", "basePath", "Route", "Mount", "Group", "include_router", "register_blueprint", "prefix", "url_prefix":
-				mount = true
-			}
-			pattern, static := routePattern(written, tail)
-			out = append(out, routeTemplate{file: f.Path, method: method, mount: mount, pattern: pattern, static: static})
-		}
+		return lo.FilterMap(re.FindAllStringSubmatch(string(blankComments(lang, f.Content)), -1), func(m []string, _ int) (routeTemplate, bool) {
+			return templateOf(f.Path, lang, m)
+		})
+	})
+}
+
+func templateOf(file string, lang stack.Lang, m []string) (routeTemplate, bool) {
+	call, called := calledWith(lang, m)
+	method, written := methodAndPath(call, called)
+	if !strings.HasPrefix(written, "/") && !strings.HasPrefix(written, "${") {
+		return routeTemplate{}, false
 	}
-	return out
+	pattern, static := routePattern(written, m[5] != "")
+	return routeTemplate{file: file, method: method, mount: mounts(call), pattern: pattern, static: static}, true
+}
+
+func calledWith(lang stack.Lang, m []string) (call, written string) {
+	if lang == stack.PY && m[6] != "" {
+		return m[6], m[7]
+	}
+	return m[1], m[2] + m[3] + m[4]
+}
+
+func methodAndPath(call, written string) (string, string) {
+	if g := reGoMethod.FindStringSubmatch(written); g != nil {
+		return g[1], g[2]
+	}
+	switch strings.ToLower(call) {
+	case "get":
+		return "GET", written
+	case "post":
+		return "POST", written
+	}
+	return "", written
+}
+
+func mounts(call string) bool {
+	switch call {
+	case "use", "route", "basePath", "Route", "Mount", "Group", "include_router", "register_blueprint", "prefix", "url_prefix":
+		return true
+	}
+	return false
 }
 
 func templateFiles(templates []routeTemplate, routePath, method string) []string {
-	var out []string
-	matchesPath := func(pattern string) bool {
-		re, err := regexp.Compile(`^` + pattern + `/?$`)
-		return err == nil && re.MatchString(routePath)
+	return lo.Reduce(templates, func(found []string, t routeTemplate, _ int) []string {
+		if t.method != "" && t.method != method || slices.Contains(found, t.file) || !serves(t, templates, routePath) {
+			return found
+		}
+		return slices.Concat(found, []string{t.file})
+	}, nil)
+}
+
+func serves(t routeTemplate, templates []routeTemplate, routePath string) bool {
+	if t.static && matchesPath(t.pattern, routePath) {
+		return true
 	}
-	for _, t := range templates {
-		if t.method != "" && t.method != method || slices.Contains(out, t.file) {
-			continue
+	return slices.ContainsFunc(templates, func(p routeTemplate) bool {
+		if !p.mount || !p.static || p.file == t.file && p.pattern == t.pattern {
+			return false
 		}
-		if t.static && matchesPath(t.pattern) {
-			out = append(out, t.file)
-			continue
-		}
-		for _, p := range templates {
-			if !p.mount || !p.static || p.file == t.file && p.pattern == t.pattern {
-				continue
-			}
-			if matchesPath(strings.TrimSuffix(p.pattern, "/") + t.pattern) {
-				out = append(out, t.file)
-				break
-			}
-		}
-	}
-	return out
+		return matchesPath(strings.TrimSuffix(p.pattern, "/")+t.pattern, routePath)
+	})
+}
+
+func matchesPath(pattern, routePath string) bool {
+	re, err := regexp.Compile(`^` + pattern + `/?$`)
+	return err == nil && re.MatchString(routePath)
 }
 
 var (
 	reBuiltJS = regexp.MustCompile("`([^`]*\\$\\{[^`]*)`")
 	reBuiltPY = regexp.MustCompile(`\bf"([^"\n]*\{[^"\n]*)"|\bf'([^'\n]*\{[^'\n]*)'`)
 	reBuiltGO = regexp.MustCompile(`\bfmt\.Sprintf\(\s*"([^"\n]*%[^"\n]*)"`)
+
+	builtNamePatterns = map[stack.Lang]*regexp.Regexp{stack.JS: reBuiltJS, stack.PY: reBuiltPY, stack.GO: reBuiltGO}
 
 	builtHoles = map[stack.Lang]*regexp.Regexp{
 		stack.JS: regexp.MustCompile(`\$\{[^}]*\}`),
@@ -449,15 +411,11 @@ var (
 
 func builtNames(f File) []string {
 	lang := stack.LangOf(f.Path)
-	re := map[stack.Lang]*regexp.Regexp{stack.JS: reBuiltJS, stack.PY: reBuiltPY, stack.GO: reBuiltGO}[lang]
+	re := builtNamePatterns[lang]
 	if re == nil {
 		return nil
 	}
-	var out []string
-	for _, m := range re.FindAllStringSubmatch(string(blankComments(lang, f.Content)), -1) {
-		out = append(out, strings.Join(m[1:], ""))
-	}
-	return out
+	return lo.Map(re.FindAllStringSubmatch(string(blankComments(lang, f.Content)), -1), func(m []string, _ int) string { return strings.Join(m[1:], "") })
 }
 
 func builtNameCovers(lang stack.Lang, built, id string) bool {
@@ -472,21 +430,13 @@ func builtNameCovers(lang stack.Lang, built, id string) bool {
 	if head := strings.TrimRight(built[:loc[0]], "-_:./ "); head != "" && head == id {
 		return true
 	}
-	parts := holes.Split(built, -1)
-	for i := range parts {
-		parts[i] = regexp.QuoteMeta(parts[i])
-	}
+	parts := lo.Map(holes.Split(built, -1), func(part string, _ int) string { return regexp.QuoteMeta(part) })
 	re, err := regexp.Compile(`^` + strings.Join(parts, `.+`) + `$`)
 	return err == nil && strings.Join(parts, "") != "" && re.MatchString(id)
 }
 
 func builtNameFound(r Repo, id string) bool {
-	for _, f := range r.AllCode() {
-		for _, b := range builtNames(f) {
-			if builtNameCovers(stack.LangOf(f.Path), b, id) {
-				return true
-			}
-		}
-	}
-	return false
+	return slices.ContainsFunc(r.AllCode(), func(f File) bool {
+		return slices.ContainsFunc(builtNames(f), func(b string) bool { return builtNameCovers(stack.LangOf(f.Path), b, id) })
+	})
 }

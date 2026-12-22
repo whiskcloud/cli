@@ -1,18 +1,14 @@
 package supply
 
 import (
-	"bytes"
-	"context"
-	"fmt"
+	"maps"
 	"net/http"
-	"os"
-	"path/filepath"
-	"sort"
+	"slices"
 	"strings"
 	"sync"
 	"time"
 
-	"github.com/whisk-run/contract/run"
+	"github.com/whisk-run/contract/over"
 )
 
 type Options struct {
@@ -41,111 +37,59 @@ type Result struct {
 	Days     int       `json:"days"`
 }
 
-func Check(ctx context.Context, o Options) (Result, error) {
-	if o.Days <= 0 {
-		o.Days = DefaultDays
-	}
-	if o.Now.IsZero() {
-		o.Now = time.Now()
-	}
-	bare, err := git(ctx, o.Dir, "rev-parse", "--is-bare-repository")
-	if err != nil {
-		return Result{}, err
-	}
-	if strings.TrimSpace(string(bare)) != "true" {
-		top, err := git(ctx, o.Dir, "rev-parse", "--show-toplevel")
-		if err != nil {
-			return Result{}, err
-		}
-		o.Dir = strings.TrimSpace(string(top))
-	}
-	base := o.Base
-	if base == "" {
-		base = "HEAD"
-	}
-	before, err := treeFiles(ctx, o.Dir, base, IsLockfile)
-	if err != nil {
-		return Result{}, err
-	}
-	after, err := treeFiles(ctx, o.Dir, o.Head, IsLockfile)
-	if err != nil {
-		return Result{}, err
-	}
-	allowFiles, err := treeFiles(ctx, o.Dir, o.Head, func(p string) bool { return strings.HasPrefix(p, AllowDir+"/") })
-	if err != nil {
-		return Result{}, err
-	}
-	was, err := parseAll(before)
-	if err != nil {
-		return Result{}, fmt.Errorf("at %s: %w", base, err)
-	}
-	is, err := parseAll(after)
-	if err != nil {
-		return Result{}, err
-	}
-	added := Added(was, is)
-	allow := Allowed(allowFiles)
-	ages := Ages(ctx, o, Needs(added, allow))
-	return Result{Added: added, Problems: Decide(added, ages, allow, o.Now, o.Days), Days: o.Days}, nil
-}
-
 func parseAll(files map[string][]byte) ([]Package, error) {
-	var out []Package
-	names := make([]string, 0, len(files))
-	for n := range files {
-		names = append(names, n)
-	}
-	sort.Strings(names)
-	for _, n := range names {
+	parsed := over.Map(slices.Sorted(maps.Keys(files)), func(n string) parsedFile {
 		ps, err := Parse(n, files[n])
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, ps...)
+		return parsedFile{ps, err}
+	})
+	if i := slices.IndexFunc(parsed, func(p parsedFile) bool { return p.err != nil }); i >= 0 {
+		return nil, parsed[i].err
 	}
-	return out, nil
+	return over.Flat(parsed, func(p parsedFile) []Package { return p.packages }), nil
 }
 
-func treeFiles(ctx context.Context, dir, rev string, keep func(string) bool) (map[string][]byte, error) {
-	var list []byte
-	var err error
-	if rev == "" {
-		list, err = git(ctx, dir, "ls-files", "-z", "--cached", "--others", "--exclude-standard")
-	} else {
-		list, err = git(ctx, dir, "ls-tree", "-r", "-z", "--name-only", rev)
-	}
-	if err != nil {
-		return nil, err
-	}
-	out := map[string][]byte{}
-	for _, p := range strings.Split(string(list), "\x00") {
-		if p == "" || !keep(p) {
-			continue
-		}
-		var b []byte
-		if rev == "" {
-			b, err = os.ReadFile(filepath.Join(dir, filepath.FromSlash(p)))
-			if os.IsNotExist(err) {
-				continue
-			}
-		} else {
-			b, err = git(ctx, dir, "show", rev+":"+p)
-		}
-		if err != nil {
-			return nil, err
-		}
-		out[p] = b
-	}
-	return out, nil
+type parsedFile struct {
+	packages []Package
+	err      error
 }
 
-func git(ctx context.Context, dir string, args ...string) ([]byte, error) {
-	cmd := run.Command(ctx, 2*time.Minute, "git", args...)
-	cmd.Dir = dir
-	var out, errb bytes.Buffer
-	cmd.Stdout, cmd.Stderr = &out, &errb
-	if err := cmd.Run(); err != nil {
-		return nil, fmt.Errorf("git %s: %v: %s", strings.Join(args, " "), err, strings.TrimSpace(errb.String()))
+func nowOr(set, clock time.Time) time.Time {
+	if set.IsZero() {
+		return clock
 	}
-	return out.Bytes(), nil
+	return set
+}
+
+func saysTrue(answer []byte) bool { return strings.TrimSpace(string(answer)) == "true" }
+
+func inAllowDir(p string) bool { return strings.HasPrefix(p, AllowDir+"/") }
+
+func keptPaths(list []byte, keep func(string) bool) []string {
+	return over.Keep(strings.Split(string(list), "\x00"), func(p string) bool { return p != "" && keep(p) })
+}
+
+type fileRead struct {
+	path string
+	body []byte
+	gone bool
+	err  error
+}
+
+type reading struct {
+	left   []string
+	failed bool
+}
+
+func (r reading) more() bool { return !r.failed && len(r.left) > 0 }
+
+func (r reading) after(read fileRead) reading {
+	return reading{left: r.left[1:], failed: read.err != nil}
+}
+
+func filesRead(reads []fileRead) (map[string][]byte, error) {
+	if i := slices.IndexFunc(reads, func(r fileRead) bool { return r.err != nil }); i >= 0 {
+		return nil, reads[i].err
+	}
+	found := over.Keep(reads, func(r fileRead) bool { return !r.gone })
+	return over.Table(found, func(r fileRead) (string, []byte) { return r.path, r.body }), nil
 }

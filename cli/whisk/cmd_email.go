@@ -11,6 +11,10 @@ import (
 	"github.com/whisk-run/contract/apitypes"
 )
 
+func emailCommand() *cobra.Command {
+	return &cobra.Command{Use: "email", Short: "The mail the app sends"}
+}
+
 func emailStatusCommand(run func(*cobra.Command, []string) error) *cobra.Command {
 	return &cobra.Command{
 		Use:   "status <id>",

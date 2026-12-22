@@ -1,6 +1,7 @@
 package medialink
 
 import (
+	"cmp"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/base64"
@@ -10,6 +11,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/whisk-run/contract/sigv4"
 )
 
 const (
@@ -91,34 +94,34 @@ func Verify(key []byte, appID, resource string, c Claim, now time.Time) error {
 }
 
 func mac(key []byte, appID, resource string, exp int64, kid int) []byte {
-	m := hmac.New(sha256.New, key)
-	m.Write(Message(appID, resource, exp, kid))
-	return m.Sum(nil)
+	return sigv4.HMAC(key, string(Message(appID, resource, exp, kid)))
 }
 
 func ImageResource(id string, q url.Values) string {
-	side := func(name string) string {
-		v := strings.TrimSpace(q.Get(name))
-		if v == "" {
-			return "0"
-		}
-		if n, err := strconv.Atoi(v); err == nil {
-			return strconv.Itoa(n)
-		}
-		return url.QueryEscape(v)
+	fit := cmp.Or(strings.ToLower(strings.TrimSpace(q.Get("fit"))), "contain")
+	format := imageFormat(strings.ToLower(strings.TrimSpace(q.Get("format"))))
+	return "img/" + id + "?w=" + imageSide(q.Get("w")) + "&h=" + imageSide(q.Get("h")) + "&fit=" + url.QueryEscape(fit) + "&format=" + url.QueryEscape(format)
+}
+
+func imageSide(raw string) string {
+	v := strings.TrimSpace(raw)
+	if v == "" {
+		return "0"
 	}
-	fit := strings.ToLower(strings.TrimSpace(q.Get("fit")))
-	if fit == "" {
-		fit = "contain"
+	if n, err := strconv.Atoi(v); err == nil {
+		return strconv.Itoa(n)
 	}
-	format := strings.ToLower(strings.TrimSpace(q.Get("format")))
+	return url.QueryEscape(v)
+}
+
+func imageFormat(format string) string {
 	switch format {
 	case "":
-		format = "auto"
+		return "auto"
 	case "jpg":
-		format = "jpeg"
+		return "jpeg"
 	}
-	return "img/" + id + "?w=" + side("w") + "&h=" + side("h") + "&fit=" + url.QueryEscape(fit) + "&format=" + url.QueryEscape(format)
+	return format
 }
 
 func MediaResource(id string) string { return "media/" + id }
@@ -147,47 +150,55 @@ const (
 	KindFile  = "file"
 )
 
-func Address(raw string) (kind, id string, q url.Values, err error) {
-	u, perr := url.Parse(raw)
-	switch {
-	case perr != nil || u.Scheme != "" || u.Host != "" || u.User != nil || u.Fragment != "" || !strings.HasPrefix(raw, "/"):
-		return "", "", nil, fmt.Errorf("%q is not a path such as /.whisk/img/<id>?w=800 or /.whisk/media/<id>", raw)
+func SignedPath(raw string, exp int64, kid int, sig string) string {
+	if strings.Contains(raw, "?") {
+		return raw + "&" + Query(exp, kid, sig)
 	}
-	q, perr = url.ParseQuery(u.RawQuery)
-	if perr != nil {
-		return "", "", nil, fmt.Errorf("%q has a query that does not parse", raw)
-	}
-	if q.Has(ParamExpires) || q.Has(ParamKey) || q.Has(ParamSignature) {
-		return "", "", nil, fmt.Errorf("%q already carries exp, kid or sig; send the address without them", raw)
-	}
-	if rest, ok := strings.CutPrefix(u.Path, "/.whisk/img/"); ok && rest != "" && !strings.Contains(rest, "/") {
-		return KindImage, rest, q, nil
-	}
-	if rest, ok := strings.CutPrefix(u.Path, "/.whisk/file/"); ok && rest != "" && !strings.Contains(rest, "/") {
-		if u.RawQuery != "" {
-			return "", "", nil, fmt.Errorf("%q has a query; a file takes none", raw)
-		}
-		return KindFile, rest, q, nil
-	}
-	if rest, ok := strings.CutPrefix(u.Path, "/.whisk/media/"); ok {
-		id, file, nested := strings.Cut(rest, "/")
-		switch {
-		case id == "" || (nested && (file == "" || strings.Contains(file, "/"))):
-		case u.RawQuery != "":
-			return "", "", nil, fmt.Errorf("%q has a query; video and audio take none", raw)
-		default:
-			return KindMedia, id, q, nil
-		}
-	}
-	return "", "", nil, fmt.Errorf("%q is not an upload's address; sign /.whisk/img/<id>?w=…, /.whisk/media/<id> or /.whisk/file/<id>", raw)
+	return raw + "?" + Query(exp, kid, sig)
 }
 
-func SignedPath(raw string, exp int64, kid int, sig string) string {
-	sep := "?"
-	if strings.Contains(raw, "?") {
-		sep = "&"
+type address struct {
+	raw     string
+	path    string
+	query   string
+	plain   bool
+	values  url.Values
+	badURL  error
+	badArgs error
+}
+
+func addressed(a address) (kind, id string, q url.Values, err error) {
+	switch {
+	case a.badURL != nil || !a.plain || !strings.HasPrefix(a.raw, "/"):
+		return "", "", nil, fmt.Errorf("%q is not a path such as /.whisk/img/<id>?w=800 or /.whisk/media/<id>", a.raw)
+	case a.badArgs != nil:
+		return "", "", nil, fmt.Errorf("%q has a query that does not parse", a.raw)
+	case a.values.Has(ParamExpires) || a.values.Has(ParamKey) || a.values.Has(ParamSignature):
+		return "", "", nil, fmt.Errorf("%q already carries exp, kid or sig; send the address without them", a.raw)
 	}
-	return raw + sep + Query(exp, kid, sig)
+	upload, name, bare := uploadOf(a.path)
+	switch {
+	case upload == "":
+		return "", "", nil, fmt.Errorf("%q is not an upload's address; sign /.whisk/img/<id>?w=…, /.whisk/media/<id> or /.whisk/file/<id>", a.raw)
+	case bare != "" && a.query != "":
+		return "", "", nil, fmt.Errorf("%q has a query; %s", a.raw, bare)
+	}
+	return upload, name, a.values, nil
+}
+
+func uploadOf(path string) (kind, id, bare string) {
+	if rest, ok := strings.CutPrefix(path, "/.whisk/img/"); ok && rest != "" && !strings.Contains(rest, "/") {
+		return KindImage, rest, ""
+	}
+	if rest, ok := strings.CutPrefix(path, "/.whisk/file/"); ok && rest != "" && !strings.Contains(rest, "/") {
+		return KindFile, rest, "a file takes none"
+	}
+	rest, ok := strings.CutPrefix(path, "/.whisk/media/")
+	media, file, nested := strings.Cut(rest, "/")
+	if ok && media != "" && (!nested || (file != "" && !strings.Contains(file, "/"))) {
+		return KindMedia, media, "video and audio take none"
+	}
+	return "", "", ""
 }
 
 func Expiry(now time.Time, ttl time.Duration) time.Time {
@@ -216,4 +227,8 @@ func parseInt64(s string) int64 {
 func parseInt(s string) int {
 	n, _ := strconv.Atoi(s)
 	return n
+}
+
+func plainPath(u *url.URL) bool {
+	return u.Scheme == "" && u.Host == "" && u.User == nil && u.Fragment == ""
 }

@@ -11,6 +11,7 @@ import (
 	"github.com/spf13/pflag"
 
 	"github.com/whisk-run/cli/internal/api"
+	"github.com/whisk-run/cli/internal/output"
 )
 
 func addReadingFlags(c *cobra.Command) {
@@ -89,15 +90,41 @@ func (s *session) visitors(q api.AnalyticsQuery, cursor string) error {
 }
 
 func (s *session) printBlocks(w io.Writer, blocks []reportBlock) {
+	printReportBlocks(s.printer, w, blocks)
+}
+
+func printReportBlocks(p output.Printer, w io.Writer, blocks []reportBlock) {
 	for _, b := range blocks {
 		if b.Gap {
 			fmt.Fprintln(w)
 		}
 		if b.Header != nil {
-			s.printer.Table(w, b.Header, b.Rows)
+			p.Table(w, b.Header, b.Rows)
 		}
 		if b.Header == nil {
 			fmt.Fprintln(w, b.Text)
 		}
 	}
+}
+
+func visitorCmd(s *session) *cobra.Command {
+	c := visitorCommand(func(cmd *cobra.Command, args []string) error {
+		return s.visitor(args[0], analyticsQueryOf(cmd.Flags()))
+	})
+	addReadingFlags(c)
+	return c
+}
+
+func (s *session) visitor(id string, q api.AnalyticsQuery) error {
+	client, org, app, err := s.appClient()
+	if err != nil {
+		return err
+	}
+	d, err := client.VisitorSteps(s.ctx, org, app, id, q)
+	if err != nil {
+		return wrap(err)
+	}
+	shown := normalizedSteps(d)
+	s.printer.Result(map[string]any{"org": org, "app": app, "visitor": shown}, func(w io.Writer) { s.printBlocks(w, stepBlocks(shown.Steps, time.Local)) })
+	return nil
 }

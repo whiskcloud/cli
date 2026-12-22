@@ -56,6 +56,8 @@ func TestMissOf(t *testing.T) {
 			apitypes.CLIMiss{Kind: apitypes.MissUnknownCommand, Command: "", Word: "logs-tail", Flags: []string{"--json"}}},
 		{"unknown subcommand", via("deploys", "lst"), true,
 			apitypes.CLIMiss{Kind: apitypes.MissUnknownCommand, Command: "deploys", Word: "lst", Flags: []string{}}},
+		{"a letter no flag can have", via("deploys", "lst", "-é"), true,
+			apitypes.CLIMiss{Kind: apitypes.MissUnknownFlag, Command: "deploys", Flags: []string{}, Args: 1}},
 		{"a word that is not shaped like a command is not sent", via("sk_live_abc123", "x"), true,
 			apitypes.CLIMiss{Kind: apitypes.MissUnknownCommand, Command: "", Word: "", Flags: []string{}, Args: 1}},
 		{"unknown long flag, its value never read", via("deploy", "--branchx=secret-value", "--json"), true,

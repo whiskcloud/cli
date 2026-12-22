@@ -103,6 +103,16 @@ id,value
 	}
 }
 
+func TestDecodeTransferPadding(t *testing.T) {
+	for body, want := range map[string]string{
+		"YWJjZA==": "abcd", "YWJjZA": "abcd", "YWJjZA=": "abcd", "YWJj\r\nZGU": "abcde", "YWJjZ": "YWJjZ", "": "",
+	} {
+		if got := string(decodeTransfer("base64", []byte(body))); got != want {
+			t.Errorf("%q decoded to %q, want %q", body, got, want)
+		}
+	}
+}
+
 func TestParseHostile(t *testing.T) {
 	cases := map[string][]byte{
 		"no header":            []byte("\x00\x01"),

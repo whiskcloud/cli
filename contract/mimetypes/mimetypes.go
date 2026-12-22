@@ -14,8 +14,8 @@ func ByName(name string) string {
 }
 
 func Compressible(contentType string) bool {
-	t, _, _ := strings.Cut(strings.ToLower(strings.TrimSpace(contentType)), ";")
-	t = strings.TrimSpace(t)
+	base, _, _ := strings.Cut(strings.ToLower(strings.TrimSpace(contentType)), ";")
+	t := strings.TrimSpace(base)
 	if t == "application/octet-stream" {
 		return false
 	}

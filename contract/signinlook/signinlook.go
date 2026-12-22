@@ -31,15 +31,9 @@ const (
 type RGB struct{ R, G, B uint8 }
 
 func Parse(hex string) (RGB, bool) {
-	hex = strings.TrimSpace(hex)
-	if !strings.HasPrefix(hex, "#") {
-		return RGB{}, false
-	}
-	h := hex[1:]
-	if len(h) == 3 {
-		h = string([]byte{h[0], h[0], h[1], h[1], h[2], h[2]})
-	}
-	if len(h) != 6 {
+	digits, ok := strings.CutPrefix(strings.TrimSpace(hex), "#")
+	h := sixDigits(digits)
+	if !ok || len(h) != 6 {
 		return RGB{}, false
 	}
 	n, err := strconv.ParseUint(h, 16, 32)
@@ -47,6 +41,13 @@ func Parse(hex string) (RGB, bool) {
 		return RGB{}, false
 	}
 	return RGB{uint8(n >> 16), uint8(n >> 8), uint8(n)}, true
+}
+
+func sixDigits(h string) string {
+	if len(h) != 3 {
+		return h
+	}
+	return string([]byte{h[0], h[0], h[1], h[1], h[2], h[2]})
 }
 
 func (c RGB) Hex() string { return fmt.Sprintf("#%02x%02x%02x", c.R, c.G, c.B) }
@@ -76,10 +77,7 @@ func Contrast(a, b string) float64 {
 		return 0
 	}
 	l1, l2 := x.luminance(), y.luminance()
-	if l1 < l2 {
-		l1, l2 = l2, l1
-	}
-	return (l1 + 0.05) / (l2 + 0.05)
+	return (max(l1, l2) + 0.05) / (min(l1, l2) + 0.05)
 }
 
 func OnColour(colour string) string {

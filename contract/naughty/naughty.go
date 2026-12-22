@@ -3,7 +3,10 @@ package naughty
 import (
 	_ "embed"
 	"encoding/json"
-	"os"
+	"slices"
+	"strings"
+
+	"github.com/whisk-run/contract/over"
 )
 
 //go:embed blns.json
@@ -17,20 +20,16 @@ var list = func() []string {
 	return out
 }()
 
-func Strings() []string {
-	return pick(os.Getenv("WHISK_TESTS") == "full")
-}
-
 const sampleEvery = 25
 
 func pick(full bool) []string {
-	out := make([]string, 0, len(list)+len(Extra))
-	for i, s := range list {
+	sampled := over.MapAt(list, func(i int, s string) []string {
 		if full || i%sampleEvery == 0 {
-			out = append(out, s)
+			return []string{s}
 		}
-	}
-	return append(out, Extra...)
+		return nil
+	})
+	return slices.Concat(slices.Concat(sampled...), Extra)
 }
 
 var Extra = []string{
@@ -67,9 +66,6 @@ var Extra = []string{
 }
 
 func longString(n int) string {
-	b := make([]byte, n)
-	for i := range b {
-		b[i] = 'a' + byte(i%26)
-	}
-	return string(b)
+	const letters = "abcdefghijklmnopqrstuvwxyz"
+	return strings.Repeat(letters, n/len(letters)) + letters[:n%len(letters)]
 }

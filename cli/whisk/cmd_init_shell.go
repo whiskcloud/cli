@@ -71,19 +71,17 @@ func (s *session) initManifest(dir, slug string, present bool) (hostfiles.Found,
 }
 
 func initGraphs(dir string, fns []manifest.Function) ([]string, error) {
-	wrote := []string{}
-	for _, fn := range fns {
+	wrote, err := lo.MapErr(fns, func(fn manifest.Function, _ int) (string, error) {
 		_, err := os.Lstat(filepath.Join(dir, filepath.FromSlash(fn.Graph)))
-		exists := err == nil
-		if exists {
-			continue
+		if err == nil {
+			return "", nil
 		}
-		if err := writeExampleGraph(dir, fn); err != nil {
-			return nil, err
-		}
-		wrote = append(wrote, fn.Graph)
+		return fn.Graph, writeExampleGraph(dir, fn)
+	})
+	if err != nil {
+		return nil, err
 	}
-	return wrote, nil
+	return lo.Compact(wrote), nil
 }
 
 func initGitignore(dir string) (string, bool, error) {
@@ -93,6 +91,12 @@ func initGitignore(dir string) (string, bool, error) {
 		return note, true, safefile.Write(dir, ".gitignore", []byte(merged), 0o644)
 	}
 	return note, false, nil
+}
+
+type initedDir struct {
+	templated []string
+	present   bool
+	host      hostfiles.Found
 }
 
 func initGitattributes(dir string) ([]string, error) {
@@ -110,21 +114,35 @@ func (s *session) runInit(f initFlags) error {
 	if refusal != nil {
 		return refusal
 	}
-	empty, err := scaffold.IsEmptyDir(dir)
+	d, err := s.scaffoldDir(f, slug)
 	if err != nil {
 		return err
+	}
+	return s.completeInit(f, slug, d)
+}
+
+func (s *session) scaffoldDir(f initFlags, slug string) (initedDir, error) {
+	dir := s.env.Dir
+	empty, err := scaffold.IsEmptyDir(dir)
+	if err != nil {
+		return initedDir{}, err
 	}
 	had := fileExists(filepath.Join(dir, "whisk.yaml"))
 	step := initStep(f.template, f.noTemplate, empty, had)
 	templated, err := s.initTemplate(dir, f.template, slug, step)
 	if err != nil {
-		return err
+		return initedDir{}, err
 	}
 	present := manifestPresent(had, step)
 	host, err := s.initManifest(dir, slug, present)
 	if err != nil {
-		return err
+		return initedDir{}, err
 	}
+	return initedDir{templated: templated, present: present, host: host}, nil
+}
+
+func (s *session) completeInit(f initFlags, slug string, d initedDir) error {
+	dir := s.env.Dir
 	m, err := loadManifest(dir)
 	if err != nil {
 		return err
@@ -144,9 +162,9 @@ func (s *session) runInit(f initFlags) error {
 	if err != nil {
 		return err
 	}
-	wrote := initWrote(templated, !present, note, wroteGitignore, slices.Concat(attributes, graphs))
-	kept := keptManifest(present, !present, templated)
-	return s.createdInit(f, m.Name, wrote, kept, host)
+	wrote := initWrote(d.templated, !d.present, note, wroteGitignore, slices.Concat(attributes, graphs))
+	kept := keptManifest(d.present, !d.present, d.templated)
+	return s.createdInit(f, m.Name, wrote, kept, d.host)
 }
 
 func (s *session) createdInit(f initFlags, slug string, wrote, kept []string, host hostfiles.Found) error {

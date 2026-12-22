@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"net/mail"
 	"slices"
 	"strings"
 	"time"
@@ -15,6 +14,7 @@ import (
 	"github.com/whisk-run/contract/apitypes"
 	werrors "github.com/whisk-run/contract/errors"
 	"github.com/whisk-run/contract/mailattach"
+	"github.com/whisk-run/contract/over"
 	"github.com/whisk-run/contract/sigv4"
 )
 
@@ -100,44 +100,32 @@ func sentMailOf(req sendRequest, to []string, files []mailattach.File, id string
 }
 
 func attachmentLabels(files []mailattach.File) []string {
-	return slices.Collect(func(yield func(string) bool) {
-		for _, f := range files {
-			label := f.Filename
-			if f.Inline() {
-				label += " inline cid:" + f.ContentID
-			}
-			if !yield(label) {
-				return
-			}
-		}
-	})
+	return over.Map(files, attachmentLabel)
+}
+
+func attachmentLabel(f mailattach.File) string {
+	if f.Inline() {
+		return f.Filename + " inline cid:" + f.ContentID
+	}
+	return f.Filename
 }
 
 func sentMailLine(m sentMail, files []mailattach.File) string {
-	line := fmt.Sprintf("email %s to %s: %q (kept here, not sent)", m.ID, strings.Join(m.To, ", "), m.Subject)
-	if names := attachmentLabels(files); len(names) > 0 {
-		line += "; attachments: " + strings.Join(names, ", ")
-	}
-	return line
+	return fmt.Sprintf("email %s to %s: %q (kept here, not sent)", m.ID, strings.Join(m.To, ", "), m.Subject) + attachmentSuffix(attachmentLabels(files))
 }
 
-func checkMessage(req sendRequest) ([]string, string) {
-	var to []string
-	switch v := req.To.(type) {
-	case string:
-		if v != "" {
-			to = []string{v}
-		}
-	case []any:
-		for _, item := range v {
-			s, ok := item.(string)
-			if !ok || s == "" {
-				return nil, "A recipient is not an address."
-			}
-			to = append(to, s)
-		}
+func attachmentSuffix(names []string) string {
+	if len(names) == 0 {
+		return ""
 	}
+	return "; attachments: " + strings.Join(names, ", ")
+}
+
+func messageShape(req sendRequest) ([]string, string) {
+	to, why := recipients(req.To)
 	switch {
+	case why != "":
+		return nil, why
 	case len(to) == 0:
 		return nil, "The message names no recipient."
 	case len(to) > 20:
@@ -147,16 +135,33 @@ func checkMessage(req sendRequest) ([]string, string) {
 	case req.HTML == "" && req.Text == "":
 		return nil, "The message has no body."
 	}
-	for _, addr := range append(append([]string{}, to...), req.From, req.ReplyTo) {
-		if addr == "" {
-			continue
-		}
-		if _, err := mail.ParseAddress(addr); err != nil || strings.ContainsAny(addr, "\r\n") {
-			return nil, fmt.Sprintf("%q is not an email address.", addr)
-		}
-	}
 	return to, ""
 }
+
+func recipients(value any) ([]string, string) {
+	switch v := value.(type) {
+	case string:
+		if v != "" {
+			return []string{v}, ""
+		}
+	case []any:
+		if slices.ContainsFunc(v, func(item any) bool { s, ok := item.(string); return !ok || s == "" }) {
+			return nil, "A recipient is not an address."
+		}
+		return over.Map(v, func(item any) string { s, _ := item.(string); return s }), ""
+	}
+	return nil, ""
+}
+
+func namedAddresses(req sendRequest, to []string) []string {
+	return over.Keep(slices.Concat(to, []string{req.From, req.ReplyTo}), func(a string) bool { return a != "" })
+}
+
+func unaddressable(addr string, parseErr error) bool {
+	return parseErr != nil || strings.ContainsAny(addr, "\r\n")
+}
+
+func addressRefusal(addr string) string { return fmt.Sprintf("%q is not an email address.", addr) }
 
 func (s *stub) env(name string) string {
 	for _, kv := range s.extraEnv {
@@ -217,14 +222,18 @@ func readProblem(err error, i int, f mailattach.File, held []mailattach.File, si
 func withFileContent(files []mailattach.File, at int, content []byte) []mailattach.File {
 	return slices.Collect(func(yield func(mailattach.File) bool) {
 		for i, f := range files {
-			if i == at {
-				f = mailattach.File{Filename: f.Filename, ContentType: f.ContentType, ContentID: f.ContentID, StorageKey: f.StorageKey, Content: content}
-			}
-			if !yield(f) {
+			if !yield(filledAt(f, i == at, content)) {
 				return
 			}
 		}
 	})
+}
+
+func filledAt(f mailattach.File, here bool, content []byte) mailattach.File {
+	if !here {
+		return f
+	}
+	return mailattach.File{Filename: f.Filename, ContentType: f.ContentType, ContentID: f.ContentID, StorageKey: f.StorageKey, Content: content}
 }
 
 func filesUnless(files []mailattach.File, p *mailattach.Problem) []mailattach.File {
@@ -250,4 +259,9 @@ func orDefault(v, d string) string {
 
 func escapeKey(key string) string {
 	return sigv4.Escape(key, true)
+}
+
+func nextStored(files []mailattach.File, from int) (int, bool) {
+	at := over.First(from, len(files), func(i int) bool { return files[i].StorageKey != "" })
+	return at, at < len(files)
 }

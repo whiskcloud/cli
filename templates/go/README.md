@@ -11,12 +11,17 @@ its words, with its graph in `workflows/`. Replace the notes with the app's own 
 rest.
 
 ```
-main.go            routes, request logging, shutdown, the migrate subcommand
-whisk.go           identity, logging, tracing, the Inngest client, and the approval, enqueue and
-                   webhook delivery helpers (copy this into any app)
+main.go            routes and their handlers, request logging, shutdown, the migrate subcommand
+rules.go           what the handlers decide, as plain functions
+whisk.go           identity, access rules, platform types and delivery checks (copy this and
+                   whisk_shell.go into any app)
+whisk_shell.go     logging, tracing, the Inngest client, and the approval, enqueue, domain and
+                   webhook delivery helpers
 functions.go       note-added (event note.added)
 db.go              pool and queries · migrations/ goose SQL, embedded
+caller.go          who a query runs as (db_shell.go sets it on each transaction)
 sync.go            PullTree/PushTree, for a job that keeps a tree of files (needs storage: true)
+tree.go            which files of a tree changed, and which names are safe
 ```
 
 ## Run it
@@ -37,7 +42,7 @@ declares any, go in `.whisk/dev/secrets.env` as `NAME=value` lines; the folder i
 
 ## Test it
 
-`go test ./...` runs the tests of the helpers in `whisk.go` and `sync.go`.
+`go test ./...` runs the tests of the helpers in `whisk.go`, `whisk_shell.go` and `sync.go`.
 
 ## Ship it
 

@@ -3,10 +3,8 @@ package whisk
 import (
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
 	"path/filepath"
 	"time"
 
@@ -38,30 +36,15 @@ func partsStatePath(cfgDir, org, app, file string, size int64, modified time.Tim
 	return filepath.Join(cfgDir, "uploads", hex.EncodeToString(sum[:16])+".json")
 }
 
-func readPartsState(path string) (partsState, bool) {
-	var st partsState
-	b, err := os.ReadFile(path)
-	if err != nil || json.Unmarshal(b, &st) != nil || st.ID == "" || st.UploadID == "" {
+func storedParts(p api.UploadParts) int {
+	return lo.CountBy(p.Parts, func(pt api.UploadPart) bool { return pt.ETag != "" })
+}
+
+func usableState(st partsState) (partsState, bool) {
+	if st.ID == "" || st.UploadID == "" {
 		return partsState{}, false
 	}
 	return st, true
-}
-
-func writePartsState(path string, st partsState) {
-	b, _ := json.Marshal(st)
-	if os.MkdirAll(filepath.Dir(path), 0o700) == nil {
-		_ = os.WriteFile(path, b, 0o600)
-	}
-}
-
-func storedParts(p api.UploadParts) int {
-	n := 0
-	for _, pt := range p.Parts {
-		if pt.ETag != "" {
-			n++
-		}
-	}
-	return n
 }
 
 type retryDecision struct {
@@ -142,4 +125,23 @@ func scanNoteLine(f uploadFile, limit int64) string {
 		return note + "\n"
 	}
 	return ""
+}
+
+func reportsResumed(reporting bool, already int64) bool {
+	return reporting && already > 0
+}
+
+func alreadyStored(p api.UploadPart) bool {
+	return p.URL == ""
+}
+
+func partOffset(number int, size int64) int64 {
+	return int64(number-1) * size
+}
+
+func resumeRefusal(choice resumeChoice, partsErr error) error {
+	if choice != giveUp {
+		return nil
+	}
+	return partsErr
 }

@@ -1,18 +1,15 @@
 package whisk
 
 import (
-	"errors"
 	"fmt"
-	"io"
-	"os"
-	"runtime"
+	"slices"
 	"strconv"
+	"strings"
 
 	"github.com/samber/lo"
 	"github.com/spf13/cobra"
 
 	"github.com/whisk-run/cli/doctor"
-	"github.com/whisk-run/cli/internal/api"
 	"github.com/whisk-run/cli/internal/output"
 	rules "github.com/whisk-run/contract/doctor"
 )
@@ -44,14 +41,8 @@ func doctorAsksPlatform(bound bool, orgFlag, appFlag string) bool {
 
 func doctorResult(rep doctor.Report) map[string]any {
 	result := map[string]any{"ok": rep.OK(), "errors": rep.Errors, "warnings": rep.Warnings, "findings": nonNil(rep.Findings), "fixed": nonNilStrings(rep.Fixed), "skipped": nonNilStrings(rep.Skipped)}
-	plan := map[string]any{}
-	if rep.Plan != "" {
-		plan = map[string]any{"plan": rep.Plan}
-	}
-	others := map[string]any{}
-	if rep.OtherApps != nil {
-		others = map[string]any{"other_apps": rep.OtherApps}
-	}
+	plan := lo.Ternary(rep.Plan != "", map[string]any{"plan": rep.Plan}, map[string]any{})
+	others := lo.Ternary(rep.OtherApps != nil, map[string]any{"other_apps": rep.OtherApps}, map[string]any{})
 	return lo.Assign(result, plan, others)
 }
 
@@ -73,16 +64,6 @@ func doctorOutcome(rep doctor.Report, json bool) doctorVerdict {
 	return doctorVerdict{Result: result, PrintReport: !json, Err: failure}
 }
 
-func doctorPlatformErr(err error) error {
-	var u *api.Unavailable
-	if errors.As(err, &u) {
-		if e := apiTLSUntrusted(u.Err, runtime.GOOS, os.Getenv); e != nil {
-			return fmt.Errorf("%s: %s %s", e.Code, e.Message, e.Fix)
-		}
-	}
-	return err
-}
-
 func nonNil(f []doctor.Finding) []doctor.Finding {
 	if f == nil {
 		return []doctor.Finding{}
@@ -97,37 +78,41 @@ func nonNilStrings(s []string) []string {
 	return s
 }
 
-func printReport(p output.Printer, w io.Writer, rep doctor.Report) {
-	for _, n := range rep.Fixed {
-		fmt.Fprintln(w, p.Good("fixed")+"  "+n)
+func reportText(p output.Printer, rep doctor.Report) string {
+	fixed := lo.Map(rep.Fixed, func(n string, _ int) string { return p.Good("fixed") + "  " + n })
+	findings := lo.Map(rep.Findings, func(f doctor.Finding, _ int) string { return findingText(p, f) })
+	skipped := lo.Map(rep.Skipped, func(sk string, _ int) string { return p.Dim(sk) })
+	all := slices.Concat(fixed, findings, skipped, otherAppsText(p, rep.OtherApps), []string{reportVerdict(p, rep)})
+	return strings.Join(all, "\n") + "\n"
+}
+
+func findingText(p output.Printer, f doctor.Finding) string {
+	level := lo.Ternary(f.Level == rules.Error, p.Bad("error"), p.Warn("warning"))
+	return fmt.Sprintf("%s %s%s\n    %s\n    %s", p.Bold(f.Rule), level, findingPlace(p, f), f.Message, p.Dim("fix: "+f.Fix))
+}
+
+func findingPlace(p output.Printer, f doctor.Finding) string {
+	if f.File == "" {
+		return ""
 	}
-	for _, f := range rep.Findings {
-		level := p.Warn("warning")
-		if f.Level == rules.Error {
-			level = p.Bad("error")
-		}
-		where := ""
-		if f.File != "" {
-			where = f.File
-			if f.Line > 0 {
-				where += ":" + strconv.Itoa(f.Line)
-			}
-			where = "  " + p.Dim(where)
-		}
-		fmt.Fprintf(w, "%s %s%s\n    %s\n    %s\n", p.Bold(f.Rule), level, where, f.Message, p.Dim("fix: "+f.Fix))
+	line := lo.Ternary(f.Line > 0, ":"+strconv.Itoa(f.Line), "")
+	return "  " + p.Dim(f.File+line)
+}
+
+func otherAppsText(p output.Printer, o *doctor.OtherApps) []string {
+	if o == nil {
+		return nil
 	}
-	for _, sk := range rep.Skipped {
-		fmt.Fprintln(w, p.Dim(sk))
-	}
-	if o := rep.OtherApps; o != nil {
-		fmt.Fprintf(w, "%s %s\n    %s\n    %s\n", p.Bold("other apps"), p.Warn("security"), o.Sentence(), p.Dim("fix: "+o.Fix))
-	}
+	return []string{fmt.Sprintf("%s %s\n    %s\n    %s", p.Bold("other apps"), p.Warn("security"), o.Sentence(), p.Dim("fix: "+o.Fix))}
+}
+
+func reportVerdict(p output.Printer, rep doctor.Report) string {
+	clean := rep.Errors == 0 && rep.Warnings == 0
 	switch {
-	case rep.Errors == 0 && rep.Warnings == 0 && rep.OtherApps != nil:
-		fmt.Fprintln(w, p.Good("Doctor found nothing to fix in this app."))
-	case rep.Errors == 0 && rep.Warnings == 0:
-		fmt.Fprintln(w, p.Good("Doctor found nothing to fix."))
-	default:
-		fmt.Fprintf(w, "%d error(s), %d warning(s).\n", rep.Errors, rep.Warnings)
+	case clean && rep.OtherApps != nil:
+		return p.Good("Doctor found nothing to fix in this app.")
+	case clean:
+		return p.Good("Doctor found nothing to fix.")
 	}
+	return fmt.Sprintf("%d error(s), %d warning(s).", rep.Errors, rep.Warnings)
 }

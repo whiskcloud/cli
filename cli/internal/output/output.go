@@ -1,7 +1,6 @@
 package output
 
 import (
-	"encoding/json"
 	stderrors "errors"
 	"fmt"
 	"io"
@@ -9,6 +8,8 @@ import (
 	"slices"
 	"strings"
 	"sync"
+
+	"github.com/samber/lo"
 
 	"github.com/whisk-run/contract/errors"
 )
@@ -133,29 +134,6 @@ type SecurityNotices struct {
 	seen []string
 }
 
-func (n *SecurityNotices) Add(v string) {
-	if n == nil || v == "" {
-		return
-	}
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	for _, s := range n.seen {
-		if s == v {
-			return
-		}
-	}
-	n.seen = append(n.seen, v)
-}
-
-func (n *SecurityNotices) All() []string {
-	if n == nil {
-		return nil
-	}
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	return append([]string(nil), n.seen...)
-}
-
 type UpdateCheck struct {
 	Current string
 
@@ -163,116 +141,8 @@ type UpdateCheck struct {
 	latest string
 }
 
-func (u *UpdateCheck) SetLatest(v string) {
-	u.mu.Lock()
-	u.latest = v
-	u.mu.Unlock()
-}
-
 func Outdated(current, latest string) bool {
 	return latest != "" && current != "" && current != "dev" && current != latest
-}
-
-func (u *UpdateCheck) Notice() map[string]any {
-	if u == nil {
-		return nil
-	}
-	u.mu.Lock()
-	latest := u.latest
-	u.mu.Unlock()
-	if !Outdated(u.Current, latest) {
-		return nil
-	}
-	return map[string]any{"current": u.Current, "latest": latest, "fix": "Run whisk update, then retry anything that failed as an unknown command."}
-}
-
-func (u *UpdateCheck) Sentence() string {
-	n := u.Notice()
-	if n == nil {
-		return ""
-	}
-	return fmt.Sprintf("whisk %s is available (this is %s). Run whisk update.", n["latest"], u.Current)
-}
-
-func (p Printer) Result(v map[string]any, human func(w io.Writer)) {
-	if p.JSON {
-		out := map[string]any{"whisk_cli": p.Version, "api": APIVersion}
-		for k, val := range v {
-			out[k] = val
-		}
-		if n := p.Update.Notice(); n != nil {
-			out["cli_update"] = n
-		}
-		if n := p.Security.All(); n != nil {
-			out["security_notice"] = n
-		}
-		enc := json.NewEncoder(p.Out)
-		enc.SetEscapeHTML(false)
-		_ = enc.Encode(out)
-		return
-	}
-	if human != nil {
-		human(p.Out)
-	}
-}
-
-func (p Printer) Line(v any, text string) {
-	if p.JSON {
-		enc := json.NewEncoder(p.Out)
-		enc.SetEscapeHTML(false)
-		_ = enc.Encode(v)
-		return
-	}
-	if text != "" {
-		fmt.Fprintln(p.Out, text)
-	}
-}
-
-func (p Printer) Block(w io.Writer, e *Error) {
-	fmt.Fprintln(w, p.paint("31", e.Code)+": "+e.Message)
-	if e.Fix != "" {
-		fmt.Fprintln(w, "  "+e.Fix)
-	}
-	if url, ok := e.Details["url"].(string); ok && url != "" {
-		fmt.Fprintln(w, "  "+url)
-	}
-}
-
-func (p Printer) Progress(format string, args ...any) {
-	if p.Quiet {
-		return
-	}
-	fmt.Fprintf(p.Err, format+"\n", args...)
-}
-
-func (p Printer) Fail(err error) int {
-	var e *Error
-	if !stderrors.As(err, &e) {
-		e = &Error{Code: "CLI_ERROR", Message: err.Error(), Fix: "Read the message; if it names a platform problem, retry with backoff."}
-	}
-	if p.JSON {
-		body := e.Body()
-		if n := p.Update.Notice(); n != nil {
-			body["cli_update"] = n
-		}
-		if n := p.Security.All(); n != nil {
-			body["security_notice"] = n
-		}
-		enc := json.NewEncoder(p.Out)
-		enc.SetEscapeHTML(false)
-		_ = enc.Encode(body)
-	} else {
-		p.Block(p.Err, e)
-	}
-	return ExitCode(e)
-}
-
-func (p Printer) Table(w io.Writer, header []string, rows [][]string) {
-	widths := columnWidths(header, rows)
-	fmt.Fprintln(w, p.paint("1", tableLine(widths, header)))
-	for _, r := range rows {
-		fmt.Fprintln(w, tableLine(widths, r))
-	}
 }
 
 func columnWidths(header []string, rows [][]string) []int {
@@ -324,3 +194,43 @@ func Seconds(ms int64) string {
 	tenths := max((ms+50)/100, 1)
 	return fmt.Sprintf("%d.%d s", tenths/10, tenths%10)
 }
+
+func envelope(version string, v map[string]any) map[string]any {
+	return lo.Assign(map[string]any{"whisk_cli": version, "api": APIVersion}, v)
+}
+
+func withNotices(body map[string]any, update map[string]any, security []string) map[string]any {
+	updated := lo.Ternary(update != nil, map[string]any{"cli_update": update}, nil)
+	secured := lo.Ternary(security != nil, map[string]any{"security_notice": security}, nil)
+	return lo.Assign(body, updated, secured)
+}
+
+func (p Printer) blockLines(e *Error) []string {
+	lines := []string{p.paint("31", e.Code) + ": " + e.Message}
+	url, _ := e.Details["url"].(string)
+	return slices.Concat(lines, indented(e.Fix), indented(url))
+}
+
+func indented(text string) []string {
+	if text == "" {
+		return nil
+	}
+	return []string{"  " + text}
+}
+
+func printed(err error) *Error {
+	var e *Error
+	if !stderrors.As(err, &e) {
+		return &Error{Code: "CLI_ERROR", Message: err.Error(), Fix: "Read the message; if it names a platform problem, retry with backoff."}
+	}
+	return e
+}
+
+func updateNotice(current, latest string) map[string]any {
+	if !Outdated(current, latest) {
+		return nil
+	}
+	return map[string]any{"current": current, "latest": latest, "fix": "Run whisk update, then retry anything that failed as an unknown command."}
+}
+
+func unheard(n *SecurityNotices, v string) bool { return n == nil || v == "" }

@@ -1,9 +1,6 @@
 package api
 
 import (
-	"context"
-	"net/http"
-
 	"github.com/whisk-run/contract/apitypes"
 )
 
@@ -33,9 +30,4 @@ type Lockfile struct {
 type PackageCheck struct {
 	Counts   PackageCounts    `json:"counts"`
 	Findings []PackageFinding `json:"findings"`
-}
-
-func (c *Client) CheckPackages(ctx context.Context, org, app string, files []Lockfile) (PackageCheck, error) {
-	var out PackageCheck
-	return out, c.Do(ctx, http.MethodPost, packagesPath(org, app)+"/check", map[string]any{"files": files}, &out)
 }

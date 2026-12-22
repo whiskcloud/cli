@@ -9,6 +9,7 @@ func TestNextCron(t *testing.T) {
 	utc := time.UTC
 	after := time.Date(2026, 9, 7, 12, 34, 56, 0, utc)
 	syd, _ := time.LoadLocation("Australia/Sydney")
+	santiago, _ := time.LoadLocation("America/Santiago")
 	cases := []struct {
 		expr string
 		loc  *time.Location
@@ -26,6 +27,7 @@ func TestNextCron(t *testing.T) {
 		{"0 6 * * *", syd, "2026-09-07T20:00:00Z"},
 		{"0 12-14 * * *", utc, "2026-09-07T13:00:00Z"},
 		{"5,10 1 * * *", utc, "2026-09-08T01:05:00Z"},
+		{"0 12 5 9 *", santiago, "2027-09-05T15:00:00Z"},
 	}
 	for _, c := range cases {
 		got, ok := NextCron(c.expr, c.loc, after)

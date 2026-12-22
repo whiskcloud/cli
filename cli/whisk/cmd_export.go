@@ -104,23 +104,14 @@ func exportLines(e api.Export, loc *time.Location) []string {
 }
 
 func exportResult(org string, e api.Export) map[string]any {
-	out := map[string]any{"org": org, "id": e.ID, "status": e.Status}
-	if e.URL != "" {
-		out["url"] = e.URL
-	}
-	if !e.URLExpiresAt.IsZero() {
-		out["url_expires_at"] = e.URLExpiresAt
-	}
-	if !e.ExpiresAt.IsZero() {
-		out["expires_at"] = e.ExpiresAt
-	}
-	if e.Bytes > 0 {
-		out["bytes"] = e.Bytes
-	}
-	if len(e.Contents) > 0 {
-		out["contents"] = e.Contents
-	}
-	return out
+	return lo.Assign(
+		map[string]any{"org": org, "id": e.ID, "status": e.Status},
+		entry("url", e.URL != "", e.URL),
+		entry("url_expires_at", !e.URLExpiresAt.IsZero(), e.URLExpiresAt),
+		entry("expires_at", !e.ExpiresAt.IsZero(), e.ExpiresAt),
+		entry("bytes", e.Bytes > 0, e.Bytes),
+		entry("contents", len(e.Contents) > 0, e.Contents),
+	)
 }
 
 func runningExport(err error) (string, bool) {
@@ -137,10 +128,7 @@ func exportFailed(e api.Export) error {
 		return output.New("EXPORT_FAILED", "Export "+e.ID+" ended "+string(e.Status)+" without a link.",
 			"Start the export again with whisk export --wait.", map[string]any{"id": e.ID, "status": e.Status})
 	}
-	details := map[string]any{"id": e.ID}
-	for k, v := range e.Error.Details {
-		details[k] = v
-	}
+	details := lo.Assign(map[string]any{"id": e.ID}, e.Error.Details)
 	return &output.Error{Code: e.Error.Code, Message: e.Error.Message, Fix: e.Error.Fix, Docs: e.Error.Docs, Details: details}
 }
 

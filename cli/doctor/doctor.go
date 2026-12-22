@@ -1,19 +1,19 @@
 package doctor
 
 import (
+	"cmp"
 	"context"
 	"fmt"
-	"os"
 	"path"
-	"path/filepath"
 	"regexp"
 	"slices"
-	"sort"
 	"strings"
 
 	"github.com/samber/lo"
+
 	"github.com/whisk-run/cli/internal/api"
 	rules "github.com/whisk-run/contract/doctor"
+	"github.com/whisk-run/contract/over"
 )
 
 type Options struct {
@@ -39,18 +39,6 @@ type Report struct {
 
 func (r Report) OK() bool { return r.Errors == 0 }
 
-func askOtherApps(ctx context.Context, opts Options) (*OtherApps, []string) {
-	if opts.OtherApps == nil {
-		return nil, nil
-	}
-	apps, err := opts.OtherApps(ctx)
-	var notes []string
-	if err != nil {
-		notes = append(notes, "other apps: the platform could not be asked about every business ("+err.Error()+"); their package findings may be incomplete")
-	}
-	return SummariseOtherApps(apps, opts.Org, opts.App), notes
-}
-
 func withAnswers(r Report, skipped []string, others *OtherApps) Report {
 	return Report{Findings: r.Findings, Fixed: r.Fixed, Skipped: slices.Concat(skipped, r.Skipped), Errors: r.Errors, Warnings: r.Warnings, Plan: r.Plan, OtherApps: others}
 }
@@ -63,45 +51,59 @@ func appendNew(list []string, more []string) []string {
 	return lo.Uniq(slices.Concat(list, more))
 }
 
-func Check(r Repo, c Context) Report {
-	var report Report
-	manifestOK := r.HasManifest && r.ManifestErr == nil
-	for _, rule := range ruleTable {
-		if rule.needsManifest && !manifestOK {
-			report.Skipped = append(report.Skipped, rule.id+": skipped, whisk.yaml is missing or invalid")
-			continue
-		}
-		o := rule.run(r, c)
-		for _, f := range o.findings {
-			if f.Level == rules.Warning && f.Line > 0 && allowedAt(r.Read(f.File), f.Line, f.Rule) {
-				report.Skipped = append(report.Skipped, fmt.Sprintf("%s: allowed at %s:%d by a doctor: allow comment", f.Rule, f.File, f.Line))
-				continue
+func reportOf(ran []outcome, c Context) Report {
+	findings := slices.SortedStableFunc(slices.Values(slices.Concat(lo.Map(ran, func(o outcome, _ int) []Finding { return o.findings })...)), byPlace)
+	errorCount := lo.CountBy(findings, func(f Finding) bool { return f.Level == rules.Error })
+	return Report{
+		Findings: findings,
+		Skipped:  slices.Concat(lo.Map(ran, func(o outcome, _ int) []string { return o.skipped })...),
+		Errors:   errorCount,
+		Warnings: len(findings) - errorCount,
+		Plan:     planOf(c),
+	}
+}
+
+func (rl rule) blockedBy(manifestOK bool) bool { return rl.needsManifest && !manifestOK }
+
+func withoutAllowed(r Repo, o outcome) outcome {
+	allowed := func(f Finding) bool {
+		return f.Level == rules.Warning && f.Line > 0 && allowedAt(r.Read(f.File), f.Line, f.Rule)
+	}
+	return outcome{
+		findings: over.Keep(o.findings, func(f Finding) bool { return !allowed(f) }),
+		skipped: slices.Concat(lo.FilterMap(o.findings, func(f Finding, _ int) (string, bool) {
+			if !allowed(f) {
+				return "", false
 			}
-			report.Findings = append(report.Findings, f)
-		}
-		report.Skipped = append(report.Skipped, o.skipped...)
+			return fmt.Sprintf("%s: allowed at %s:%d by a doctor: allow comment", f.Rule, f.File, f.Line), true
+		}), o.skipped),
 	}
-	sort.SliceStable(report.Findings, func(i, j int) bool {
-		a, b := report.Findings[i], report.Findings[j]
-		if a.Rule != b.Rule {
-			return a.Rule < b.Rule
-		}
-		if a.File != b.File {
-			return a.File < b.File
-		}
-		return a.Line < b.Line
-	})
-	for _, f := range report.Findings {
-		if f.Level == rules.Error {
-			report.Errors++
-		} else {
-			report.Warnings++
-		}
+}
+
+func byPlace(a, b Finding) int {
+	return cmp.Or(strings.Compare(a.Rule, b.Rule), strings.Compare(a.File, b.File), cmp.Compare(a.Line, b.Line))
+}
+
+func planOf(c Context) string {
+	if c.Validation == nil {
+		return ""
 	}
-	if c.Validation != nil {
-		report.Plan = c.Validation.Plan
+	return c.Validation.Plan
+}
+
+func lockfileCandidates(files []File) []File {
+	return over.Keep(files, func(f File) bool { return isLockfile(f.Path) && !f.Binary && f.Size <= maxLockfile })
+}
+
+func withLockfile(out []api.Lockfile, p string, content []byte) []api.Lockfile {
+	return slices.Concat(out, []api.Lockfile{{Path: p, Content: string(content)}})
+}
+
+func otherAppsNotes(err error) []string {
+	if err == nil {
+		return nil
 	}
-	return report
+	return []string{"other apps: the platform could not be asked about every business (" + err.Error() + "); their package findings may be incomplete"}
 }
 
 func allowedAt(content []byte, line int, rule string) bool {
@@ -138,28 +140,6 @@ const (
 	maxLockfile  = 8 << 20
 	maxLockfiles = 50
 )
-
-func lockfiles(r Repo) []api.Lockfile {
-	var out []api.Lockfile
-	for _, f := range r.Files {
-		if len(out) == maxLockfiles {
-			break
-		}
-		if !isLockfile(f.Path) || f.Binary || f.Size > maxLockfile {
-			continue
-		}
-		content := f.Content
-		if content == nil {
-			b, err := os.ReadFile(filepath.Join(r.Dir, filepath.FromSlash(f.Path)))
-			if err != nil {
-				continue
-			}
-			content = b
-		}
-		out = append(out, api.Lockfile{Path: f.Path, Content: string(content)})
-	}
-	return out
-}
 
 func isLockfile(p string) bool {
 	for _, seg := range strings.Split(path.Dir(p), "/") {

@@ -4,12 +4,16 @@ import (
 	"context"
 	"errors"
 	"io"
+	"maps"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/samber/lo"
+
+	"github.com/whisk-run/contract/over"
 	"github.com/whisk-run/contract/retry"
 )
 
@@ -44,23 +48,6 @@ func spread(base time.Duration, jitter float64) time.Duration {
 	return time.Duration(float64(base) * (0.75 + 0.5*jitter))
 }
 
-func parseRetryAfter(v string, now time.Time) (time.Duration, bool) {
-	v = strings.TrimSpace(v)
-	if v == "" {
-		return 0, false
-	}
-	if n, err := strconv.Atoi(v); err == nil {
-		if n < 0 {
-			return 0, false
-		}
-		return time.Duration(min(n, int(maxRetryAfter/time.Second)+1)) * time.Second, true
-	}
-	if t, err := http.ParseTime(v); err == nil {
-		return max(t.Sub(now), 0), true
-	}
-	return 0, false
-}
-
 func streamStep(failures int, gotData bool, err error, jitter float64) (int, time.Duration, bool) {
 	var e *Error
 	if errors.As(err, &e) && !transientStatus(e.Status) {
@@ -81,26 +68,6 @@ var errStreamIdle = errors.New("the stream sent nothing for too long")
 
 var errStreamEnded = errors.New("the stream kept ending without sending anything")
 
-func (c *Client) stream(ctx context.Context, path string, read func(io.Reader) error) error {
-	idle := c.streamIdle
-	if idle <= 0 {
-		idle = streamIdle
-	}
-	connCtx, cancel := context.WithCancelCause(ctx)
-	defer cancel(nil)
-	timer := time.AfterFunc(idle, func() { cancel(errStreamIdle) })
-	defer timer.Stop()
-	resp, err := c.open(connCtx, path, "text/event-stream")
-	if err == nil {
-		defer resp.Body.Close()
-		err = read(&idleReader{r: resp.Body, timer: timer, idle: idle})
-	}
-	if err != nil && ctx.Err() == nil && errors.Is(context.Cause(connCtx), errStreamIdle) {
-		return &Unavailable{Err: errStreamIdle}
-	}
-	return err
-}
-
 type idleReader struct {
 	r     io.Reader
 	timer *time.Timer
@@ -115,20 +82,6 @@ func (i *idleReader) Read(p []byte) (int, error) {
 	return n, err
 }
 
-func (c *Client) pause(ctx context.Context, d time.Duration) error {
-	if c.Sleep != nil {
-		return c.Sleep(ctx, d)
-	}
-	t := time.NewTimer(d)
-	defer t.Stop()
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-t.C:
-		return nil
-	}
-}
-
 type tailCursor struct {
 	at   time.Time
 	seen map[string]bool
@@ -138,27 +91,36 @@ func lineKey(l LogLine) string {
 	return l.At.UTC().Format(time.RFC3339Nano) + "\x00" + l.Stream + "\x00" + l.Host + "\x00" + l.Unit + "\x00" + l.Line
 }
 
+func idleFor(set time.Duration) time.Duration {
+	if set <= 0 {
+		return streamIdle
+	}
+	return set
+}
+
+func streamError(err, ctxErr, cause error) error {
+	if err != nil && ctxErr == nil && errors.Is(cause, errStreamIdle) {
+		return &Unavailable{Err: errStreamIdle}
+	}
+	return err
+}
+
 func (c tailCursor) advance(batch []LogLine) ([]LogLine, tailCursor) {
-	at := c.at
-	seen := make(map[string]bool, len(c.seen))
-	for k := range c.seen {
-		seen[k] = true
-	}
-	fresh := make([]LogLine, 0, len(batch))
-	for _, l := range batch {
-		key := lineKey(l)
-		if l.At.Equal(at) && seen[key] {
-			continue
-		}
+	latest := over.Scan(batch, c.at, func(_ int, at time.Time, l LogLine) time.Time {
 		if l.At.After(at) {
-			at, seen = l.At, map[string]bool{}
+			return l.At
 		}
-		if l.At.Equal(at) {
-			seen[key] = true
-		}
-		fresh = append(fresh, l)
-	}
-	return fresh, tailCursor{at: at, seen: seen}
+		return at
+	})
+	keys := lo.Map(batch, func(l LogLine, _ int) string { return lineKey(l) })
+	places := lo.GroupBy(lo.Range(len(keys)), func(i int) string { return keys[i] })
+	fresh := lo.Filter(batch, func(l LogLine, i int) bool {
+		return !l.At.Equal(latest[i]) || !c.seen[keys[i]] && places[keys[i]][0] == i
+	})
+	end := latest[len(batch)]
+	kept := lo.Ternary(end.Equal(c.at), slices.Sorted(maps.Keys(c.seen)), nil)
+	now := lo.FilterMap(batch, func(l LogLine, i int) (string, bool) { return keys[i], l.At.Equal(end) })
+	return fresh, tailCursor{at: end, seen: over.Set(slices.Concat(kept, now))}
 }
 
 func (c tailCursor) since(asked string) string {
@@ -166,6 +128,23 @@ func (c tailCursor) since(asked string) string {
 		return asked
 	}
 	return c.at.UTC().Format(time.RFC3339Nano)
+}
+
+func retryAfterAsked(v string, date time.Time, dateErr error, now time.Time) (time.Duration, bool) {
+	trimmed := strings.TrimSpace(v)
+	if trimmed == "" {
+		return 0, false
+	}
+	if n, err := strconv.Atoi(trimmed); err == nil {
+		if n < 0 {
+			return 0, false
+		}
+		return time.Duration(min(n, int(maxRetryAfter/time.Second)+1)) * time.Second, true
+	}
+	if dateErr == nil {
+		return max(date.Sub(now), 0), true
+	}
+	return 0, false
 }
 
 func (c *Client) followLines(ctx context.Context, path func(since string) string, since string, fn func([]LogLine) error) error {

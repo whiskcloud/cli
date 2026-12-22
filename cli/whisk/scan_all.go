@@ -5,8 +5,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"strings"
 	"time"
+
+	"github.com/samber/lo"
 
 	"github.com/whisk-run/cli/doctor"
 	"github.com/whisk-run/cli/internal/api"
@@ -17,6 +20,10 @@ import (
 	"github.com/whisk-run/contract/status"
 )
 
+const elsewhereLimit = 15 * time.Second
+
+const elsewhereAtOnce = 4
+
 type orgPackages struct {
 	Org      string                 `json:"org"`
 	Included bool                   `json:"included"`
@@ -26,18 +33,10 @@ type orgPackages struct {
 var deployRoles = map[apitypes.Role]bool{apitypes.RoleOwner: true, apitypes.RoleAdmin: true, apitypes.RoleDeveloper: true}
 
 func fixingOrgs(orgs []apitypes.Org) []string {
-	out := []string{}
-	for _, o := range orgs {
-		if deployRoles[o.Role] && o.Status == status.OrgActive {
-			out = append(out, o.Slug)
-		}
-	}
-	return out
+	return lo.FilterMap(orgs, func(o apitypes.Org, _ int) (string, bool) {
+		return o.Slug, deployRoles[o.Role] && o.Status == status.OrgActive
+	})
 }
-
-const elsewhereLimit = 15 * time.Second
-
-const elsewhereAtOnce = 4
 
 func packagesEverywhere(ctx context.Context, client *api.Client) ([]orgPackages, error) {
 	ctx, cancel := context.WithTimeout(ctx, elsewhereLimit)
@@ -72,13 +71,11 @@ func packagesEverywhere(ctx context.Context, client *api.Client) ([]orgPackages,
 }
 
 func otherApps(orgs []orgPackages) []doctor.OtherApp {
-	out := []doctor.OtherApp{}
-	for _, o := range orgs {
-		for _, a := range o.Apps {
-			out = append(out, doctor.OtherApp{Org: o.Org, App: a.App, Findings: a.Scan.Findings})
-		}
-	}
-	return out
+	return lo.FlatMap(orgs, func(o orgPackages, _ int) []doctor.OtherApp {
+		return lo.Map(o.Apps, func(a apitypes.AppPackages, _ int) doctor.OtherApp {
+			return doctor.OtherApp{Org: o.Org, App: a.App, Findings: a.Scan.Findings}
+		})
+	})
 }
 
 func nothingAsked(orgs []orgPackages, err error) bool {
@@ -101,41 +98,50 @@ type scanAllResult struct {
 }
 
 func scanAllView(orgs []orgPackages) scanAllResult {
-	out := scanAllResult{Apps: []scanAllApp{}, NotIncluded: []string{}}
-	for _, o := range orgs {
-		if !o.Included {
-			out.NotIncluded = append(out.NotIncluded, o.Org)
-			continue
-		}
-		for _, a := range o.Apps {
-			if len(a.Scan.Findings) == 0 {
-				out.Clean++
-				continue
-			}
-			out.Apps = append(out.Apps, scanAllApp{Org: o.Org, App: a.App, Name: a.Name, Counts: a.Scan.Counts, Checked: a.Scan.FinishedAt, Findings: a.Scan.Findings})
-		}
-	}
-	return out
+	included := lo.Filter(orgs, func(o orgPackages, _ int) bool { return o.Included })
+	without := lo.FilterMap(orgs, func(o orgPackages, _ int) (string, bool) { return o.Org, !o.Included })
+	apps := lo.FlatMap(included, func(o orgPackages, _ int) []scanAllApp {
+		return lo.FilterMap(o.Apps, func(a apitypes.AppPackages, _ int) (scanAllApp, bool) {
+			return scanAllApp{Org: o.Org, App: a.App, Name: a.Name, Counts: a.Scan.Counts, Checked: a.Scan.FinishedAt, Findings: a.Scan.Findings}, len(a.Scan.Findings) > 0
+		})
+	})
+	checked := lo.SumBy(included, func(o orgPackages) int { return len(o.Apps) })
+	return scanAllResult{Apps: apps, Clean: checked - len(apps), NotIncluded: without}
 }
 
 func printScanAll(p output.Printer, w io.Writer, v scanAllResult, loc *time.Location) {
-	for _, a := range v.Apps {
-		fmt.Fprintf(w, "%s/%s: %s. Checked %s.\n", a.Org, a.App, scanSummary(a.Counts), whenIn(a.Checked, loc))
-		p.Table(w, findingHeader, findingRows(a.Findings))
-		fmt.Fprintln(w)
+	for _, t := range scanAllTexts(v, loc) {
+		_, _ = io.WriteString(w, t.Before)
+		if t.Rows != nil {
+			p.Table(w, t.Header, t.Rows)
+		}
+		_, _ = io.WriteString(w, t.After)
 	}
+}
+
+func scanAllTexts(v scanAllResult, loc *time.Location) []tabledText {
+	apps := lo.Map(v.Apps, func(a scanAllApp, _ int) tabledText {
+		return tabledText{Before: fmt.Sprintf("%s/%s: %s. Checked %s.\n", a.Org, a.App, scanSummary(a.Counts), whenIn(a.Checked, loc)),
+			Header: findingHeader, Rows: findingRows(a.Findings), After: "\n"}
+	})
+	return slices.Concat(apps, []tabledText{{Before: scanAllSummary(v)}})
+}
+
+func scanAllSummary(v scanAllResult) string {
+	one := v.Clean == 1
+	plural := lo.Ternary(one, "", "s")
+	found := len(v.Apps) > 0
+	others := lo.Ternary(found && v.Clean > 0, fmt.Sprintf("%d other app%s checked %s nothing to fix now.\n", v.Clean, plural, lo.Ternary(one, "has", "have")), "")
+	without := lo.Ternary(len(v.NotIncluded) > 0, fmt.Sprintf("Not checked, because the business's plan does not include package scanning: %s.\n", strings.Join(v.NotIncluded, ", ")), "")
+	return scanAllNextStep(found, v.Clean, plural) + others + without
+}
+
+func scanAllNextStep(found bool, clean int, plural string) string {
 	switch {
-	case len(v.Apps) > 0:
-		fmt.Fprintln(w, "Upgrade each package to its FIXED IN version or newer in that app's repository (a base image package by moving to a newer base image), deploy, then run whisk scan --now there.")
-	case v.Clean > 0:
-		fmt.Fprintf(w, "Nothing to fix now in the %d app%s checked.\n", v.Clean, map[bool]string{true: "", false: "s"}[v.Clean == 1])
-	default:
-		fmt.Fprintln(w, "No app you can deploy has a finished check yet.")
+	case found:
+		return "Upgrade each package to its FIXED IN version or newer in that app's repository (a base image package by moving to a newer base image), deploy, then run whisk scan --now there.\n"
+	case clean > 0:
+		return fmt.Sprintf("Nothing to fix now in the %d app%s checked.\n", clean, plural)
 	}
-	if len(v.Apps) > 0 && v.Clean > 0 {
-		fmt.Fprintf(w, "%d other app%s checked %s nothing to fix now.\n", v.Clean, map[bool]string{true: "", false: "s"}[v.Clean == 1], map[bool]string{true: "has", false: "have"}[v.Clean == 1])
-	}
-	if len(v.NotIncluded) > 0 {
-		fmt.Fprintf(w, "Not checked, because the business's plan does not include package scanning: %s.\n", strings.Join(v.NotIncluded, ", "))
-	}
+	return "No app you can deploy has a finished check yet.\n"
 }

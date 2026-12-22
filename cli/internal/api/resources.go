@@ -3,11 +3,8 @@
 package api
 
 import (
-	"bufio"
 	"context"
 	"encoding/json"
-	"fmt"
-	"io"
 	"net/http"
 	"net/url"
 	"reflect"
@@ -85,19 +82,21 @@ func (c *Client) asking(ctx context.Context, method, path string, in, out any) (
 	if err != nil {
 		return nil, err
 	}
-	if status == http.StatusAccepted {
-		var asked apitypes.PersonRequestAnswer
-		if err := json.Unmarshal(raw, &asked); err != nil || asked.Request.ID == "" {
-			return nil, &Error{Status: status, Code: "PLATFORM_UNAVAILABLE", Message: method + " " + path + " answered 202 without the request it kept.", Fix: "Retry with backoff."}
-		}
-		return &asked.Request, nil
+	kept := isKept(status)
+	if kept {
+		return keptRequest(method, path, status, raw)
 	}
-	if out != nil && len(raw) > 0 {
-		if err := json.Unmarshal(raw, out); err != nil {
-			return nil, &Error{Status: status, Code: "PLATFORM_UNAVAILABLE", Message: method + " " + path + " answered with a body that is not the API's JSON.", Fix: "Retry with backoff."}
-		}
+	return nil, decodeAnswer(method, path, status, raw, out)
+}
+
+func decodeAnswer(method, path string, status int, raw json.RawMessage, out any) error {
+	if out == nil || len(raw) == 0 {
+		return nil
 	}
-	return nil, nil
+	if err := json.Unmarshal(raw, out); err != nil {
+		return &Error{Status: status, Code: "PLATFORM_UNAVAILABLE", Message: method + " " + path + " answered with a body that is not the API's JSON.", Fix: "Retry with backoff."}
+	}
+	return nil
 }
 
 func ask[In, Out any](ctx context.Context, c *Client, r endpoints.Route[In, Out], in In, values ...string) (Out, *PersonRequest, error) {
@@ -107,12 +106,9 @@ func ask[In, Out any](ctx context.Context, c *Client, r endpoints.Route[In, Out]
 		return out, nil, err
 	}
 	t := reflect.TypeFor[In]()
-	path, body := sent(path, in, t == reflect.TypeFor[endpoints.None](), endpoints.Query(in), len(endpoints.QueryNames(t)) > 0)
-	var dst any = &out
-	if _, none := any(out).(endpoints.None); none {
-		dst = nil
-	}
-	asked, err := c.asking(ctx, r.Method, strings.TrimPrefix(path, "/v1"), body, dst)
+	to, body := sent(path, in, t == reflect.TypeFor[endpoints.None](), endpoints.Query(in), len(endpoints.QueryNames(t)) > 0)
+	into := answerInto(&out)
+	asked, err := c.asking(ctx, r.Method, strings.TrimPrefix(to, "/v1"), body, into)
 	return out, asked, err
 }
 
@@ -204,21 +200,7 @@ type RunFilter struct {
 }
 
 func (c *Client) ListRuns(ctx context.Context, org, app string, f RunFilter) ([]Run, error) {
-	q := url.Values{}
-	if f.Function != "" {
-		q.Set("function", f.Function)
-	}
-	if f.Status != "" {
-		q.Set("status", f.Status)
-	}
-	if !f.Since.IsZero() {
-		q.Set("since", f.Since.UTC().Format(time.RFC3339))
-	}
-	path := appPath(org, app) + "/runs"
-	if enc := q.Encode(); enc != "" {
-		path += "?" + enc
-	}
-	return listAll[Run](ctx, c, path)
+	return listAll[Run](ctx, c, runsPath(org, app, f))
 }
 
 func (c *Client) ListApprovals(ctx context.Context, org, app, status string) ([]Approval, error) {
@@ -294,73 +276,13 @@ type LogQuery struct {
 	Limit int
 }
 
-func (q LogQuery) values() url.Values {
-	v := url.Values{}
-	if q.Env != "" {
-		v.Set("env", q.Env)
-	}
-	if q.Grep != "" {
-		v.Set("q", q.Grep)
-	}
-	if q.Since != "" {
-		v.Set("since", q.Since)
-	}
-	if q.Limit > 0 {
-		v.Set("limit", fmt.Sprint(q.Limit))
-	}
-	return v
-}
-
 func (c *Client) Logs(ctx context.Context, org, app string, q LogQuery) ([]LogLine, error) {
 	out, err := Send(ctx, c, endpoints.GetLogs, endpoints.GetLogsQuery{Env: q.Env, Q: q.Grep, Since: q.Since, Limit: max(q.Limit, 0)}, org, app)
 	return out.Items, err
 }
 
 func (c *Client) TailLogs(ctx context.Context, org, app string, q LogQuery, fn func([]LogLine) error) error {
-	return c.followLines(ctx, func(since string) string {
-		v := q.values()
-		v.Set("stream", "true")
-		if since != "" {
-			v.Set("since", since)
-		}
-		return appPath(org, app) + "/logs?" + v.Encode()
-	}, q.Since, fn)
-}
-
-func readLineEvents(r io.Reader, fn func([]LogLine) error) error {
-	sc := bufio.NewScanner(r)
-	sc.Buffer(make([]byte, 64<<10), 8<<20)
-	var data []string
-	flush := func() error {
-		if len(data) == 0 {
-			return nil
-		}
-		raw := strings.Join(data, "\n")
-		data = nil
-		var batch []LogLine
-		if err := json.Unmarshal([]byte(raw), &batch); err != nil {
-			return nil
-		}
-		return fn(batch)
-	}
-	for sc.Scan() {
-		line := strings.TrimRight(sc.Text(), "\r")
-		switch {
-		case line == "":
-			if err := flush(); err != nil {
-				return err
-			}
-		case strings.HasPrefix(line, "data:"):
-			data = append(data, strings.TrimPrefix(strings.TrimPrefix(line, "data:"), " "))
-		}
-	}
-	if err := flush(); err != nil {
-		return err
-	}
-	if err := sc.Err(); err != nil {
-		return &Unavailable{Err: err}
-	}
-	return nil
+	return c.followLines(ctx, func(since string) string { return tailPath(org, app, q, since) }, q.Since, fn)
 }
 
 func (c *Client) ErrorGroups(ctx context.Context, org, app, query, since string, limit int) ([]ErrorGroup, error) {
@@ -390,4 +312,10 @@ type LogDestinations = apitypes.LogDestinationList
 func (c *Client) TestLogDestination(ctx context.Context, org, id string) error {
 	_, err := Call(ctx, c, endpoints.TestLogDestination, org, id)
 	return err
+}
+
+func keptRequest(method, path string, status int, raw []byte) (*PersonRequest, error) {
+	var asked apitypes.PersonRequestAnswer
+	err := json.Unmarshal(raw, &asked)
+	return keptFrom(method, path, status, asked.Request, err)
 }

@@ -6,8 +6,9 @@ import (
 	"io"
 	"net/http"
 
-	"github.com/whisk-run/contract/inbound"
 	"time"
+
+	"github.com/whisk-run/contract/inbound"
 
 	werrors "github.com/whisk-run/contract/errors"
 )

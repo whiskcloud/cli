@@ -3,12 +3,19 @@
 package whisk
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
+	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"time"
 
 	"github.com/samber/lo"
@@ -17,6 +24,7 @@ import (
 
 	"github.com/whisk-run/contract/endpoints"
 	"github.com/whisk-run/contract/run"
+	"github.com/whisk-run/contract/run/runhttp"
 	"github.com/whisk-run/contract/tokensig"
 
 	"github.com/whisk-run/cli/internal/api"
@@ -71,7 +79,7 @@ func (s *session) runCallOne(o callOptions, rawMethod, path string) error {
 	if err != nil {
 		return err
 	}
-	body, header, err := callBodyPlan(o.Data, raw, header)
+	body, sent, err := callBodyPlan(o.Data, raw, header)
 	if err != nil {
 		return err
 	}
@@ -85,7 +93,7 @@ func (s *session) runCallOne(o callOptions, rawMethod, path string) error {
 	}
 	addr := s.callResolver(client, org, app, o.Environment)
 	hc := callHTTPClient(o.Timeout)
-	u, envName, a, err := s.callOnce(addr, hc, method, path, header, body, token, key, o.Timeout)
+	u, envName, a, err := s.callOnce(addr, hc, method, path, sent, body, token, key, o.Timeout)
 	if err != nil {
 		return err
 	}
@@ -130,6 +138,17 @@ func (s *session) appAddress(client *api.Client, org, app, env string) (string, 
 	return pickEnvironment(org, app, envs, env)
 }
 
+type callRequest struct {
+	hc      *http.Client
+	method  string
+	path    string
+	header  http.Header
+	body    []byte
+	token   string
+	key     ed25519.PrivateKey
+	timeout time.Duration
+}
+
 func (s *session) callOnce(res *callAddressResolver, hc *http.Client, method, path string, header http.Header, body []byte, token string, key ed25519.PrivateKey, timeout time.Duration) (*url.URL, string, callAnswer, error) {
 	base, envName, cached, err := res.address()
 	if err != nil {
@@ -148,25 +167,114 @@ func (s *session) callOnce(res *callAddressResolver, hc *http.Client, method, pa
 	if !changed {
 		return u, envName, a, err
 	}
-	u, err = callTarget(fresh, path)
+	return s.callAt(callRequest{hc: hc, method: method, path: path, header: header, body: body, token: token, key: key, timeout: timeout}, fresh, freshEnv)
+}
+
+func (s *session) callAt(r callRequest, base, envName string) (*url.URL, string, callAnswer, error) {
+	u, err := callTarget(base, r.path)
 	if err != nil {
 		return nil, "", callAnswer{}, err
 	}
-	a, _, err = s.sendCall(hc, method, u, header, body, token, key, timeout)
-	return u, freshEnv, a, err
+	a, _, err := s.sendCall(r.hc, r.method, u, r.header, r.body, r.token, r.key, r.timeout)
+	return u, envName, a, err
 }
 
-func (r *callAddressResolver) refresh(was string) (url, env string, changed bool) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	lookup := refreshLookup(r.cached, r.refreshed)
-	if lookup {
-		r.refreshed = true
-		if err := r.lookup(); err != nil {
-			return "", "", false
-		}
+func callTarget(base, path string) (*url.URL, error) {
+	b, baseErr := url.Parse(base)
+	p, pathErr := url.Parse(path)
+	return targetOf(base, path, b, baseErr, p, pathErr)
+}
+
+func (s *session) sendCall(hc *http.Client, method string, u *url.URL, header http.Header, body []byte, token string, key ed25519.PrivateKey, timeout time.Duration) (callAnswer, bool, error) {
+	ctx, cancel := context.WithTimeout(s.ctx, timeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, method, u.String(), bytes.NewReader(body))
+	if err != nil {
+		return callAnswer{}, false, unmadeCall(err)
 	}
-	return r.url, r.name, addressChanged(was, r.url)
+	req.Header = signedHeader(header, token, signatureOf(key, req, body, token))
+	resp, err := hc.Do(req)
+	if err != nil {
+		late := timedOut(err)
+		return callAnswer{}, !late && unreached(err), unansweredCall(method, u, timeout, late, err)
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, callAnswerLimit+1))
+	if err != nil {
+		return callAnswer{}, false, cutOffAnswer(u, resp.StatusCode, err)
+	}
+	return answerOf(resp.StatusCode, resp.Header, raw), false, nil
+}
+
+func signatureOf(key ed25519.PrivateKey, req *http.Request, body []byte, token string) string {
+	if key == nil {
+		return ""
+	}
+	return tokensig.Sign(key, req.Method, req.URL.RequestURI(), time.Now(), body, token)
+}
+
+func timedOut(err error) bool {
+	var ne net.Error
+	return errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &ne) && ne.Timeout())
+}
+
+func unreached(err error) bool {
+	return neverConnected(err) || serverUnverified(err)
+}
+
+func neverConnected(err error) bool {
+	var dns *net.DNSError
+	var op *net.OpError
+	return errors.As(err, &dns) || (errors.As(err, &op) && op.Op == "dial")
+}
+
+func serverUnverified(err error) bool {
+	var host x509.HostnameError
+	var unknown x509.UnknownAuthorityError
+	var verify *tls.CertificateVerificationError
+	return errors.As(err, &host) || errors.As(err, &unknown) || errors.As(err, &verify)
+}
+
+func callHTTPClient(timeout time.Duration) *http.Client {
+	hc := runhttp.Client(timeout)
+	hc.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	return hc
+}
+
+func printCallBody(w io.Writer, a callAnswer) {
+	var out bytes.Buffer
+	err := json.Indent(&out, a.Body, "", "  ")
+	_, _ = io.WriteString(w, callBodyText(a, out.String(), err))
+}
+
+func (s *session) saveCallAnswer(path, org, app, envName, method, url string, a callAnswer) error {
+	if err := os.WriteFile(underDir(s.env.Dir, path), a.Body, 0o600); err != nil {
+		return unsavedAnswer(path, err)
+	}
+	if refused := truncatedSave(path, a); refused != nil {
+		return refused
+	}
+	site := callSite{org: org, app: app, envName: envName, method: method, url: url}
+	s.printer.Result(site.result(a, map[string]any{"output": path, "bytes": len(a.Body)}), func(w io.Writer) { fmt.Fprintf(w, "Saved %d bytes to %s.\n", len(a.Body), path) })
+	s.callStatus(site, a)
+	return nil
+}
+
+func (s *session) callStatus(site callSite, a callAnswer) {
+	if !s.printer.Quiet {
+		fmt.Fprint(s.env.Stderr, site.line(a))
+	}
+}
+
+func (s *session) callAnswered(outFile, org, app, envName, method, url string, a callAnswer) error {
+	saving := outFile != ""
+	if saving {
+		return s.saveCallAnswer(outFile, org, app, envName, method, url, a)
+	}
+	site := callSite{org: org, app: app, envName: envName, method: method, url: url}
+	s.printer.Result(site.result(a, map[string]any{"body": a.bodyValue(), "truncated": a.Truncated}), func(w io.Writer) { printCallBody(w, a) })
+	s.callStatus(site, a)
+	return nil
 }
 
 func (s *session) callBatchOne(addr *callAddressResolver, hc *http.Client, it callBatchItem, token string, key ed25519.PrivateKey, timeout time.Duration) map[string]any {
@@ -178,54 +286,77 @@ func (s *session) callBatchOne(addr *callAddressResolver, hc *http.Client, it ca
 }
 
 func (s *session) callBatch(from, environment string, timeout time.Duration, parallel int) error {
-	items, err := s.readCallBatch(from)
+	b, err := s.prepareBatch(from, environment, timeout)
 	if err != nil {
 		return err
+	}
+	started := time.Now()
+	results := s.sendBatch(b, parallel)
+	return s.batchOutcome(b, results, time.Since(started).Round(time.Millisecond))
+}
+
+type preparedBatch struct {
+	items    []callBatchItem
+	token    string
+	key      ed25519.PrivateKey
+	org, app string
+	addr     *callAddressResolver
+	hc       *http.Client
+	timeout  time.Duration
+}
+
+func (s *session) prepareBatch(from, environment string, timeout time.Duration) (preparedBatch, error) {
+	items, err := s.readCallBatch(from)
+	if err != nil {
+		return preparedBatch{}, err
 	}
 	token, key, err := s.callCredential()
 	if err != nil {
-		return err
+		return preparedBatch{}, err
 	}
 	client, org, app, err := s.appClient()
 	if err != nil {
-		return err
+		return preparedBatch{}, err
 	}
 	addr := s.callResolver(client, org, app, environment)
 	if _, _, _, err := addr.address(); err != nil {
-		return err
+		return preparedBatch{}, err
 	}
-	hc := callHTTPClient(timeout)
-	started := time.Now()
+	return preparedBatch{items: items, token: token, key: key, org: org, app: app, addr: addr, hc: callHTTPClient(timeout), timeout: timeout}, nil
+}
 
-	slots := lo.Times(len(items), func(int) chan map[string]any { return make(chan map[string]any, 1) })
+func (s *session) sendBatch(b preparedBatch, parallel int) []map[string]any {
+	slots := lo.Times(len(b.items), func(int) chan map[string]any { return make(chan map[string]any, 1) })
 	finished := make(chan struct{})
 	run.Spawn(s.ctx, "whisk call --batch", func(ctx context.Context) error {
 		defer close(finished)
-		return run.Each(ctx, parallel, lo.Range(len(items)), func(_ context.Context, i int) error {
-			slots[i] <- s.callBatchOne(addr, hc, items[i], token, key, timeout)
+		return run.Each(ctx, parallel, lo.Range(len(b.items)), func(_ context.Context, i int) error {
+			slots[i] <- s.callBatchOne(b.addr, b.hc, b.items[i], b.token, b.key, b.timeout)
 			return nil
 		})
 	})
 
 	enc := json.NewEncoder(s.env.Stdout)
 	enc.SetEscapeHTML(false)
-	results := lo.Map(items, func(_ callBatchItem, i int) map[string]any {
+	results := lo.Map(b.items, func(_ callBatchItem, i int) map[string]any {
 		answer := <-slots[i]
 		_ = enc.Encode(answer)
 		return answer
 	})
 	<-finished
+	return results
+}
 
-	took := time.Since(started).Round(time.Millisecond)
-	failed, summary := batchSummary(items, results)
+func (s *session) batchOutcome(b preparedBatch, results []map[string]any, took time.Duration) error {
+	failed, summary := batchSummary(b.items, results)
 	if !s.printer.Quiet {
-		fmt.Fprint(s.env.Stderr, batchStatusLine(len(items), org, app, took, len(failed)))
+		fmt.Fprint(s.env.Stderr, batchStatusLine(len(b.items), b.org, b.app, took, len(failed)))
 	}
 	if summary != nil {
 		return summary
 	}
 	if s.printer.JSON {
-		s.printer.Result(map[string]any{"org": org, "app": app, "requests": len(items), "failed": 0, "ms": took.Milliseconds()}, nil)
+		s.printer.Result(map[string]any{"org": b.org, "app": b.app, "requests": len(b.items), "failed": 0, "ms": took.Milliseconds()}, nil)
 	}
 	return nil
 }

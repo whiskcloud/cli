@@ -5,12 +5,14 @@ import (
 	"path"
 	"regexp"
 	"slices"
-	"sort"
 	"strings"
 
 	gitignore "github.com/sabhiram/go-gitignore"
+	"github.com/samber/lo"
 
 	"github.com/whisk-run/cli/internal/stack"
+	"github.com/whisk-run/contract/manifest"
+	"github.com/whisk-run/contract/over"
 )
 
 var devFolders = map[string]bool{
@@ -29,97 +31,105 @@ var deployScripts = []string{
 var reNpmRun = regexp.MustCompile(`\b(?:npm\s+run|yarn(?:\s+run)?|pnpm(?:\s+run)?|bun\s+run)\s+([\w:.-]+)`)
 
 func deployTexts(r Repo) []string {
-	out := []string{string(r.ManifestSrc), r.Manifest.Migrate}
-	for _, w := range r.Manifest.Workers {
-		out = append(out, w.Command)
-	}
-	for _, name := range dockerfiles(r) {
-		out = append(out, string(r.Read(name)))
-	}
-	out = append(out, string(r.Read("Procfile")))
+	texts := slices.Concat(
+		[]string{string(r.ManifestSrc), r.Manifest.Migrate},
+		lo.Map(r.Manifest.Workers, func(w manifest.Worker, _ int) string { return w.Command }),
+		lo.Map(dockerfiles(r), func(name string, _ int) string { return string(r.Read(name)) }),
+		[]string{string(r.Read("Procfile"))},
+	)
 	var pkg struct {
 		Main    string            `json:"main"`
 		Scripts map[string]string `json:"scripts"`
 	}
-	if src := r.Read("package.json"); src != nil && json.Unmarshal(src, &pkg) == nil {
-		out = append(out, pkg.Main)
-		queue := append([]string(nil), deployScripts...)
-		for _, t := range out {
-			for _, m := range reNpmRun.FindAllStringSubmatch(t, -1) {
-				queue = append(queue, m[1])
-			}
-		}
-		seen := map[string]bool{}
-		for len(queue) > 0 {
-			name := queue[0]
-			queue = queue[1:]
-			s, ok := pkg.Scripts[name]
-			if seen[name] || !ok {
-				continue
-			}
-			seen[name] = true
-			out = append(out, s)
-			for _, m := range reNpmRun.FindAllStringSubmatch(s, -1) {
-				queue = append(queue, m[1])
-			}
-		}
+	src := r.Read("package.json")
+	if src == nil || json.Unmarshal(src, &pkg) != nil {
+		return texts
 	}
-	return out
+	named := slices.Concat(texts, []string{pkg.Main})
+	return slices.Concat(named, scriptsRun(pkg.Scripts, slices.Concat(deployScripts, npmRuns(named))))
+}
+
+func npmRuns(texts []string) []string {
+	return lo.FlatMap(texts, func(t string, _ int) []string {
+		return lo.Map(reNpmRun.FindAllStringSubmatch(t, -1), func(m []string, _ int) string { return m[1] })
+	})
+}
+
+type scriptWalk struct{ next, ran []string }
+
+func scriptsRun(scripts map[string]string, names []string) []string {
+	done := over.While(scriptWalk{next: names}, func(w scriptWalk) bool { return len(w.next) > 0 }, func(w scriptWalk) scriptWalk {
+		fresh := lo.Uniq(lo.Filter(w.next, func(n string, _ int) bool {
+			_, ok := scripts[n]
+			return ok && !slices.Contains(w.ran, n)
+		}))
+		return scriptWalk{next: npmRuns(textsOf(scripts, fresh)), ran: slices.Concat(w.ran, fresh)}
+	})
+	return textsOf(scripts, done.ran)
+}
+
+func textsOf(scripts map[string]string, names []string) []string {
+	return lo.Map(names, func(n string, _ int) string { return scripts[n] })
 }
 
 func topFolders(files []File) []string {
-	set := map[string]bool{}
-	for _, f := range files {
-		if i := strings.IndexByte(f.Path, '/'); i > 0 {
-			set[f.Path[:i]] = true
+	tops := lo.FilterMap(files, func(f File, _ int) (string, bool) {
+		i := strings.IndexByte(f.Path, '/')
+		if i <= 0 {
+			return "", false
 		}
-	}
-	out := make([]string, 0, len(set))
-	for d := range set {
-		out = append(out, d)
-	}
-	sort.Strings(out)
-	return out
+		return f.Path[:i], true
+	})
+	return slices.Sorted(slices.Values(lo.Uniq(tops)))
 }
 
-func shippedByDockerfile(dockerfile, dockerignore []byte, dir string) bool {
-	if dockerignore != nil {
-		ign := gitignore.CompileIgnoreLines(strings.Split(string(dockerignore), "\n")...)
-		if ign.MatchesPath(dir+"/") || ign.MatchesPath(dir) {
-			return false
-		}
+func shippedByDockerfile(written bool, dockerfile []instruction, dockerignore []byte, dir string) bool {
+	if dockerignore != nil && ignoredFolder(dockerignore, dir) {
+		return false
 	}
-	if dockerfile == nil {
+	if !written {
 		return true
 	}
-	var sources []string
-	for _, in := range instructionLines(dockerfile) {
+	return anyShips(copiedSources(dockerfile), dir)
+}
+
+func ignoredFolder(dockerignore []byte, dir string) bool {
+	ign := gitignore.CompileIgnoreLines(strings.Split(string(dockerignore), "\n")...)
+	return ign.MatchesPath(dir+"/") || ign.MatchesPath(dir)
+}
+
+func copiedSources(ins []instruction) []string {
+	return lo.FlatMap(ins, func(in instruction, _ int) []string {
 		if in.Keyword != "COPY" && in.Keyword != "ADD" || slices.ContainsFunc(in.Flags, func(f string) bool { return strings.HasPrefix(f, "--from") }) {
-			continue
+			return nil
 		}
-		words := in.Args
-		if !in.Exec && len(words) == 1 {
-			words = strings.Fields(words[0])
-		}
+		words := copyWords(in)
 		if len(words) < 2 {
-			continue
+			return nil
 		}
-		sources = append(sources, words[:len(words)-1]...)
+		return words[:len(words)-1]
+	})
+}
+
+func copyWords(in instruction) []string {
+	if !in.Exec && len(in.Args) == 1 {
+		return strings.Fields(in.Args[0])
 	}
-	if len(sources) == 0 {
+	return in.Args
+}
+
+func anyShips(sources []string, dir string) bool {
+	return len(sources) == 0 || slices.ContainsFunc(sources, func(s string) bool { return ships(s, dir) })
+}
+
+func ships(source, dir string) bool {
+	s := strings.TrimPrefix(path.Clean(strings.TrimPrefix(source, "/")), "./")
+	first, _, _ := strings.Cut(s, "/")
+	if s == "." || s == "" || first == dir {
 		return true
 	}
-	for _, s := range sources {
-		s = strings.TrimPrefix(path.Clean(strings.TrimPrefix(s, "/")), "./")
-		first, _, _ := strings.Cut(s, "/")
-		if s == "." || s == "" || first == dir {
-			return true
-		}
-		if ok, _ := path.Match(first, dir); ok {
-			return true
-		}
-	}
-	return false
+	ok, _ := path.Match(first, dir)
+	return ok
 }
 
 func namedIn(text, dir string) bool {
@@ -156,31 +166,27 @@ func reachedFrom(files []File, set map[string]bool, dir string) bool {
 }
 
 func undeployedFolders(r Repo) []string {
-	var dockerfile []byte
-	if names := dockerfiles(r); len(names) > 0 {
-		dockerfile = r.Read(names[0])
-	}
-	var dockerignore []byte
-	if dockerfile != nil {
-		dockerignore = r.Read(".dockerignore")
-	}
+	written, dockerignore := buildFiles(r)
 	texts := deployTexts(r)
 	set := fileSet(r.Files)
-	var out []string
-	for _, d := range topFolders(r.Files) {
-		if !shippedByDockerfile(dockerfile, dockerignore, d) {
-			out = append(out, d)
-			continue
+	return slices.Concat(lo.Filter(topFolders(r.Files), func(d string, _ int) bool {
+		if !shippedByDockerfile(written, r.parsed.dockerfile, dockerignore, d) {
+			return true
 		}
 		if !devFolders[strings.ToLower(d)] {
-			continue
+			return false
 		}
 		named := slices.ContainsFunc(texts, func(t string) bool { return namedIn(t, d) })
-		if !named && !reachedFrom(r.Files, set, d) {
-			out = append(out, d)
-		}
+		return !named && !reachedFrom(r.Files, set, d)
+	}))
+}
+
+func buildFiles(r Repo) (written bool, dockerignore []byte) {
+	names := dockerfiles(r)
+	if len(names) == 0 || r.Read(names[0]) == nil {
+		return false, nil
 	}
-	return out
+	return true, r.Read(".dockerignore")
 }
 
 func undeployed(p string, folders []string) bool {
@@ -205,27 +211,29 @@ func bundlerConfig(p string) bool {
 }
 
 func browserFolders(files []File) []string {
-	var out []string
-	add := func(d string) {
-		d = strings.Trim(path.Clean(d), "/")
-		if d != "" && d != "." && !slices.Contains(out, d) {
-			out = append(out, d)
+	roots := lo.FilterMap(files, func(f File, _ int) (string, bool) {
+		root, ok := browserRoot(f)
+		cleaned := strings.Trim(path.Clean(root), "/")
+		return cleaned, ok && cleaned != "" && cleaned != "."
+	})
+	return slices.Concat(lo.Uniq(roots))
+}
+
+func browserRoot(f File) (string, bool) {
+	dir := path.Dir(f.Path)
+	switch {
+	case bundlerConfig(f.Path) && dir != ".":
+		return dir, true
+	case bundlerConfig(f.Path) && f.Content != nil:
+		m := reViteRoot.FindSubmatch(f.Content)
+		if m == nil {
+			return "", false
 		}
+		return string(m[1]), true
+	case path.Base(f.Path) == "index.html" && dir != "." && f.Content != nil && reModuleHTML.Match(f.Content):
+		return dir, true
 	}
-	for _, f := range files {
-		dir := path.Dir(f.Path)
-		switch {
-		case bundlerConfig(f.Path) && dir != ".":
-			add(dir)
-		case bundlerConfig(f.Path) && f.Content != nil:
-			if m := reViteRoot.FindSubmatch(f.Content); m != nil {
-				add(string(m[1]))
-			}
-		case path.Base(f.Path) == "index.html" && dir != "." && f.Content != nil && reModuleHTML.Match(f.Content):
-			add(dir)
-		}
-	}
-	return out
+	return "", false
 }
 
 func browserFile(f File) bool {

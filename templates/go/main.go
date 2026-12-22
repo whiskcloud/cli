@@ -1,3 +1,5 @@
+//purity:shell
+
 package main
 
 import (
@@ -5,7 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"html"
+	"io"
 	"net/http"
 	"os"
 	"os/signal"
@@ -16,32 +18,33 @@ import (
 
 	"github.com/getsentry/sentry-go"
 	"github.com/go-chi/chi/v5"
+	"github.com/inngest/inngestgo"
 )
 
 func main() {
-	if len(os.Args) > 1 && os.Args[1] == "migrate" {
+	switch mode := command(os.Args); mode {
+	case "migrate":
 		if err := migrate(); err != nil {
 			logger.Error("migrate failed", "err", err)
 			os.Exit(1)
 		}
 		logger.Info("migrations applied")
-		return
-	}
-	if err := run(); err != nil {
-		logger.Error("exit", "err", err)
-		os.Exit(1)
+	default:
+		if err := run(); err != nil {
+			logger.Error("exit", "err", err)
+			os.Exit(1)
+		}
 	}
 }
 
 func run() error {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
 	defer stop()
-	if dsn := os.Getenv("SENTRY_DSN"); dsn != "" {
-		if err := sentry.Init(sentry.ClientOptions{Dsn: dsn, Environment: os.Getenv("WHISK_ENV")}); err != nil {
-			return err
-		}
-		defer sentry.Flush(2 * time.Second)
+	flushReports, err := startReporting()
+	if err != nil {
+		return err
 	}
+	defer flushReports()
 	stopTracing, err := startTracing(ctx)
 	if err != nil {
 		return err
@@ -59,91 +62,37 @@ func run() error {
 		return err
 	}
 
-	appName := env("WHISK_APP_NAME", "whisk-go")
+	r := newRouter(db, client)
+	return serve(ctx, stop, r, stopTracing)
+}
+
+func startReporting() (flush func(), err error) {
+	dsn := ptrIfSet("SENTRY_DSN")
+	if dsn == nil {
+		return func() {}, nil
+	}
+	if err := sentry.Init(sentry.ClientOptions{Dsn: *dsn, Environment: os.Getenv("WHISK_ENV")}); err != nil {
+		return nil, err
+	}
+	return func() { sentry.Flush(2 * time.Second) }, nil
+}
+
+func newRouter(db *DB, client inngestgo.Client) http.Handler {
 	r := chi.NewRouter()
 	r.Use(traceRequests, logRequests, recoverer)
 
-	r.Get("/", func(w http.ResponseWriter, req *http.Request) {
-		id := identityFrom(req.Header)
-		greeting := "You are not signed in."
-		if id.Audience != "anonymous" {
-			who := id.Name
-			if who == "" {
-				who = id.Email
-			}
-			greeting = fmt.Sprintf("Signed in as %s.", who)
-		}
-		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		fmt.Fprintf(w, `<!doctype html><title>%[1]s</title><script defer src="/.whisk/analytics.js"></script><main style="font-family:system-ui;max-width:40rem;margin:4rem auto">
-<h1>%[1]s</h1><p>%[2]s</p>
-<p><a href="/notes">Notes</a> · <a href="/.whisk/login?return=/">Sign in</a> · <a href="/.whisk/logout?return=/">Sign out</a></p></main>`, html.EscapeString(appName), html.EscapeString(greeting))
-	})
-	r.Get("/health", func(w http.ResponseWriter, req *http.Request) {
-		if err := db.Ping(req.Context()); err != nil {
-			writeJSON(w, 503, map[string]any{"ok": false, "error": err.Error()})
-			return
-		}
-		writeJSON(w, 200, map[string]any{"ok": true})
-	})
-
-	r.Get("/notes", func(w http.ResponseWriter, req *http.Request) {
-		who := identityFrom(req.Header)
-		notes, err := db.ListNotes(req.Context(), callerOf(who), ScopeFor(who))
-		respond(w, notes, err)
-	})
-	r.Post("/notes", func(w http.ResponseWriter, req *http.Request) {
-		id := identityFrom(req.Header)
-		if id.UserID == "" {
-			writeJSON(w, 403, map[string]string{"error": "a signed-in person is required"})
-			return
-		}
-		var body struct {
-			Body string `json:"body"`
-		}
-		_ = json.NewDecoder(req.Body).Decode(&body)
-		if strings.TrimSpace(body.Body) == "" {
-			writeJSON(w, 400, map[string]string{"error": "body is required"})
-			return
-		}
-		note, err := db.InsertNote(req.Context(), callerOf(id), id.UserID, id.Email, strings.TrimSpace(body.Body))
-		if err != nil {
-			respond(w, nil, err)
-			return
-		}
-		if os.Getenv("WHISK_QUEUE_URL") != "" && !strings.HasPrefix(os.Getenv("WHISK_ENV"), "preview:") {
-			key := "note-" + strconv.FormatInt(note.ID, 10)
-			if _, err := enqueue(req.Context(), "note.added", map[string]any{"note_id": note.ID}, key); err != nil {
-				logger.Warn("note.added not sent", "request_id", id.RequestID, "note_id", note.ID, "err", err)
-			}
-		}
-		writeJSON(w, 201, note)
-	})
-	r.Delete("/notes/{id}", func(w http.ResponseWriter, req *http.Request) {
-		who := identityFrom(req.Header)
-		id, _ := strconv.ParseInt(chi.URLParam(req, "id"), 10, 32)
-		note, ok, err := db.GetNote(req.Context(), callerOf(who), id)
-		if err != nil {
-			respond(w, nil, err)
-			return
-		}
-		if !ok || !who.CanSee(note.AuthorID) {
-			writeJSON(w, 404, map[string]string{"error": "no such note"})
-			return
-		}
-		if !who.CanChange(note.AuthorID) {
-			writeJSON(w, 403, map[string]string{"error": "only its author or an owner or admin can delete it"})
-			return
-		}
-		if err := db.DeleteNote(req.Context(), callerOf(who), id); err != nil {
-			respond(w, nil, err)
-			return
-		}
-		w.WriteHeader(204)
-	})
+	r.Get("/", home(env("WHISK_APP_NAME", "whisk-go")))
+	r.Get("/health", health(db))
+	r.Get("/notes", listNotes(db))
+	r.Post("/notes", addNote(db))
+	r.Delete("/notes/{id}", deleteNote(db))
 
 	r.Handle("/.whisk/inngest", client.Serve())
+	return r
+}
 
-	srv := &http.Server{Addr: "0.0.0.0:" + env("PORT", "8080"), Handler: r, ReadHeaderTimeout: 10 * time.Second}
+func serve(ctx context.Context, stop context.CancelFunc, r http.Handler, stopTracing func(context.Context) error) error {
+	srv := newServer(r)
 	go func() {
 		logger.Info("listening", "addr", srv.Addr)
 		if err := srv.ListenAndServe(); !errors.Is(err, http.ErrServerClosed) {
@@ -155,9 +104,12 @@ func run() error {
 	return shutDown(srv, stopTracing)
 }
 
+func newServer(r http.Handler) *http.Server {
+	return &http.Server{Addr: "0.0.0.0:" + env("PORT", "8080"), Handler: r, ReadHeaderTimeout: 10 * time.Second}
+}
+
 func shutDown(srv *http.Server, stopTracing func(context.Context) error) error {
-	grace, _ := strconv.Atoi(env("WHISK_STOP_GRACE", "28"))
-	shutdownCtx, cancel := context.WithTimeout(context.Background(), time.Duration(grace-2)*time.Second)
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownWait(env("WHISK_STOP_GRACE", "28")))
 	defer cancel()
 	logger.Info("shutting down")
 	err := srv.Shutdown(shutdownCtx)
@@ -167,6 +119,89 @@ func shutDown(srv *http.Server, stopTracing func(context.Context) error) error {
 		logger.Warn("spans not sent before the stop", "err", ferr)
 	}
 	return err
+}
+
+func home(appName string) http.HandlerFunc {
+	return func(w http.ResponseWriter, req *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = io.WriteString(w, homePage(appName, identityFrom(req.Header)))
+	}
+}
+
+func health(db *DB) http.HandlerFunc {
+	return func(w http.ResponseWriter, req *http.Request) {
+		if err := db.Ping(req.Context()); err != nil {
+			writeJSON(w, 503, map[string]any{"ok": false, "error": err.Error()})
+			return
+		}
+		writeJSON(w, 200, map[string]any{"ok": true})
+	}
+}
+
+func listNotes(db *DB) http.HandlerFunc {
+	return func(w http.ResponseWriter, req *http.Request) {
+		who := identityFrom(req.Header)
+		notes, err := db.ListNotes(req.Context(), callerOf(who), ScopeFor(who))
+		respond(w, notes, err)
+	}
+}
+
+func addNote(db *DB) http.HandlerFunc {
+	return func(w http.ResponseWriter, req *http.Request) {
+		id := identityFrom(req.Header)
+		if no := posterRefusal(id); no != nil {
+			refuse(w, no)
+			return
+		}
+		var body struct {
+			Body string `json:"body"`
+		}
+		dec := json.NewDecoder(req.Body)
+		_ = dec.Decode(&body)
+		text := strings.TrimSpace(body.Body)
+		if no := textRefusal(text); no != nil {
+			refuse(w, no)
+			return
+		}
+		note, err := db.InsertNote(req.Context(), callerOf(id), id.UserID, id.Email, text)
+		if err != nil {
+			respond(w, nil, err)
+			return
+		}
+		queued := queuesEvents(os.Getenv("WHISK_QUEUE_URL"), os.Getenv("WHISK_ENV"))
+		if queued {
+			announceNote(req.Context(), id.RequestID, note.ID)
+		}
+		writeJSON(w, 201, note)
+	}
+}
+
+func announceNote(ctx context.Context, requestID string, noteID int64) {
+	key := "note-" + strconv.FormatInt(noteID, 10)
+	if _, err := enqueue(ctx, "note.added", map[string]any{"note_id": noteID}, key); err != nil {
+		logger.Warn("note.added not sent", "request_id", requestID, "note_id", noteID, "err", err)
+	}
+}
+
+func deleteNote(db *DB) http.HandlerFunc {
+	return func(w http.ResponseWriter, req *http.Request) {
+		who := identityFrom(req.Header)
+		id, _ := strconv.ParseInt(chi.URLParam(req, "id"), 10, 32)
+		note, found, err := db.GetNote(req.Context(), callerOf(who), id)
+		if err != nil {
+			respond(w, nil, err)
+			return
+		}
+		if no := deleteRefusal(who, note, found); no != nil {
+			refuse(w, no)
+			return
+		}
+		if err := db.DeleteNote(req.Context(), callerOf(who), id); err != nil {
+			respond(w, nil, err)
+			return
+		}
+		w.WriteHeader(204)
+	}
 }
 
 func logRequests(next http.Handler) http.Handler {
@@ -217,4 +252,8 @@ func respond(w http.ResponseWriter, v any, err error) {
 		return
 	}
 	writeJSON(w, 200, v)
+}
+
+func refuse(w http.ResponseWriter, no *refusal) {
+	writeJSON(w, no.status, map[string]string{"error": no.message})
 }

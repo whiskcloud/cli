@@ -1,8 +1,11 @@
 package output
 
 import (
+	"bytes"
 	"io"
 	"unicode/utf8"
+
+	"github.com/whisk-run/contract/over"
 )
 
 func Terminal(w io.Writer) io.Writer { return terminal{w} }
@@ -17,48 +20,45 @@ func (t terminal) Write(p []byte) (int, error) {
 }
 
 func Clean(p []byte) []byte {
-	out := make([]byte, 0, len(p))
-	for i := 0; i < len(p); {
-		c := p[i]
-		switch {
-		case c == '\n' || c == '\t':
-			out = append(out, c)
-			i++
-		case c == 0x1b:
-			if n := sgrLength(p[i:]); n > 0 {
-				out = append(out, p[i:i+n]...)
-				i += n
-				continue
-			}
-			i++
-		case c < 0x20 || c == 0x7f:
-			i++
-		case c < utf8.RuneSelf:
-			out = append(out, c)
-			i++
-		default:
-			r, size := utf8.DecodeRune(p[i:])
-			if r != utf8.RuneError && (r < 0x80 || r > 0x9f) {
-				out = append(out, p[i:i+size]...)
-			}
-			i += size
+	return append([]byte{}, bytes.Join(over.Unfold(0, func(at int) ([]byte, int, bool) {
+		if at >= len(p) {
+			return nil, at, false
 		}
+		kept, width := cleanStep(p[at:])
+		return kept, at + width, true
+	}), nil)...)
+}
+
+func plain(c byte) bool {
+	return c == '\n' || c == '\t' || c >= 0x20 && c < 0x7f
+}
+
+func cleanStep(p []byte) ([]byte, int) {
+	run := over.First(0, len(p), func(i int) bool { return !plain(p[i]) })
+	switch c := p[0]; {
+	case run > 0:
+		return p[:run], run
+	case c == 0x1b:
+		n := sgrLength(p)
+		return p[:n], max(n, 1)
+	case c < utf8.RuneSelf:
+		return nil, 1
 	}
-	return out
+	r, size := utf8.DecodeRune(p)
+	if r == utf8.RuneError || r >= 0x80 && r <= 0x9f {
+		return nil, size
+	}
+	return p[:size], size
 }
 
 func sgrLength(p []byte) int {
 	if len(p) < 3 || p[1] != '[' {
 		return 0
 	}
-	for j := 2; j < len(p) && j < 32; j++ {
-		switch c := p[j]; {
-		case c == 'm':
-			return j + 1
-		case c == ';' || (c >= '0' && c <= '9'):
-		default:
-			return 0
-		}
+	limit := min(len(p), 32)
+	end := over.First(2, limit, func(j int) bool { return p[j] != ';' && (p[j] < '0' || p[j] > '9') })
+	if end < limit && p[end] == 'm' {
+		return end + 1
 	}
 	return 0
 }

@@ -1,17 +1,14 @@
 package doctor
 
 import (
-	"bytes"
-	"context"
 	"errors"
-	"io/fs"
-	"os"
-	"os/exec"
-	"path/filepath"
+	"slices"
 	"strings"
 
+	"github.com/samber/lo"
+
 	"github.com/whisk-run/contract/custom"
-	"github.com/whisk-run/contract/run"
+	"github.com/whisk-run/contract/over"
 )
 
 type Fork struct {
@@ -23,81 +20,56 @@ type Fork struct {
 
 const upstreamRef = "refs/remotes/whisk/upstream"
 
-func ReadFork(ctx context.Context, dir string) (*Fork, error) {
-	tip, ok, err := gitAnswer(ctx, dir, "rev-parse", "--verify", "--quiet", upstreamRef+"^{commit}")
-	if err != nil || !ok {
-		return nil, err
-	}
-	made, _, err := gitAnswer(ctx, dir, "log", "-1", "--format=%cn%x00%s", tip)
-	if by, subject, _ := strings.Cut(made, "\x00"); err != nil || by != custom.LineCommitter || !custom.IsLineSubject(subject) {
-		return nil, err
-	}
-	if _, ok, err := gitAnswer(ctx, dir, "rev-parse", "--verify", "--quiet", "HEAD^{commit}"); err != nil || !ok {
-		return &Fork{}, err
-	}
-	if _, ok, err := gitAnswer(ctx, dir, "merge-base", "HEAD", tip); err != nil || !ok {
-		return &Fork{}, err
-	}
-	held, _, err := gitAnswer(ctx, dir, "log", "--committer="+custom.LineCommitter, "--format=%H%x00%cn%x00%s", "HEAD", "--")
-	if err != nil {
-		return nil, err
-	}
-	f := &Fork{}
-	if f.Base, f.Release = newestRelease(held); f.Base == "" {
-		return f, nil
-	}
-	diffed, err := gitLines(ctx, dir, "diff", "--name-status", "--no-renames", "-z", f.Base, "--")
-	if err != nil {
-		return nil, err
-	}
-	untracked, err := gitLines(ctx, dir, "ls-files", "--others", "--exclude-standard", "-z")
-	if err != nil {
-		return nil, err
-	}
-	f.Changed, f.Added = nameStatus(diffed)
-	f.Changed = append(f.Changed, untracked...)
-	f.Added = append(f.Added, untracked...)
-	return f, nil
+func isLineTip(made string) bool {
+	by, subject, _ := strings.Cut(made, "\x00")
+	return by == custom.LineCommitter && custom.IsLineSubject(subject)
+}
+
+type release struct {
+	base, subject string
+	n             int
 }
 
 func newestRelease(log string) (base, subject string) {
-	newest := 0
-	for _, line := range strings.Split(log, "\n") {
-		sha, rest, _ := strings.Cut(line, "\x00")
-		by, s, _ := strings.Cut(rest, "\x00")
-		if _, n, ok := custom.LineRelease(s); ok && by == custom.LineCommitter && n > newest {
-			newest, base, subject = n, sha, s
-		}
-	}
-	return base, subject
+	found := over.Fold(strings.Split(log, "\n"), release{}, newerRelease)
+	return found.base, found.subject
 }
 
-func nameStatus(fields []string) (changed, added []string) {
-	for i := 0; i+1 < len(fields); i += 2 {
-		changed = append(changed, fields[i+1])
-		if fields[i] == "A" {
-			added = append(added, fields[i+1])
-		}
+func newerRelease(newest release, line string) release {
+	sha, rest, _ := strings.Cut(line, "\x00")
+	by, s, _ := strings.Cut(rest, "\x00")
+	if _, n, ok := custom.LineRelease(s); ok && by == custom.LineCommitter && n > newest.n {
+		return release{base: sha, subject: s, n: n}
 	}
+	return newest
+}
+
+func forkSince(base, subject string, diffed, untracked []string) *Fork {
+	changed, added := nameStatus(diffed)
+	return &Fork{Base: base, Release: subject, Changed: slices.Concat(changed, untracked), Added: slices.Concat(added, untracked)}
+}
+
+func nameStatus(fields []string) ([]string, []string) {
+	pairs := over.Keep(lo.Chunk(fields, 2), func(pair []string) bool { return len(pair) == 2 })
+	changed := slices.Concat(lo.Map(pairs, func(pair []string, _ int) []string { return pair[1:] })...)
+	added := slices.Concat(lo.Map(pairs, func(pair []string, _ int) []string {
+		if pair[0] != "A" {
+			return nil
+		}
+		return pair[1:]
+	})...)
 	return changed, added
 }
 
-func gitAnswer(ctx context.Context, dir string, args ...string) (string, bool, error) {
-	cmd := run.Command(ctx, gitQuick, "git", args...)
-	cmd.Dir = dir
-	var out, stderr bytes.Buffer
-	cmd.Stdout, cmd.Stderr = &out, &stderr
-	if err := cmd.Run(); err != nil {
-		var ee *exec.ExitError
-		switch {
-		case errors.As(err, &ee) && strings.TrimSpace(stderr.String()) == "":
-			return "", false, nil
-		case errors.As(err, &ee):
-			return "", false, errors.New("git " + strings.Join(args, " ") + ": " + strings.TrimSpace(stderr.String()))
-		}
-		return "", false, err
+func gitRefusal(args []string, stderr string, exited bool, err error) (string, bool, error) {
+	said := strings.TrimSpace(stderr)
+	switch {
+	case exited && said == "":
+		return "", false, nil
+	case exited:
+		return "", false, errors.New("git " + strings.Join(args, " ") + ": " + said)
 	}
-	return strings.TrimSpace(out.String()), true, nil
+	return "", false, err
 }
 
 type Changes struct {
@@ -107,49 +79,15 @@ type Changes struct {
 	Uncovered []string
 }
 
-func ReadChanges(ctx context.Context, dir string) (Changes, error) {
-	if _, err := os.Stat(filepath.Join(dir, ".git")); err != nil {
-		return Changes{}, nil
-	}
-	if _, err := exec.LookPath("git"); err != nil {
-		return Changes{}, errors.New("git is not installed, and a fork's changes are read with it")
-	}
-	f, err := ReadFork(ctx, dir)
-	if err != nil || f == nil || f.Base == "" {
-		return Changes{Fork: f}, err
-	}
-	paths, err := gitLines(ctx, dir, "ls-files", "--cached", "--others", "--exclude-standard", "-z", "--", custom.ChangesDir+"/")
-	if err != nil {
-		return Changes{}, err
-	}
-	files := map[string][]byte{}
-	for _, p := range paths {
-		src, ok, err := recordFile(filepath.Join(dir, filepath.FromSlash(p)))
-		if err != nil {
-			return Changes{}, err
-		}
-		if ok {
-			files[p] = src
-		}
-	}
-	changes, problems := custom.Records(files)
-	return Changes{Fork: f, Changes: changes, Problems: problems, Uncovered: custom.Uncovered(f.Changed, changes)}, nil
+type record struct {
+	path string
+	src  []byte
+	kept bool
 }
 
-func recordFile(path string) ([]byte, bool, error) {
-	info, err := os.Lstat(path)
-	switch {
-	case errors.Is(err, fs.ErrNotExist):
-		return nil, false, nil
-	case err != nil:
-		return nil, false, err
-	case !info.Mode().IsRegular():
-		return nil, false, nil
-	case info.Size() > custom.RecordMax:
-		return make([]byte, custom.RecordMax+1), true, nil
-	}
-	src, err := os.ReadFile(path)
-	return src, err == nil, err
+type recordsRead struct {
+	records []record
+	err     error
 }
 
 func forkRecords(r Repo) ([]custom.Change, map[string][]custom.Problem) {
