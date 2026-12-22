@@ -121,7 +121,7 @@ ok "webhook verified, forged refused, replay deduplicated"
 
 # 7b. Inbound email, under whisk-stub: a raw message posted to the stub's inbox is stored and
 #     reaches /inbound/email once, naming its subject. On the platform mail arrives through the
-#     provider instead (HARNESS.md H96) and the stub's route does not exist, so the step is skipped.
+#     provider instead and the stub's route does not exist, so the step is skipped.
 EML=$(printf 'From: Canary <canary@example.com>\r\nTo: canary.dev@in.localhost\r\nSubject: %s\r\nMessage-ID: <%s@example.com>\r\n\r\nHello from the canary.\r\n' "mail-$MARK" "$MARK")
 req POST "$API/v1/stub/inbox" -H "Content-Type: message/rfc822" --data-binary "$EML"
 if [ "$CODE" = 202 ]; then

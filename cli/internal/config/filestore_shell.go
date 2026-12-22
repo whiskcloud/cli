@@ -90,49 +90,39 @@ func locked[T any](f fileStore, change func() (T, error)) (T, error) {
 	if err := os.MkdirAll(filepath.Dir(f.path), 0o700); err != nil {
 		return none, err
 	}
-	if err := acquire(lock, time.Now().Add(lockWait)); err != nil {
+	if err := takeLock(lock, waitForLock(time.Now())); err != nil {
 		return none, err
 	}
 	defer os.Remove(lock)
 	return change()
 }
 
-func acquire(lock string, deadline time.Time) error {
-	for {
-		h, err := os.OpenFile(lock, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
-		if err == nil {
-			h.Close()
-			return nil
-		}
-		if !errors.Is(err, os.ErrExist) {
-			return err
-		}
-		if err := awaitHolder(lock, deadline); err != nil {
-			return err
-		}
+func takeLock(lock string, waiting lockWaiting) error {
+	h, err := os.OpenFile(lock, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err == nil {
+		return h.Close()
 	}
-}
-
-func awaitHolder(lock string, deadline time.Time) error {
-	modified, held := modifiedAt(lock)
-	step := lockStepAt(modified, held, time.Now(), deadline)
+	if !errors.Is(err, os.ErrExist) {
+		return err
+	}
+	next, step := waiting.next(heldSince(lock), time.Now())
 	switch step {
-	case lockBreak:
-		_ = os.Remove(lock)
 	case lockGiveUp:
 		return fmt.Errorf("%s is held by another whisk; if none is running, delete it", lock)
+	case lockTakeOver:
+		_ = os.Remove(lock)
 	default:
-		time.Sleep(20 * time.Millisecond)
+		time.Sleep(lockPause)
 	}
-	return nil
+	return takeLock(lock, next)
 }
 
-func modifiedAt(path string) (time.Time, bool) {
-	st, err := os.Stat(path)
+func heldSince(lock string) time.Time {
+	st, err := os.Stat(lock)
 	if err != nil {
-		return time.Time{}, false
+		return time.Time{}
 	}
-	return st.ModTime(), true
+	return st.ModTime()
 }
 
 func parseCredentials(path string, src []byte, readErr error) (credentialsFile, error) {

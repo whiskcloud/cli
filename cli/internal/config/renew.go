@@ -1,8 +1,6 @@
 package config
 
-import (
-	"time"
-)
+import "time"
 
 func renewed(stored Credential, held bool, token string, expires time.Time) (Credential, bool) {
 	if !held || token == "" || stored.Token != token || !expires.After(stored.ExpiresAt) {
@@ -14,29 +12,6 @@ func renewed(stored Credential, held bool, token string, expires time.Time) (Cre
 
 type updater interface {
 	update(profile string, change func(Credential, bool) (Credential, bool)) (bool, error)
-}
-
-var (
-	lockWait  = 5 * time.Second
-	lockStale = 30 * time.Second
-)
-
-type lockStep int
-
-const (
-	lockWaitOn lockStep = iota
-	lockBreak
-	lockGiveUp
-)
-
-func lockStepAt(modified time.Time, held bool, now, deadline time.Time) lockStep {
-	switch {
-	case held && now.Sub(modified) > lockStale:
-		return lockBreak
-	case now.After(deadline):
-		return lockGiveUp
-	}
-	return lockWaitOn
 }
 
 func Renew(s Store, profile, token string, expires time.Time) (bool, error) {

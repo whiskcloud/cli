@@ -83,7 +83,7 @@ func TestEveryCodeDocumented(t *testing.T) {
 	}
 	for _, code := range Codes() {
 		if !contains(specified, code) {
-			t.Errorf("%s: documented in errors.md but not in the specified list; add it to the test and CONTRACT.md §10", code)
+			t.Errorf("%s: documented in errors.md but not in the specified list; add it to the test", code)
 		}
 	}
 }

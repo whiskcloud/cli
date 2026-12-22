@@ -21,7 +21,7 @@ platform edge; there is no other path that could set them.
 | `X-Whisk-Agent` | team, when an agent acting for the person sent the request | the agent's name, such as `Claude` |
 | `X-Whisk-Agent-Id` | with `X-Whisk-Agent` | stable ULID of the agent; store it beside a change to say which agent made it |
 | `X-Whisk-Service-App` | service, app-to-app | ULID of the calling app |
-| `X-Whisk-Flags` | a feature flag whisk.yaml declares is on for the person | comma-separated flag names, in alphabetical order; absent when none is (CONTRACT.md §3.3) |
+| `X-Whisk-Flags` | a feature flag whisk.yaml declares is on for the person | comma-separated flag names, in alphabetical order; absent when none is |
 | `X-Whisk-Request-Id` | always | ULID; echo it in every log line. Also returned on the response so a client can quote it. |
 | `X-Whisk-Country` | the edge places the visitor's address in a country | two capital letters, ISO 3166-1 (`NZ`, `DE`); absent when the address is in none, such as on an app-to-app call. From DB-IP's country data, so treat it as a hint for defaults (currency, language), never as proof of where someone is. A page whose answer depends on it sends `Vary: X-Whisk-Country`, which the edge's cache keys on; a page the app's CDN keeps a copy of is the same for every country. |
 | `traceparent` | always | W3C trace context, `00-<trace id>-<parent id>-01`. The trace id is the request id's 16 bytes in hex, so an OpenTelemetry SDK that continues it records the request under its request id. Whatever the caller sent is replaced, and `tracestate` removed. |
@@ -140,7 +140,7 @@ These paths are reserved on every app hostname and never reach the app:
 | `/.well-known/apple-app-site-association`, `/.well-known/assetlinks.json` | The app-link files of the app's phone apps, when the manifest names `native.apple_apps` or `native.android_apps`, served while the app sleeps. Otherwise the app's own. |
 | `/.whisk/oauth/authorize`, `/.whisk/oauth/token`, `/.whisk/oauth/revoke`, `/.well-known/oauth-authorization-server/.whisk/oauth` | The sign-in of the app's phone and desktop apps: authorization, token and revocation endpoints and their RFC 8414 metadata, with `https://<app address>/.whisk/oauth` as issuer. |
 | `/.well-known/oauth-protected-resource`, and the same followed by `mcp.path` | The MCP server's OAuth metadata (RFC 9728), when the manifest names `mcp.path`; otherwise the app's own. |
-| either, with `exp`, `kid` and `sig` | A private upload for someone without a Whisk sign-in, through a link the app's server signed with `POST …/uploads/links` (CONTRACT.md §8). |
+| either, with `exp`, `kid` and `sig` | A private upload for someone without a Whisk sign-in, through a link the app's server signed with `POST …/uploads/links`. |
 
 `return` must be a path on the same hostname; anything else is replaced with `/`.
 

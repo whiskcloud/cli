@@ -1,7 +1,5 @@
 # contract
 
-Specification: [docs/CONTRACT.md](../docs/CONTRACT.md). Read it before writing anything here.
-
 The public contract every Whisk app and coding agent builds against, and that the platform
 implements. Documents are the truth; the Go module makes them executable so the CLI, the control
 plane and the stub cannot drift from them.

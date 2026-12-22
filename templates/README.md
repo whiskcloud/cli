@@ -1,7 +1,5 @@
 # templates
 
-Specification: [docs/CONTRACT.md §11](../docs/CONTRACT.md). Read it before writing anything here.
-
 Two sets of apps: starters for three languages and two TypeScript frameworks, and a canary per language.
 
 **Starters**, what `whisk init --template` writes (embedded in the CLI with `go generate` in

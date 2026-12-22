@@ -1,5 +1,5 @@
 """The diagnostics the platform's canary drives to prove the container's boundaries
-(HARNESS.md H18, H22, H37 and H42). Every route is private, answers JSON, and is safe to delete in your
+(harness scenarios H18, H22, H37 and H42). Every route is private, answers JSON, and is safe to delete in your
 own app. They are the same in the three templates."""
 
 import json

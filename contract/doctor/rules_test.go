@@ -23,7 +23,7 @@ func TestEveryRuleDocumented(t *testing.T) {
 	}
 	for _, id := range IDs() {
 		if !contains(specified, id) {
-			t.Errorf("%s: in doctor-rules.md but not in the specified list; add it to the test and CONTRACT.md §9", id)
+			t.Errorf("%s: in doctor-rules.md but not in the specified list; add it to the test", id)
 		}
 	}
 	for _, id := range ManifestRules {

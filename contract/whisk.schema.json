@@ -448,13 +448,13 @@
       }
     },
     "connections": {
-      "description": "Outside systems this app reaches through Whisk's broker without holding their credentials (CONTRACT.md 3.1). A person grants each one.",
+      "description": "Outside systems this app reaches through Whisk's broker without holding their credentials. A person grants each one.",
       "type": "object",
       "additionalProperties": { "$ref": "#/$defs/connection" },
       "default": {}
     },
     "flags": {
-      "description": "Feature flags the app reads from the X-Whisk-Flags header (CONTRACT.md 3.3). Who each is on for is set in the dashboard, with whisk flags set, or through the API. Team plan and up.",
+      "description": "Feature flags the app reads from the X-Whisk-Flags header. Who each is on for is set in the dashboard, with whisk flags set, or through the API. Team plan and up.",
       "type": "object",
       "propertyNames": { "pattern": "^[a-z][a-z0-9-]{1,39}$" },
       "maxProperties": 50,
@@ -631,7 +631,7 @@
           }
         },
         "ai": {
-          "description": "Makes this an AI model's connection: the spend cap a person grants and where each answer says what it cost (CONTRACT.md 3.1 AI models). Ask your person for the spend cap and walk them through it; never choose it yourself.",
+          "description": "Makes this an AI model's connection: the spend cap a person grants and where each answer says what it cost. Ask your person for the spend cap and walk them through it; never choose it yourself.",
           "type": "object",
           "additionalProperties": false,
           "properties": {

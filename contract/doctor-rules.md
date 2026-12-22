@@ -93,8 +93,8 @@ Check: health.timeout is set above 60 seconds and the app is neither always_on n
 Fix: Make the app answer its health check within 60 seconds (doctor W100 to W104 name the usual causes), or set always_on: true so it never sleeps.
 Safe fix: no
 
-Details: a deploy waits `health.timeout` seconds for the health check, but a wake waits 60
-(NODE-AGENT.md §A8): an app that needs longer deploys, then fails every wake after it sleeps
+Details: a deploy waits `health.timeout` seconds for the health check, but a wake waits
+60: an app that needs longer deploys, then fails every wake after it sleeps
 with `WAKE_TIMEOUT`. Only a timeout written in whisk.yaml is read; the default (90) is not
 reported, since most apps answer in a few seconds. Skipped for a Promoted app, which never sleeps,
 known when the directory is bound to an app and `/apps/:app/validate` answers `promoted: true`.
@@ -250,8 +250,8 @@ Check: code reads a connection's secret from the environment, where it never arr
 Fix: Call the connection's address in WHISK_CONNECTION_<NAME>_URL with the app's WHISK_SERVICE_TOKEN in the Whisk-Service-Token header; Whisk's broker adds the key, so the app never needs it.
 Safe fix: no
 
-Details: a connection's secrets are the names its recipe reads as `secret.NAME` (CONTRACT.md
-§3.1). Whisk's broker holds them and never delivers them to a container, so code that reads one
+Details: a connection's secrets are the names its recipe reads as `secret.NAME`.
+Whisk's broker holds them and never delivers them to a container, so code that reads one
 gets nothing. Uses the same read idioms as W030 and reports each name once, at its first read;
 a name that only appears as a string literal is not reported. W030 does not report such a name,
 since the connection declares it.
@@ -942,8 +942,7 @@ Safe fix: no
 
 Details: in a fork, as W170 reads one. Whisk's migrations make and change Whisk's own tables, and
 every update runs the release's as Whisk wrote them, so a change to one is lost or stops the update,
-and SQL of the business's own beside them is outside the wall that keeps the two apart (FORKS.md
-§8).
+and SQL of the business's own beside them is outside the wall that keeps the two apart.
 
 ## W173
 
