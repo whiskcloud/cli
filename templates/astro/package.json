@@ -36,7 +36,7 @@
     "@types/node": "^26.4.1",
     "drizzle-kit": "^0.31.10",
     "esbuild": "^0.28.2",
-    "hono": "^4.13.7",
+    "hono": "^4.13.27",
     "tsx": "^4.23.13",
     "typescript": "^5.9.3"
   },
@@ -47,6 +47,8 @@
     "minimatch": "^11.0.3",
     "@esbuild-kit/core-utils": {
       "esbuild": "^0.25.12"
-    }
+    },
+    "css-select": "^7.0.0",
+    "domutils": "^4.1.2"
   }
 }
