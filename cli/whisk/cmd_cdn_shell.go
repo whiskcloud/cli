@@ -49,7 +49,7 @@ func (s *session) cdnSet(on bool) func(*cobra.Command, []string) error {
 }
 
 func cdnAddress(s *session, client *api.Client, org, app string, c api.CDN) string {
-	needed := cdnNeedsAddress(c)
+	needed := cdnBareText(c.Hostnames, "") != ""
 	if !needed {
 		return ""
 	}

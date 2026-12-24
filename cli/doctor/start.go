@@ -46,8 +46,6 @@ func (w startWalk) with(c startCommand) startWalk {
 	return startWalk{found: slices.Concat(w.found, []startCommand{c}), keys: slices.Concat(w.keys, []string{startKey(c)})}
 }
 
-func atDeepest(depth int) bool { return depth >= 3 }
-
 type startForm int
 
 const (

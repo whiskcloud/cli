@@ -116,7 +116,7 @@ func readFile(abs, p string, tracked bool) (File, bool) {
 	if err != nil {
 		return File{}, false
 	}
-	regular, small := info.Mode().IsRegular(), fits(info.Size())
+	regular, small := info.Mode().IsRegular(), info.Size() <= contentCap
 	if !regular {
 		return File{}, false
 	}

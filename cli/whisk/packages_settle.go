@@ -133,8 +133,6 @@ func problemPlace(p supply.Problem) string {
 
 func settleStops(rounds int, steps []settleStep) bool { return rounds <= 0 || len(steps) == 0 }
 
-func movedNothing(before, after []supply.Problem) bool { return len(settledKeys(before, after)) == 0 }
-
 func uniqueFailures(fs []settleFailure) []settleFailure {
 	return lo.UniqBy(fs, func(f settleFailure) string { return f.Dir + "\x00" + strings.Join(f.Command, "\x00") })
 }

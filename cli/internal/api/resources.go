@@ -82,7 +82,7 @@ func (c *Client) asking(ctx context.Context, method, path string, in, out any) (
 	if err != nil {
 		return nil, err
 	}
-	kept := isKept(status)
+	kept := status == http.StatusAccepted
 	if kept {
 		return keptRequest(method, path, status, raw)
 	}

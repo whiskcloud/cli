@@ -1,7 +1,6 @@
 package dev
 
 import (
-	"bytes"
 	"encoding/json"
 	"errors"
 	"io"
@@ -50,12 +49,6 @@ func when(cond bool, s string) string {
 	}
 	return ""
 }
-
-func allTaken(wanted int) bool { return wanted <= 0 }
-
-func noneRunning(listing []byte) bool { return len(bytes.TrimSpace(listing)) == 0 }
-
-func expired(now, deadline time.Time) bool { return !now.Before(deadline) }
 
 func unreadable(err error) bool { return err != nil && !errors.Is(err, os.ErrNotExist) }
 

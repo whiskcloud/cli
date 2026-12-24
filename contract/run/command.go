@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"os/exec"
 	"sync"
-	"time"
 )
 
 const MaxOutput = 1 << 20
@@ -24,8 +23,6 @@ type capped struct {
 	mu  sync.Mutex
 	buf bytes.Buffer
 }
-
-func lacksDeadline(timeout time.Duration) bool { return timeout <= 0 }
 
 func fitting(p []byte, held int) []byte {
 	return p[:max(min(len(p), MaxOutput-held), 0)]

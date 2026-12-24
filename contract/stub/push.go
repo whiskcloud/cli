@@ -154,8 +154,6 @@ type pushFile struct {
 	body    []byte
 }
 
-func asksForKey(path string) bool { return path == webpush.KeyPath }
-
 func pushFileAt(path string, m manifest.Manifest) pushFile {
 	switch path {
 	case webpush.PagePath:

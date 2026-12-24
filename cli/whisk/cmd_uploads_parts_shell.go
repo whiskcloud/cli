@@ -208,7 +208,7 @@ func sendPart(ctx context.Context, client *api.Client, file io.ReaderAt, parts a
 	if err != nil {
 		return err
 	}
-	skip := alreadyStored(p)
+	skip := p.URL == ""
 	if skip {
 		return nil
 	}

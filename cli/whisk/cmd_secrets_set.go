@@ -19,10 +19,6 @@ type secretValue struct {
 	Name, Value string
 }
 
-func allAnswered(names []string, values []secretValue) bool { return len(values) == len(names) }
-
-func allSet(values []secretValue, done []api.Secret) bool { return len(done) == len(values) }
-
 func secretsSetCommand(run func(*cobra.Command, []string) error) *cobra.Command {
 	return &cobra.Command{
 		Use:   "set NAME [NAME...] [--from-env FILE] [--note TEXT]",

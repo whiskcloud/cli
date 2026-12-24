@@ -122,7 +122,7 @@ func settleFrom(ctx context.Context, dir, base string, left []supply.Problem, fa
 	if err != nil {
 		return nil, nil, ageUnknown(err)
 	}
-	still := movedNothing(left, again.Problems)
+	still := len(settledKeys(left, again.Problems)) == 0
 	if still {
 		return again.Problems, tried, nil
 	}

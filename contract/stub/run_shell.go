@@ -220,7 +220,7 @@ func (s *stub) migrate(ctx context.Context, o Options, m manifest.Manifest, env,
 }
 
 func (s *stub) startApp(ctx context.Context, o Options, m manifest.Manifest, env, appCmd []string) ([]*run.Cmd, error) {
-	given := hasCommand(appCmd)
+	given := len(appCmd) > 0
 	if !given {
 		s.logf("no app command given; expecting the app on %s with this environment:", s.upstream)
 		for _, kv := range env {

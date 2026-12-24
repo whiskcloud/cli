@@ -46,7 +46,7 @@ func (s *session) promptSecretValues(names []string) ([]secretValue, error) {
 }
 
 func (s *session) promptFrom(names []string, out []secretValue) ([]secretValue, error) {
-	asked := allAnswered(names, out)
+	asked := len(out) == len(names)
 	if asked {
 		return out, nil
 	}
@@ -128,7 +128,7 @@ func (s *session) setSecretValues(client *api.Client, org, app, note string, val
 }
 
 func (s *session) setSecretsFrom(client *api.Client, org, app, note string, values []secretValue, done []api.Secret) ([]api.Secret, error) {
-	finished := allSet(values, done)
+	finished := len(done) == len(values)
 	if finished {
 		return done, nil
 	}

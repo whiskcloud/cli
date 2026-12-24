@@ -25,8 +25,6 @@ type fileSet struct {
 
 var Names = map[string]string{"ts": "typescript", "typescript": "typescript", "py": "python", "python": "python", "go": "go", "next": "next", "nextjs": "next", "astro": "astro", "shop": "shop", "site": "site", "website": "site"}
 
-func isManifest(path string) bool { return path == "whisk.yaml" }
-
 func add(name string, set map[string]File) { files.add(name, set) }
 
 func Files(name string) (map[string]File, bool) {

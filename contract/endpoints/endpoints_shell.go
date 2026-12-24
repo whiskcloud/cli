@@ -62,7 +62,7 @@ func answerInto[Out any](out *Out) any {
 
 func Query(in any) string {
 	v := reflect.Indirect(reflect.ValueOf(in))
-	structured := isStruct(v)
+	structured := v.Kind() == reflect.Struct
 	if !structured {
 		return ""
 	}
@@ -113,5 +113,3 @@ func splitPattern(pattern string) (string, string) {
 }
 
 func isNone[T any]() bool { return reflect.TypeFor[T]() == reflect.TypeFor[None]() }
-
-func isStruct(v reflect.Value) bool { return v.Kind() == reflect.Struct }

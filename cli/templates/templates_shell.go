@@ -66,7 +66,7 @@ func WriteFiles(dir string, tf map[string]File, slug string) ([]string, error) {
 }
 
 func contentFor(path, content, slug string) string {
-	manifest := isManifest(path)
+	manifest := path == "whisk.yaml"
 	if manifest {
 		return RenameManifest(content, slug)
 	}

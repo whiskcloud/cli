@@ -147,7 +147,7 @@ func (ps *pushStore) status(w http.ResponseWriter, r *http.Request, id string) {
 
 func (e *edge) servePush(w http.ResponseWriter, r *http.Request) {
 	path := r.URL.Path
-	keyed := asksForKey(path)
+	keyed := path == webpush.KeyPath
 	if keyed {
 		writeJSON(w, 200, map[string]string{"key": e.stub.push.key})
 		return

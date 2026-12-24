@@ -131,10 +131,6 @@ func reportsResumed(reporting bool, already int64) bool {
 	return reporting && already > 0
 }
 
-func alreadyStored(p api.UploadPart) bool {
-	return p.URL == ""
-}
-
 func partOffset(number int, size int64) int64 {
 	return int64(number-1) * size
 }

@@ -34,7 +34,7 @@ func FreePort() (int, error) {
 }
 
 func freePorts(n int) ([]int, error) {
-	taken := allTaken(n)
+	taken := n <= 0
 	if taken {
 		return []int{}, nil
 	}
@@ -163,7 +163,7 @@ func runningPorts(ctx context.Context, file, project string, m manifest.Manifest
 	if psErr != nil {
 		return Ports{}, false
 	}
-	idle := noneRunning(out)
+	idle := len(bytes.TrimSpace(out)) == 0
 	if idle {
 		return Ports{}, false
 	}
@@ -173,7 +173,7 @@ func runningPorts(ctx context.Context, file, project string, m manifest.Manifest
 func waitTCP(ctx context.Context, port int, timeout time.Duration) error {
 	deadline := time.Now().Add(timeout)
 	for {
-		late := expired(time.Now(), deadline)
+		late := !time.Now().Before(deadline)
 		if late {
 			return errors.New("timeout")
 		}

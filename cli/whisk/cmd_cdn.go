@@ -52,8 +52,6 @@ func cdnBareText(hostnames []api.CDNHostname, address string) string {
 		" with an ALIAS or ANAME record, or a CNAME your DNS company flattens (Cloudflare does). If your DNS company can't do that, make the www address the main one."
 }
 
-func cdnNeedsAddress(c api.CDN) bool { return cdnBareText(c.Hostnames, "") != "" }
-
 func cdnHostnameText(h api.CDNHostname) string {
 	if h.ThroughCDN {
 		return "yes"

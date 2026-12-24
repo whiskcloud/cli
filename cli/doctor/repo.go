@@ -136,8 +136,6 @@ func childOf(rel, name string) string {
 	return lo.Ternary(rel == ".", name, rel+"/"+name)
 }
 
-func fits(size int64) bool { return size <= contentCap }
-
 func largest(raw []byte, n int) []blob {
 	blobs := lo.FilterMap(strings.Split(string(raw), "\n"), func(line string, _ int) (blob, bool) {
 		fields := strings.SplitN(line, " ", 3)

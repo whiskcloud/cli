@@ -11,7 +11,7 @@ import (
 )
 
 func Command(ctx context.Context, timeout time.Duration, name string, args ...string) *Cmd {
-	unbounded := lacksDeadline(timeout)
+	unbounded := timeout <= 0
 	if unbounded {
 		panic("run.Command: a command needs a deadline")
 	}

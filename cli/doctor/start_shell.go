@@ -36,7 +36,7 @@ func walkFrom(r Repo, w startWalk, c startCommand, depth int) startWalk {
 		return w
 	}
 	next := w.with(c)
-	deepest := atDeepest(depth)
+	deepest := depth >= 3
 	if deepest {
 		return next
 	}

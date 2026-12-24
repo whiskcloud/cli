@@ -2,7 +2,6 @@ package api
 
 import (
 	"fmt"
-	"net/http"
 	"net/url"
 	"strings"
 	"time"
@@ -77,5 +76,3 @@ func keptFrom(method, path string, status int, asked PersonRequest, err error) (
 	}
 	return &asked, nil
 }
-
-func isKept(status int) bool { return status == http.StatusAccepted }

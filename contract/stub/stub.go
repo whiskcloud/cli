@@ -159,8 +159,6 @@ func wantsMigration(o Options, m manifest.Manifest, appCmd []string) bool {
 	return o.Migrate && m.Migrate != "" && len(appCmd) > 0
 }
 
-func hasCommand(appCmd []string) bool { return len(appCmd) > 0 }
-
 func stillWaiting(ctxErr error, now, deadline time.Time) bool {
 	return ctxErr == nil && now.Before(deadline)
 }
