@@ -210,3 +210,11 @@ func TestWorkerEnv(t *testing.T) {
 		t.Errorf("the app's environment changed: %v", env)
 	}
 }
+
+func TestHealthProblem(t *testing.T) {
+	for status, healthy := range map[int]bool{200: true, 204: false, 503: false} {
+		if got := healthProblem(status) == nil; got != healthy {
+			t.Errorf("healthProblem(%d): healthy = %v", status, got)
+		}
+	}
+}

@@ -22,8 +22,8 @@ func TestPushAction(t *testing.T) {
 		{"/devices", "PUT", "unknown", ""},
 		{"/other", "GET", "unknown", ""},
 	} {
-		if action, arg := pushAction(tc.rest, tc.method); action != tc.action || arg != tc.arg {
-			t.Errorf("pushAction(%s %s) = %q %q, want %q %q", tc.method, tc.rest, action, arg, tc.action, tc.arg)
+		if got := pushAction(tc.rest, tc.method); got != (pushStep{action: tc.action, id: tc.arg}) {
+			t.Errorf("pushAction(%s %s) = %q %q, want %q %q", tc.method, tc.rest, got.action, got.id, tc.action, tc.arg)
 		}
 	}
 	p := pushProblemBody(&webpush.Problem{Code: "PUSH_SUBSCRIPTION_INVALID", Message: "m", Fix: "f", Details: map[string]any{"k": 1}})

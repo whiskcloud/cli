@@ -81,9 +81,9 @@ func (c *Cmd) CombinedOutput() ([]byte, error) {
 func (c *capped) Write(p []byte) (int, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	fits := fitting(p, c.buf.Len())
-	c.buf.Write(fits)
-	c.cut = c.cut || len(fits) < len(p)
+	next := writtenOf(p, c.buf.Len(), c.cut)
+	c.buf.Write(next.fits)
+	c.cut = next.cut
 	return len(p), nil
 }
 

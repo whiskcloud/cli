@@ -1,7 +1,6 @@
 package manifest
 
 import (
-	"bytes"
 	"cmp"
 	"encoding/json"
 	"fmt"
@@ -306,13 +305,10 @@ func (ps Problems) Code() string {
 var ReservedEnvNames = map[string]bool{"PORT": true, "DATABASE_URL": true, "SENTRY_DSN": true, "TZ": true}
 
 var (
-	compiledSchema = mustCompile("whisk.schema.json", contract.ManifestSchema)
 	knownKeys      = topLevelKeys()
 	reFunctionPath = regexp.MustCompile(`^/functions/\d+$`)
 	reWebhookPath  = regexp.MustCompile(`^/webhooks/\d+$`)
 )
-
-func Schema() *jsonschema.Schema { return compiledSchema }
 
 func versioned(raw any) (map[string]any, Problems) {
 	obj, ok := raw.(map[string]any)
@@ -336,18 +332,6 @@ func checkVersion(obj map[string]any) Problems {
 		return Problems{{Path: "/whisk", Message: fmt.Sprintf("declares conventions version %v; this contract serves version %d", v, contract.Version), Code: "CONVENTIONS_VERSION_UNSUPPORTED"}}
 	}
 	return nil
-}
-
-func mustCompile(name string, src []byte) *jsonschema.Schema {
-	doc, err := jsonschema.UnmarshalJSON(bytes.NewReader(src))
-	if err != nil {
-		panic(name + ": " + err.Error())
-	}
-	c := jsonschema.NewCompiler()
-	if err := c.AddResource(name, doc); err != nil {
-		panic(name + ": " + err.Error())
-	}
-	return c.MustCompile(name)
 }
 
 func explainConditional(path string, obj map[string]any, fallback string) string {

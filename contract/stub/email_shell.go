@@ -13,6 +13,7 @@ import (
 
 	werrors "github.com/whisk-run/contract/errors"
 	"github.com/whisk-run/contract/mailattach"
+	"github.com/whisk-run/contract/over"
 	"github.com/whisk-run/contract/run/runhttp"
 	"github.com/whisk-run/contract/sigv4"
 )
@@ -137,16 +138,10 @@ func signV4(req *http.Request, accessKey, secretKey, region string, now time.Tim
 
 func checkMessage(req sendRequest) ([]string, string) {
 	to, why := messageShape(req)
-	misshapen := why != ""
-	if misshapen {
-		return nil, why
-	}
-	for _, addr := range namedAddresses(req, to) {
-		_, err := mail.ParseAddress(addr)
-		refused := unaddressable(addr, err)
-		if refused {
-			return nil, addressRefusal(addr)
-		}
-	}
-	return to, ""
+	return messageChecked(to, why, over.Map(namedAddresses(req, to), readAddress))
+}
+
+func readAddress(addr string) readableAddress {
+	_, err := mail.ParseAddress(addr)
+	return readableAddress{addr: addr, err: err}
 }

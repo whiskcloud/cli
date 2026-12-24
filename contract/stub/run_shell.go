@@ -3,6 +3,7 @@
 package stub
 
 import (
+	"bufio"
 	"cmp"
 	"context"
 	"fmt"
@@ -194,8 +195,7 @@ func (s *stub) startInngest(ctx context.Context, o Options, m manifest.Manifest)
 	if !wanted {
 		return nil, nil
 	}
-	running := reachable(s.inngestURL.String())
-	if running {
+	if err := reach(s.inngestURL.String()); err == nil {
 		return nil, nil
 	}
 	cmd := command(ctx, o.InngestCmd+" dev -u "+s.internalURL+m.Queue.Endpoint+" --no-discovery --port "+o.InngestPort, nil, "inngest", o.Log)
@@ -278,8 +278,7 @@ func (s *stub) pollHealth(ctx context.Context, target string, deadline time.Time
 		s.healthGivenUp(ctx, target)
 		return
 	}
-	healthy := reachableOK(target)
-	if healthy {
+	if err := healthy(target); err == nil {
 		s.logf("app healthy: GET %s is 200; open %s", s.manifest.Health.Path, s.edgeURL)
 		return
 	}
@@ -293,24 +292,56 @@ func (s *stub) healthGivenUp(ctx context.Context, target string) {
 	}
 }
 
-func reachable(u string) bool {
+func reach(u string) error {
 	resp, err := runhttp.Client(500 * time.Millisecond).Get(u) //nolint:noctx
 	if err != nil {
-		return false
+		return err
 	}
 	resp.Body.Close()
-	return true
+	return nil
 }
 
-func reachableOK(u string) bool {
+func healthy(u string) error {
 	resp, err := runhttp.Client(2 * time.Second).Get(u) //nolint:noctx
 	if err != nil {
-		return false
+		return err
 	}
 	resp.Body.Close()
-	return resp.StatusCode == 200
+	return healthProblem(resp.StatusCode)
 }
 
 func urlTokensFor(sources []string) map[string]string {
 	return over.Table(sources, func(name string) (string, string) { return name, randomToken(24) })
+}
+
+func command(ctx context.Context, line string, env []string, label string, log io.Writer) *run.Cmd {
+	shell, flag := shellFor(os.PathSeparator)
+	cmd := run.Process(ctx, shell, flag, line)
+	cmd.Env = slices.Concat(os.Environ(), env)
+	cmd.Stdin = nil
+	setProcessGroup(cmd.Cmd)
+	cmd.WaitDelay = 30 * time.Second
+	if label == "" {
+		cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
+		return cmd
+	}
+	cmd.Stdout = prefixed(ctx, label, log)
+	cmd.Stderr = prefixed(ctx, label, log)
+	return cmd
+}
+
+func prefixed(ctx context.Context, label string, log io.Writer) *os.File {
+	r, w, err := os.Pipe()
+	if err != nil {
+		return os.Stderr
+	}
+	run.Spawn(context.WithoutCancel(ctx), "stub "+label+" output", func(context.Context) error {
+		sc := bufio.NewScanner(r)
+		sc.Buffer(make([]byte, 1<<20), 1<<20)
+		for sc.Scan() {
+			fmt.Fprintf(log, "%s: %s\n", label, sc.Text())
+		}
+		return nil
+	})
+	return w
 }

@@ -65,8 +65,8 @@ func (a *api) upload(w http.ResponseWriter, r *http.Request, id string) {
 		writeError(w, r, 401, authRequired("Reading an upload needs the service token.", "Send Authorization: Bearer $WHISK_SERVICE_TOKEN."))
 		return
 	}
-	f, found := a.stub.store.file(id)
-	if !found {
+	f, ok := a.stub.store.file(id)
+	if !ok {
 		writeError(w, r, 404, uploadMissingBody(id))
 		return
 	}

@@ -81,3 +81,23 @@ func TestAtLeastSecond(t *testing.T) {
 		}
 	}
 }
+
+func TestWrittenOf(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		held int
+		cut  bool
+		fits int
+		want bool
+	}{
+		{"room for all", 0, false, 4, false},
+		{"exactly full", MaxOutput - 4, false, 4, false},
+		{"room for some", MaxOutput - 1, false, 1, true},
+		{"no room", MaxOutput, false, 0, true},
+		{"cut before", 0, true, 4, true},
+	} {
+		if got := writtenOf([]byte("four"), c.held, c.cut); len(got.fits) != c.fits || got.cut != c.want {
+			t.Errorf("%s: writtenOf = %q, %v", c.name, got.fits, got.cut)
+		}
+	}
+}

@@ -1,7 +1,6 @@
 package eventnames
 
 import (
-	"bytes"
 	"encoding/json"
 	"maps"
 	"slices"
@@ -25,6 +24,9 @@ const (
 )
 
 func scheduled(appID string, v any) (any, bool) {
+	if appID == "" {
+		return v, false
+	}
 	return walkEvents(v, func(name string) (string, bool) {
 		if strings.HasPrefix(Bare(appID, name), CronRunPrefix) {
 			return ScheduledTimer, true
@@ -34,6 +36,9 @@ func scheduled(appID string, v any) (any, bool) {
 }
 
 func stripped(appID string, v any) (any, bool) {
+	if appID == "" {
+		return v, false
+	}
 	prefix := appID + "/"
 	return walkEvents(v, func(name string) (string, bool) {
 		if !strings.HasPrefix(name, prefix) {
@@ -189,16 +194,6 @@ func canonicalKey(k keyed, field string) keyed {
 func without(m map[string]any, keys []string) map[string]any {
 	kept := over.Keep(slices.Sorted(maps.Keys(m)), func(k string) bool { return !slices.Contains(keys, k) })
 	return over.Table(kept, func(k string) (string, any) { return k, m[k] })
-}
-
-func decode(body []byte) (v any, dropped, ok bool) {
-	dec := json.NewDecoder(bytes.NewReader(body))
-	dec.UseNumber()
-	v, dropped, err := decodeValue(dec)
-	if err != nil {
-		return nil, false, false
-	}
-	return v, dropped, true
 }
 
 func decodeValue(dec *json.Decoder) (any, bool, error) {

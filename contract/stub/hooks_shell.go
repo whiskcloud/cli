@@ -66,8 +66,8 @@ func (h *hooks) accept(w http.ResponseWriter, r *http.Request, src manifest.Webh
 func (a *api) webhooks(w http.ResponseWriter, r *http.Request, rest string) {
 	parts := strings.Split(rest, "/")
 	name := parts[0]
-	_, known := a.stub.handlerFor(name)
-	if !known {
+	_, ok := a.stub.handlerFor(name)
+	if !ok {
 		writeError(w, r, 404, webhookSourceUnknownBody(name))
 		return
 	}

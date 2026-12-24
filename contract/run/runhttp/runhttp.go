@@ -8,24 +8,6 @@ import (
 	"github.com/whisk-run/contract/retry"
 )
 
-var fallback = &http.Transport{
-	Proxy:                 http.ProxyFromEnvironment,
-	DialContext:           (&net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
-	ForceAttemptHTTP2:     true,
-	MaxIdleConns:          100,
-	MaxIdleConnsPerHost:   10,
-	IdleConnTimeout:       90 * time.Second,
-	TLSHandshakeTimeout:   10 * time.Second,
-	ExpectContinueTimeout: time.Second,
-}
-
-func base() *http.Transport {
-	if t, ok := http.DefaultTransport.(*http.Transport); ok {
-		return t.Clone()
-	}
-	return fallback.Clone()
-}
-
 func Client(timeout time.Duration) *http.Client {
 	if timeout <= 0 {
 		panic("runhttp.Client: a call needs a deadline")

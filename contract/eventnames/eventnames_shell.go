@@ -9,8 +9,7 @@ import (
 
 func Scheduled(appID string, body []byte) ([]byte, bool) {
 	v, _, ok := decode(body)
-	unnamed := appID == ""
-	if !ok || unnamed {
+	if !ok {
 		return body, false
 	}
 	out, changed := scheduled(appID, v)
@@ -22,8 +21,7 @@ func Scheduled(appID string, body []byte) ([]byte, bool) {
 
 func Strip(appID string, body []byte) ([]byte, bool) {
 	v, _, ok := decode(body)
-	unnamed := appID == ""
-	if !ok || unnamed {
+	if !ok {
 		return body, false
 	}
 	out, changed := stripped(appID, v)
@@ -65,4 +63,14 @@ func encode(v any, original []byte) ([]byte, bool) {
 		return original, false
 	}
 	return bytes.TrimSuffix(buf.Bytes(), []byte("\n")), true
+}
+
+func decode(body []byte) (any, bool, bool) {
+	dec := json.NewDecoder(bytes.NewReader(body))
+	dec.UseNumber()
+	v, dropped, err := decodeValue(dec)
+	if err != nil {
+		return nil, false, false
+	}
+	return v, dropped, true
 }

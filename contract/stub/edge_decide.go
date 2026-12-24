@@ -50,6 +50,13 @@ type refusal struct {
 	body         werrors.Body
 }
 
+func signInHeaders(to refusal) [][2]string {
+	if to.authenticate == "" {
+		return nil
+	}
+	return [][2]string{{"WWW-Authenticate", to.authenticate}}
+}
+
 func accessRefusal(action, method, path, host, requestURI, site string) *refusal {
 	switch action {
 	case actionLogin:

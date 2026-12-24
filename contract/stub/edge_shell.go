@@ -3,6 +3,7 @@
 package stub
 
 import (
+	"encoding/json"
 	"net/http"
 	"time"
 )
@@ -107,15 +108,21 @@ func (e *edge) unsolved(r *http.Request) bool {
 }
 
 func refuse(w http.ResponseWriter, r *http.Request, to refusal) {
-	nowhere := to.location == ""
-	if !nowhere {
+	redirected := to.location != ""
+	if redirected {
 		// nosemgrep: go.lang.security.injection.open-redirect.open-redirect
 		http.Redirect(w, r, to.location, http.StatusFound)
 		return
 	}
-	silent := to.authenticate == ""
-	if !silent {
-		w.Header().Set("WWW-Authenticate", to.authenticate)
+	for _, kv := range signInHeaders(to) {
+		w.Header().Set(kv[0], kv[1])
 	}
 	writeError(w, r, to.status, to.body)
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	enc := json.NewEncoder(w)
+	_ = enc.Encode(v)
 }

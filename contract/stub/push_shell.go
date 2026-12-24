@@ -26,12 +26,12 @@ func (a *api) push(w http.ResponseWriter, r *http.Request, rest string) {
 		return
 	}
 	ps := a.stub.push
-	action, arg := pushAction(rest, r.Method)
-	switch action {
+	step := pushAction(rest, r.Method)
+	switch step.action {
 	case "add", "list", "remove":
-		ps.devicesRoute(w, r, action)
+		ps.devicesRoute(w, r, step.action)
 	case "send", "sent", "status":
-		ps.sendsRoute(w, r, action, arg)
+		ps.sendsRoute(w, r, step.action, step.id)
 	default:
 		writeError(w, r, 404, pushUnknownRouteBody())
 	}

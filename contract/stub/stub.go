@@ -1,7 +1,6 @@
 package stub
 
 import (
-	"bufio"
 	"context"
 	"encoding/base64"
 	"errors"
@@ -11,14 +10,12 @@ import (
 	"net"
 	"net/http"
 	"net/url"
-	"os"
 	"slices"
 	"strings"
 	"time"
 
 	"github.com/whisk-run/contract/manifest"
 	"github.com/whisk-run/contract/over"
-	"github.com/whisk-run/contract/run"
 	"github.com/whisk-run/contract/webhook"
 )
 
@@ -159,6 +156,20 @@ func wantsMigration(o Options, m manifest.Manifest, appCmd []string) bool {
 	return o.Migrate && m.Migrate != "" && len(appCmd) > 0
 }
 
+func healthProblem(status int) error {
+	if status != http.StatusOK {
+		return fmt.Errorf("status %d", status)
+	}
+	return nil
+}
+
+func shellFor(separator rune) (string, string) {
+	if separator == '\\' {
+		return "cmd", "/C"
+	}
+	return "sh", "-c"
+}
+
 func stillWaiting(ctxErr error, now, deadline time.Time) bool {
 	return ctxErr == nil && now.Before(deadline)
 }
@@ -284,41 +295,6 @@ func directEnv(w manifest.Worker, direct string) []string {
 		return nil
 	}
 	return []string{"DATABASE_URL=" + direct}
-}
-
-func command(ctx context.Context, line string, env []string, label string, log io.Writer) *run.Cmd {
-	shell, flag := "sh", "-c"
-	if os.PathSeparator == '\\' {
-		shell, flag = "cmd", "/C"
-	}
-	cmd := run.Process(ctx, shell, flag, line)
-	cmd.Env = append(os.Environ(), env...)
-	cmd.Stdin = nil
-	setProcessGroup(cmd.Cmd)
-	cmd.WaitDelay = 30 * time.Second
-	if label == "" {
-		cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
-		return cmd
-	}
-	cmd.Stdout = prefixed(ctx, label, log)
-	cmd.Stderr = prefixed(ctx, label, log)
-	return cmd
-}
-
-func prefixed(ctx context.Context, label string, log io.Writer) *os.File {
-	r, w, err := os.Pipe()
-	if err != nil {
-		return os.Stderr
-	}
-	run.Spawn(context.WithoutCancel(ctx), "stub "+label+" output", func(context.Context) error {
-		sc := bufio.NewScanner(r)
-		sc.Buffer(make([]byte, 1<<20), 1<<20)
-		for sc.Scan() {
-			fmt.Fprintf(log, "%s: %s\n", label, sc.Text())
-		}
-		return nil
-	})
-	return w
 }
 
 func parseSecrets(name, text string) (map[string]string, error) {

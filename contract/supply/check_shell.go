@@ -6,7 +6,9 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -92,8 +94,7 @@ func readAt(ctx context.Context, dir, rev, p string) fileRead {
 	switch rev {
 	case "":
 		b, err := os.ReadFile(filepath.Join(dir, filepath.FromSlash(p)))
-		gone := os.IsNotExist(err)
-		if gone {
+		if errors.Is(err, fs.ErrNotExist) {
 			return fileRead{path: p, gone: true}
 		}
 		return fileRead{path: p, body: b, err: err}

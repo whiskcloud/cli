@@ -24,8 +24,14 @@ type capped struct {
 	buf bytes.Buffer
 }
 
-func fitting(p []byte, held int) []byte {
-	return p[:max(min(len(p), MaxOutput-held), 0)]
+type written struct {
+	fits []byte
+	cut  bool
+}
+
+func writtenOf(p []byte, held int, cut bool) written {
+	fits := p[:max(min(len(p), MaxOutput-held), 0)]
+	return written{fits: fits, cut: cut || len(fits) < len(p)}
 }
 
 var ErrOutputCut = fmt.Errorf("run: the command printed more than %d bytes, so its answer is not whole", MaxOutput)

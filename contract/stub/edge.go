@@ -1,7 +1,6 @@
 package stub
 
 import (
-	"encoding/json"
 	"fmt"
 	"html"
 	"maps"
@@ -193,12 +192,6 @@ func isNavigation(r *http.Request) bool {
 type statusRecorder struct {
 	http.ResponseWriter
 	status int
-}
-
-func writeJSON(w http.ResponseWriter, status int, v any) {
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(v)
 }
 
 func sessionCookieFor(value string, maxAge int) *http.Cookie {

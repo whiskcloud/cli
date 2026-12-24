@@ -42,8 +42,8 @@ func TestTransportClonesTheDefault(t *testing.T) {
 		t.Errorf("Transport = %p with %d idle, want a clone of the default with 7", got, got.MaxIdleConns)
 	}
 	http.DefaultTransport = roundTripperFunc(nil)
-	if got := Transport(); got.MaxIdleConns != fallback.MaxIdleConns {
-		t.Errorf("without a default transport Transport has %d idle, want the fallback's %d", got.MaxIdleConns, fallback.MaxIdleConns)
+	if got := Transport(); got.MaxIdleConns != fallback().MaxIdleConns {
+		t.Errorf("without a default transport Transport has %d idle, want the fallback's %d", got.MaxIdleConns, fallback().MaxIdleConns)
 	}
 }
 

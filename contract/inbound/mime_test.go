@@ -1,6 +1,7 @@
 package inbound
 
 import (
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -163,4 +164,56 @@ func FuzzParse(f *testing.F) {
 			t.Fatalf("Parse answered text that is not UTF-8")
 		}
 	})
+}
+
+func TestContentType(t *testing.T) {
+	for _, c := range []struct{ header, ctype, charset string }{
+		{"text/html; charset=windows-1252", "text/html", "windows-1252"},
+		{"", "text/plain", "us-ascii"},
+		{"text/html; charset", "text/plain", "us-ascii"},
+	} {
+		if ctype, params := contentType(c.header); ctype != c.ctype || params["charset"] != c.charset {
+			t.Errorf("contentType(%q) = %q, %v", c.header, ctype, params)
+		}
+	}
+}
+
+func TestPlaced(t *testing.T) {
+	part := func(ctype, disposition, name, text string) leaf {
+		return leaf{section: section{ctype: ctype, disposition: disposition}, name: name, text: text}
+	}
+	for _, c := range []struct {
+		name       string
+		held       Message
+		part       leaf
+		text, html string
+		attached   int
+	}{
+		{"the first plain text is the body", Message{}, part("text/plain", "", "", "hi"), "hi", "", 0},
+		{"a second plain text joins the first", Message{Text: "hi"}, part("text/plain", "inline", "", "bye"), "hi\nbye", "", 0},
+		{"the first page is the HTML", Message{Text: "hi"}, part("text/html", "", "", "<p>"), "hi", "<p>", 0},
+		{"a second page is a file", Message{HTML: "<p>"}, part("text/html", "", "", "<b>"), "", "<p>", 1},
+		{"named text is a file", Message{}, part("text/plain", "", "notes.txt", "hi"), "", "", 1},
+		{"named HTML is a file", Message{}, part("text/html", "", "page.html", "<p>"), "", "", 1},
+		{"attached text is a file", Message{}, part("text/plain", "attachment", "", "hi"), "", "", 1},
+		{"a picture is a file", Message{}, part("image/png", "", "", ""), "", "", 1},
+	} {
+		if got := placed(c.held, c.part); got.Text != c.text || got.HTML != c.html || len(got.Attachments) != c.attached {
+			t.Errorf("%s: placed = %+v", c.name, got)
+		}
+	}
+}
+
+func TestForeignCharset(t *testing.T) {
+	for named, want := range map[string]string{" UTF-8 ": "", "US-ASCII": "", "ISO-8859-1": "iso-8859-1"} {
+		if got := foreignCharset(named); got != want {
+			t.Errorf("foreignCharset(%q) = %q, want %q", named, got, want)
+		}
+	}
+}
+
+func TestPresent(t *testing.T) {
+	if got := present([]string{"", "a", "", "b"}); !slices.Equal(got, []string{"a", "b"}) {
+		t.Errorf("present = %v", got)
+	}
 }

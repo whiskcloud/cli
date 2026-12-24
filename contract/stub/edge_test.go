@@ -291,3 +291,12 @@ func TestEntryRoute(t *testing.T) {
 		}
 	}
 }
+
+func TestSignInHeaders(t *testing.T) {
+	if got := signInHeaders(refusal{}); len(got) != 0 {
+		t.Errorf("a refusal with nothing to sign in to sends %v", got)
+	}
+	if got := signInHeaders(refusal{authenticate: "Bearer"}); len(got) != 1 || got[0] != [2]string{"WWW-Authenticate", "Bearer"} {
+		t.Errorf("a refusal to sign in to sends %v", got)
+	}
+}

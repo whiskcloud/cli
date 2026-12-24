@@ -80,3 +80,18 @@ func encodeSolution(s altchaSolution) string {
 	b, _ := json.Marshal(s)
 	return base64.StdEncoding.EncodeToString(b)
 }
+
+func challengeFor(token string, now time.Time, maxNumber int) altchaChallenge {
+	number := int(now.UnixNano()>>8) % maxNumber
+	salt := token + "?expires=" + strconv.FormatInt(now.Add(10*time.Minute).Unix(), 10)
+	return altchaChallenge{Algorithm: "SHA-256", Challenge: sha256Hex(salt + strconv.Itoa(number)), Salt: salt, MaxNumber: maxNumber}
+}
+
+func liveSolution(payload string, now time.Time) (altchaSolution, bool) {
+	s, ok := solutionOf(payload)
+	query, err := url.ParseQuery(afterQuestion(s.Salt))
+	if !ok || expired(query, err, now) {
+		return altchaSolution{}, false
+	}
+	return s, true
+}

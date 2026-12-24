@@ -12,6 +12,7 @@ import (
 	"golang.org/x/text/message"
 	"gopkg.in/yaml.v3"
 
+	"github.com/whisk-run/contract"
 	"github.com/whisk-run/contract/connect"
 	"github.com/whisk-run/contract/over"
 	"github.com/whisk-run/contract/redirects"
@@ -114,4 +115,20 @@ func SetAlwaysOn(src []byte, on bool) ([]byte, error) {
 		return nil, unread
 	}
 	return keptAlwaysOn(out, m.AlwaysOn, on)
+}
+
+var compiledSchema = mustCompile("whisk.schema.json", contract.ManifestSchema)
+
+func Schema() *jsonschema.Schema { return compiledSchema }
+
+func mustCompile(name string, src []byte) *jsonschema.Schema {
+	doc, err := jsonschema.UnmarshalJSON(bytes.NewReader(src))
+	if err != nil {
+		panic(name + ": " + err.Error())
+	}
+	c := jsonschema.NewCompiler()
+	if err := c.AddResource(name, doc); err != nil {
+		panic(name + ": " + err.Error())
+	}
+	return c.MustCompile(name)
 }

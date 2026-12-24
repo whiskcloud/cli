@@ -157,6 +157,22 @@ func namedAddresses(req sendRequest, to []string) []string {
 	return over.Keep(slices.Concat(to, []string{req.From, req.ReplyTo}), func(a string) bool { return a != "" })
 }
 
+type readableAddress struct {
+	addr string
+	err  error
+}
+
+func messageChecked(to []string, why string, read []readableAddress) ([]string, string) {
+	if why != "" {
+		return nil, why
+	}
+	bad := slices.IndexFunc(read, func(a readableAddress) bool { return unaddressable(a.addr, a.err) })
+	if bad >= 0 {
+		return nil, addressRefusal(read[bad].addr)
+	}
+	return to, ""
+}
+
 func unaddressable(addr string, parseErr error) bool {
 	return parseErr != nil || strings.ContainsAny(addr, "\r\n")
 }

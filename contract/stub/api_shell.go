@@ -7,6 +7,8 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"net/http/httputil"
+	"net/url"
 	"time"
 
 	"github.com/whisk-run/contract/run/runhttp"
@@ -68,8 +70,8 @@ func (a *api) decide(w http.ResponseWriter, r *http.Request, id string) {
 		writeError(w, r, 400, decisionInvalidBody())
 		return
 	}
-	_, waiting := a.stub.store.approval(id)
-	if !waiting {
+	_, ok := a.stub.store.approval(id)
+	if !ok {
 		writeError(w, r, 404, approvalMissingBody(id, a.stub.apiURL, a.stub.orgID, a.stub.appID))
 		return
 	}
@@ -118,4 +120,21 @@ func (a *api) observeRequest(r *http.Request) {
 	a.stub.observeEvents(body)
 	r.Body = io.NopCloser(bytes.NewReader(body))
 	r.ContentLength = int64(len(body))
+}
+
+func newAPI(s *stub) *api {
+	a := &api{stub: s, sendingDomains: newEmailDomains()}
+	if s.inngestURL != nil {
+		a.inngest = engineProxy(s.inngestURL)
+	}
+	return a
+}
+
+func engineProxy(engine *url.URL) *httputil.ReverseProxy {
+	forward := httputil.NewSingleHostReverseProxy(engine).Director
+	// nosemgrep: go.lang.security.reverseproxy-director.reverseproxy-director
+	return &httputil.ReverseProxy{Director: func(r *http.Request) {
+		forward(r)
+		r.Host = engine.Host
+	}}
 }

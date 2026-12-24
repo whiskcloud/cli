@@ -33,8 +33,7 @@ func (e *edge) signedIn(r *http.Request) bool {
 }
 
 func (e *edge) challengePassed(r *http.Request) bool {
-	payload := challengePayload(r)
-	return payload != "" && e.stub.altcha.verify(payload, time.Now())
+	return e.stub.altcha.verify(challengePayload(r), time.Now())
 }
 
 func challengePayload(r *http.Request) string {

@@ -17,20 +17,6 @@ type api struct {
 	sendingDomains *emailDomains
 }
 
-func newAPI(s *stub) *api {
-	a := &api{stub: s, sendingDomains: newEmailDomains()}
-	if s.inngestURL != nil {
-		a.inngest = httputil.NewSingleHostReverseProxy(s.inngestURL)
-		director := a.inngest.Director
-		// nosemgrep: go.lang.security.reverseproxy-director.reverseproxy-director
-		a.inngest.Director = func(r *http.Request) {
-			director(r)
-			r.Host = s.inngestURL.Host
-		}
-	}
-	return a
-}
-
 func (a *api) bearerOK(r *http.Request) bool {
 	return bearerMatches(r.Header.Get("Authorization"), a.stub.serviceToken)
 }

@@ -6,15 +6,13 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
-	"io"
 	"mime"
-	"mime/multipart"
-	"net/mail"
+	"net/textproto"
+	"slices"
 	"strings"
 	"time"
-	"unicode/utf8"
 
-	"golang.org/x/text/encoding/htmlindex"
+	"github.com/whisk-run/contract/over"
 )
 
 type Message struct {
@@ -47,101 +45,106 @@ const (
 
 var ErrUnreadable = errors.New("inbound: the message has no readable header")
 
-var words = &mime.WordDecoder{CharsetReader: charsetReader}
+type sectionKind int
 
-func Parse(raw []byte) (Message, error) {
-	msg, err := mail.ReadMessage(bytes.NewReader(raw))
-	if err != nil {
-		return Message{}, ErrUnreadable
-	}
-	h := msg.Header
-	m := Message{
-		MessageID:  strings.TrimSpace(h.Get("Message-Id")),
-		From:       decodeHeader(h.Get("From")),
-		To:         addressList(h, "To"),
-		Cc:         addressList(h, "Cc"),
-		ReplyTo:    decodeHeader(h.Get("Reply-To")),
-		Subject:    decodeHeader(h.Get("Subject")),
-		InReplyTo:  strings.TrimSpace(h.Get("In-Reply-To")),
-		References: strings.Fields(h.Get("References")),
-	}
-	if d, err := h.Date(); err == nil {
-		m.Date = d
-	}
-	body, _ := io.ReadAll(msg.Body)
-	r := reader{msg: &m}
-	r.part(h, body, 0)
-	return m, nil
+const (
+	sectionSkipped sectionKind = iota
+	sectionContainer
+	sectionLeaf
+)
+
+type section struct {
+	kind        sectionKind
+	boundary    string
+	ctype       string
+	charset     string
+	encoding    string
+	disposition string
+	filename    string
+	contentID   string
 }
 
-type headers interface{ Get(string) string }
-
-type reader struct {
-	msg   *Message
-	parts int
-}
-
-func (r *reader) part(h headers, body []byte, depth int) {
-	r.parts++
-	if r.parts > maxParts {
-		return
+func sectionOf(h textproto.MIMEHeader, depth, parts int) section {
+	if parts > maxParts {
+		return section{kind: sectionSkipped}
 	}
-	ctype, params, err := mime.ParseMediaType(h.Get("Content-Type"))
-	if err != nil || ctype == "" {
-		ctype, params = "text/plain", map[string]string{"charset": "us-ascii"}
-	}
+	ctype, params := contentType(h.Get("Content-Type"))
 	disposition, dparams, _ := mime.ParseMediaType(h.Get("Content-Disposition"))
 	if strings.HasPrefix(ctype, "multipart/") && depth < maxDepth {
-		r.multipart(params["boundary"], body, depth)
-		return
+		return section{kind: containerKind(params["boundary"]), boundary: params["boundary"]}
 	}
-	content := decodeTransfer(h.Get("Content-Transfer-Encoding"), body)
-	filename := decodeHeader(firstNonEmpty(dparams["filename"], params["name"]))
-	attached := disposition == "attachment" || filename != ""
-	switch {
-	case !attached && ctype == "text/plain" && r.msg.Text == "":
-		r.msg.Text = toUTF8(content, params["charset"])
-		return
-	case !attached && ctype == "text/html" && r.msg.HTML == "":
-		r.msg.HTML = toUTF8(content, params["charset"])
-		return
-	case !attached && strings.HasPrefix(ctype, "text/") && filename == "":
-		if ctype == "text/plain" {
-			r.msg.Text += "\n" + toUTF8(content, params["charset"])
-			return
-		}
+	return section{
+		kind: sectionLeaf, ctype: ctype, charset: params["charset"], disposition: disposition,
+		encoding:  h.Get("Content-Transfer-Encoding"),
+		filename:  cmp.Or(dparams["filename"], params["name"]),
+		contentID: strings.Trim(strings.TrimSpace(h.Get("Content-Id")), "<>"),
 	}
-	if filename == "" {
-		filename = defaultName(ctype, len(r.msg.Attachments)+1)
-	}
-	r.msg.Attachments = append(r.msg.Attachments, Attachment{
-		Filename:    filename,
-		ContentType: ctype,
-		ContentID:   strings.Trim(strings.TrimSpace(h.Get("Content-Id")), "<>"),
-		Inline:      disposition == "inline",
-		Content:     content,
-	})
 }
 
-func (r *reader) multipart(boundary string, body []byte, depth int) {
+func contentType(header string) (string, map[string]string) {
+	ctype, params, err := mime.ParseMediaType(header)
+	if err != nil || ctype == "" {
+		return "text/plain", map[string]string{"charset": "us-ascii"}
+	}
+	return ctype, params
+}
+
+func containerKind(boundary string) sectionKind {
 	if boundary == "" {
-		return
+		return sectionSkipped
 	}
-	mr := multipart.NewReader(bytes.NewReader(body), boundary)
-	for {
-		p, err := mr.NextRawPart()
-		if err != nil {
-			return
-		}
-		content, err := io.ReadAll(p)
-		if err != nil {
-			return
-		}
-		r.part(p.Header, content, depth+1)
-		if r.parts > maxParts {
-			return
-		}
+	return sectionContainer
+}
+
+type leaf struct {
+	section
+	name       string
+	content    []byte
+	text       string
+	extensions []string
+}
+
+func (s section) readable() bool {
+	return s.disposition != "attachment" && (s.ctype == "text/plain" || s.ctype == "text/html")
+}
+
+func placed(m Message, l leaf) Message {
+	written := l.readable() && l.name == ""
+	switch {
+	case written && l.ctype == "text/plain" && m.Text == "":
+		m.Text = l.text
+		return m
+	case written && l.ctype == "text/plain":
+		m.Text = m.Text + "\n" + l.text
+		return m
+	case written && m.HTML == "":
+		m.HTML = l.text
+		return m
 	}
+	m.Attachments = slices.Concat(m.Attachments, []Attachment{{
+		Filename:    cmp.Or(l.name, attachmentName(l.ctype, l.extensions, len(m.Attachments)+1)),
+		ContentType: l.ctype,
+		ContentID:   l.contentID,
+		Inline:      l.disposition == "inline",
+		Content:     l.content,
+	}})
+	return m
+}
+
+func attachmentName(ctype string, extensions []string, n int) string {
+	return fmt.Sprintf("attachment-%d%s", n, extension(ctype, extensions))
+}
+
+func foreignCharset(named string) string {
+	charset := strings.ToLower(strings.TrimSpace(named))
+	if charset == "utf-8" || charset == "us-ascii" {
+		return ""
+	}
+	return charset
+}
+
+func present(names []string) []string {
+	return append([]string{}, over.Keep(names, func(n string) bool { return n != "" })...)
 }
 
 func decodeTransfer(encoding string, body []byte) []byte {
@@ -164,69 +167,6 @@ func decodeTransfer(encoding string, body []byte) []byte {
 		return unquoted(body)
 	}
 	return body
-}
-
-func toUTF8(b []byte, charset string) string {
-	charset = strings.ToLower(strings.TrimSpace(charset))
-	if charset != "" && charset != "utf-8" && charset != "us-ascii" {
-		if enc, err := htmlindex.Get(charset); err == nil {
-			if out, err := enc.NewDecoder().Bytes(b); err == nil {
-				return string(out)
-			}
-		}
-	}
-	return strings.ToValidUTF8(string(b), "�")
-}
-
-func charsetReader(charset string, input io.Reader) (io.Reader, error) {
-	enc, err := htmlindex.Get(strings.ToLower(charset))
-	if err != nil {
-		return nil, fmt.Errorf("inbound: unknown charset %s", charset)
-	}
-	return enc.NewDecoder().Reader(input), nil
-}
-
-func decodeHeader(s string) string {
-	s = strings.TrimSpace(s)
-	if out, err := words.DecodeHeader(s); err == nil {
-		s = out
-	}
-	if !utf8.ValidString(s) {
-		s = strings.ToValidUTF8(s, "�")
-	}
-	return s
-}
-
-func addressList(h mail.Header, name string) []string {
-	raw := h.Get(name)
-	if strings.TrimSpace(raw) == "" {
-		return []string{}
-	}
-	if list, err := (&mail.AddressParser{WordDecoder: words}).ParseList(raw); err == nil {
-		out := make([]string, len(list))
-		for i, a := range list {
-			if a.Name == "" {
-				out[i] = a.Address
-			} else {
-				out[i] = a.String()
-			}
-		}
-		return out
-	}
-	out := []string{}
-	for _, p := range strings.Split(raw, ",") {
-		if p = decodeHeader(p); p != "" {
-			out = append(out, p)
-		}
-	}
-	return out
-}
-
-func firstNonEmpty(a, b string) string {
-	if a != "" {
-		return a
-	}
-	return b
 }
 
 func SafeName(name string) string {
@@ -255,3 +195,15 @@ func extension(ctype string, known []string) string {
 	}
 	return ".bin"
 }
+
+type sections struct {
+	parts  int
+	leaves []leaf
+}
+
+type container struct {
+	sections
+	ended bool
+}
+
+func (c container) more() bool { return !c.ended && c.parts <= maxParts }

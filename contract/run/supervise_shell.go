@@ -4,6 +4,7 @@ package run
 
 import (
 	"context"
+	"runtime/debug"
 	"time"
 )
 
@@ -50,3 +51,19 @@ func Detach(ctx context.Context, name string, timeout time.Duration, fn func(con
 }
 
 func Ticker(every time.Duration) *time.Ticker { return time.NewTicker(every) }
+
+func SetReporter(r Reporter) {
+	slot := &reporter
+	slot.Store(&r)
+}
+
+func Safely(ctx context.Context, fn func(context.Context) error) (err error) {
+	defer recovered(&err)
+	return fn(ctx)
+}
+
+func recovered(err *error) {
+	if r := recover(); r != nil {
+		*err = Panic{Value: r, Stack: string(debug.Stack())}
+	}
+}

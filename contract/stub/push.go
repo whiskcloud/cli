@@ -42,22 +42,24 @@ type keptPush struct {
 	Deliveries   []apitypes.PushDelivery `json:"-"`
 }
 
-func pushAction(rest, method string) (string, string) {
+type pushStep struct{ action, id string }
+
+func pushAction(rest, method string) pushStep {
 	switch {
 	case rest == "/devices" && method == http.MethodPost:
-		return "add", ""
+		return pushStep{action: "add"}
 	case rest == "/devices" && method == http.MethodGet:
-		return "list", ""
+		return pushStep{action: "list"}
 	case rest == "/devices" && method == http.MethodDelete:
-		return "remove", ""
+		return pushStep{action: "remove"}
 	case rest == "/send" && method == http.MethodPost:
-		return "send", ""
+		return pushStep{action: "send"}
 	case rest == "/sent" && method == http.MethodGet:
-		return "sent", ""
+		return pushStep{action: "sent"}
 	case strings.HasPrefix(rest, "/sends/") && method == http.MethodGet:
-		return "status", strings.TrimPrefix(rest, "/sends/")
+		return pushStep{action: "status", id: strings.TrimPrefix(rest, "/sends/")}
 	}
-	return "unknown", ""
+	return pushStep{action: "unknown"}
 }
 
 func pushProblemBody(p *webpush.Problem) werrors.Body {

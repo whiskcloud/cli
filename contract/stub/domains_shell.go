@@ -55,8 +55,8 @@ func (a *api) addDomain(w http.ResponseWriter, r *http.Request, _ string) {
 }
 
 func (a *api) verifyDomain(w http.ResponseWriter, r *http.Request, id string) {
-	dom, found := a.stub.store.domains.verify(id)
-	if !found {
+	dom, ok := a.stub.store.domains.verify(id)
+	if !ok {
 		writeError(w, r, 404, werrors.New("NOT_FOUND", "That domain was not found.", "List the app's domains with GET .../domains.", nil))
 		return
 	}
