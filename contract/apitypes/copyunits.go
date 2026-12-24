@@ -3,7 +3,8 @@ package apitypes
 import "time"
 
 type CopyUnitsRequest struct {
-	Units int `json:"units"`
+	Units   int            `json:"units"`
+	Modules map[string]int `json:"modules,omitempty"`
 }
 
 type CopyUnits struct {
