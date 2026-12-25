@@ -63,28 +63,19 @@ func (d *DB) AsSystem(ctx context.Context, fn func(pgx.Tx) error) error {
 const noteColumns = `id, author_id, author_email, body, words, created_at`
 
 func (d *DB) ListNotes(ctx context.Context, c Caller, scope Scope) ([]Note, error) {
-	notes := []Note{}
-	if scope.Kind != "all" && scope.Kind != "owner" {
-		return notes, nil
+	if !scope.SeesNotes() {
+		return []Note{}, nil
 	}
-	err := d.For(ctx, c, func(tx pgx.Tx) error {
+	return readFor(ctx, d, c, func(tx pgx.Tx) ([]Note, error) {
 		rows, _ := tx.Query(ctx, `select `+noteColumns+` from notes where $1 = '' or author_id = $1 order by id desc limit 100`, scope.OwnerID)
-		got, err := pgx.CollectRows(rows, pgx.RowToStructByPos[Note])
-		if got != nil {
-			notes = got
-		}
-		return err
+		return pgx.AppendRows([]Note{}, rows, pgx.RowToStructByPos[Note])
 	})
-	return notes, err
 }
 
 func (d *DB) GetNote(ctx context.Context, c Caller, id int64) (Note, bool, error) {
-	var note Note
-	err := d.For(ctx, c, func(tx pgx.Tx) error {
+	note, err := readFor(ctx, d, c, func(tx pgx.Tx) (Note, error) {
 		rows, _ := tx.Query(ctx, `select `+noteColumns+` from notes where id = $1`, id)
-		var err error
-		note, err = pgx.CollectOneRow(rows, pgx.RowToStructByPos[Note])
-		return err
+		return pgx.CollectOneRow(rows, pgx.RowToStructByPos[Note])
 	})
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Note{}, false, nil
@@ -93,14 +84,10 @@ func (d *DB) GetNote(ctx context.Context, c Caller, id int64) (Note, bool, error
 }
 
 func (d *DB) InsertNote(ctx context.Context, c Caller, authorID, authorEmail, body string) (Note, error) {
-	var note Note
-	err := d.For(ctx, c, func(tx pgx.Tx) error {
+	return readFor(ctx, d, c, func(tx pgx.Tx) (Note, error) {
 		rows, _ := tx.Query(ctx, `insert into notes (author_id, author_email, body) values ($1, $2, $3) returning `+noteColumns, authorID, authorEmail, body)
-		var err error
-		note, err = pgx.CollectOneRow(rows, pgx.RowToStructByPos[Note])
-		return err
+		return pgx.CollectOneRow(rows, pgx.RowToStructByPos[Note])
 	})
-	return note, err
 }
 
 func (d *DB) SetWords(ctx context.Context, c Caller, id int64, words int) error {

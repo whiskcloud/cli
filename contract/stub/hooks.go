@@ -28,3 +28,10 @@ func (s *stub) handlerFor(source string) (string, bool) {
 	}
 	return "", false
 }
+
+func storedEvent(e *webhookEvent) webhookEvent {
+	if e == nil {
+		return webhookEvent{}
+	}
+	return *e
+}

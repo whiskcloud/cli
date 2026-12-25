@@ -487,3 +487,23 @@ func deploySets() string {
 	steps := slices.Concat(status.Filter(func(d status.Deploy) bool { return !d.Finished() }), []status.Deploy{status.DeployLive})
 	return list("DEPLOYS_FINISHED", status.Filter(status.Deploy.Finished)) + list("DEPLOY_STEPS", steps)
 }
+
+func length(t reflect.Type) int {
+	kind := t.Kind()
+	switch kind {
+	case reflect.Array:
+		return t.Len()
+	default:
+		return 0
+	}
+}
+
+func keyKind(t reflect.Type) reflect.Kind {
+	kind := t.Kind()
+	switch kind {
+	case reflect.Map:
+		return t.Key().Kind()
+	default:
+		return reflect.Invalid
+	}
+}

@@ -93,13 +93,6 @@ func (a *api) replayWebhook(w http.ResponseWriter, r *http.Request, name, id str
 	writeJSON(w, 202, map[string]string{"id": e.ID, "status": "queued"})
 }
 
-func storedEvent(e *webhookEvent) webhookEvent {
-	if e == nil {
-		return webhookEvent{}
-	}
-	return *e
-}
-
 func verifyHook(src manifest.Webhook, tokenParts []string, token, secret string, req webhook.Request, now time.Time) webhook.Verdict {
 	byToken := src.Preset == webhook.PresetToken
 	if byToken {

@@ -6,7 +6,10 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -235,4 +238,11 @@ func (d deliveriesHelper) Handle(record recordFunc, fn func(req *http.Request, d
 		}
 		writeJSON(w, 200, rec)
 	}
+}
+
+func deliverySignature(key []byte, id, receivedAt string, body []byte) string {
+	m := hmac.New(sha256.New, key)
+	m.Write([]byte(id + "\n" + receivedAt + "\n"))
+	m.Write(body)
+	return "v1=" + hex.EncodeToString(m.Sum(nil))
 }

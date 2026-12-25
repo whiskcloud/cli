@@ -107,26 +107,6 @@ func (d *describer) element(t reflect.Type) int {
 	}
 }
 
-func length(t reflect.Type) int {
-	kind := t.Kind()
-	switch kind {
-	case reflect.Array:
-		return t.Len()
-	default:
-		return 0
-	}
-}
-
-func keyKind(t reflect.Type) reflect.Kind {
-	kind := t.Kind()
-	switch kind {
-	case reflect.Map:
-		return t.Key().Kind()
-	default:
-		return reflect.Invalid
-	}
-}
-
 func (d *describer) members(t reflect.Type) []member {
 	kind := t.Kind()
 	switch kind {

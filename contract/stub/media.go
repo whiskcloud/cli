@@ -9,8 +9,10 @@ import (
 	"strings"
 	"time"
 
+	"github.com/whisk-run/contract/apitypes"
 	werrors "github.com/whisk-run/contract/errors"
 	"github.com/whisk-run/contract/medialink"
+	"github.com/whisk-run/contract/over"
 )
 
 const stubKeyGeneration = 1
@@ -243,4 +245,24 @@ func servedMedia(ask mediaAsk) mediaReply {
 		return mediaReply{cache: "no-store", status: http.StatusBadRequest, refusal: &body}
 	}
 	return mediaReply{cache: mediaCacheControl(ask.present, ask.expires, ask.now), wide: wide, high: high}
+}
+
+func signAll(paths []string, key []byte, appID string, exp time.Time, edgeURL string) ([]apitypes.MediaLink, *werrors.Body) {
+	signed := over.MapAt(paths, func(i int, raw string) signedLink { return signOne(i, raw, key, appID, exp, edgeURL) })
+	for _, l := range signed {
+		if l.problem != nil {
+			return nil, l.problem
+		}
+	}
+	return over.Map(signed, func(l signedLink) apitypes.MediaLink { return l.link }), nil
+}
+
+func signOne(i int, raw string, key []byte, appID string, exp time.Time, edgeURL string) signedLink {
+	kind, id, q, err := medialink.Address(raw)
+	plan, problem := planLink(i, raw, kind, id, q, err)
+	if problem != nil {
+		return signedLink{problem: problem}
+	}
+	signed := medialink.SignedPath(plan.Raw, exp.Unix(), stubKeyGeneration, medialink.Sign(key, appID, plan.Resource, exp.Unix(), stubKeyGeneration))
+	return signedLink{link: apitypes.MediaLink{ID: plan.ID, Path: signed, URL: edgeURL + signed}}
 }

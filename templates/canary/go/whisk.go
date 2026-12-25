@@ -1,28 +1,27 @@
 package main
 
 import (
-	"bytes"
-	"cmp"
-	"context"
-	"crypto/hmac"
-	"crypto/sha256"
-	"encoding/hex"
-	"encoding/json"
-	"errors"
-	"fmt"
-	"io"
-	"maps"
-	"net/http"
 	"os"
-	"slices"
-	"strings"
-	"time"
 
 	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp"
 	"go.opentelemetry.io/otel/propagation"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+
+	"bytes"
+	"cmp"
+	"context"
+	"crypto/hmac"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"maps"
+	"net/http"
+	"slices"
+	"strings"
+	"time"
 )
 
 type Identity struct {
@@ -227,13 +226,6 @@ type Delivery struct {
 	ReceivedAt string
 	Body       []byte
 	Headers    http.Header
-}
-
-func deliverySignature(key []byte, id, receivedAt string, body []byte) string {
-	m := hmac.New(sha256.New, key)
-	m.Write([]byte(id + "\n" + receivedAt + "\n"))
-	m.Write(body)
-	return "v1=" + hex.EncodeToString(m.Sum(nil))
 }
 
 func deliveryProblem(key []byte, h http.Header, expected string) string {
