@@ -281,3 +281,13 @@ func TestClean(t *testing.T) {
 		}
 	}
 }
+
+func TestAppJSONAddons(t *testing.T) {
+	got, err := parseAppJSON([]byte(`{"addons": ["heroku-postgresql:mini", {"plan": "heroku-redis:mini"}, "papertrail", ""]}`))
+	if err != nil || !got.Database || !got.KV || len(got.Notes) != 1 || !strings.Contains(got.Notes[0], "papertrail") {
+		t.Errorf("%+v %v", got, err)
+	}
+	if got, err := parseAppJSON([]byte(`{}`)); err != nil || got.Database || got.KV || len(got.Notes) != 0 {
+		t.Errorf("no add-ons: %+v %v", got, err)
+	}
+}

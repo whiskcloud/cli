@@ -20,12 +20,8 @@ import (
 	"github.com/whisk-run/contract/apitypes"
 )
 
-func heldCheckNeeded(configLoaded bool, cfgProfile, current string) bool {
-	return configLoaded && cfgProfile != current
-}
-
-func profileMoves(lookupOK, stillHeld bool) bool {
-	return lookupOK && !stillHeld
+func profileMoves(cfgProfile, current string, lookupOK, stillHeld bool) bool {
+	return cfgProfile != current && lookupOK && !stillHeld
 }
 
 func withProfile(cfg config.Config, profile string) config.Config {

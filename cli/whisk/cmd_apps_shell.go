@@ -44,8 +44,8 @@ func createApp(s *session, slug string) (createdApp, error) {
 }
 
 func (s *session) writeTemplate(dir, name, slug string) ([]string, error) {
-	repo, remote := templates.Remote[templates.Names[name]]
-	if !remote {
+	repo, ok := templates.Remote[templates.Names[name]]
+	if !ok {
 		return templates.Write(dir, name, slug)
 	}
 	base := lo.CoalesceOrEmpty(s.env.Getenv("WHISK_TEMPLATES_URL"), templates.RemoteBase)

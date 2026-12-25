@@ -41,7 +41,7 @@ func (c *Client) postForm(ctx context.Context, url string, fields map[string]str
 	if err != nil {
 		return err
 	}
-	req.ContentLength = int64(len(head)) + size + int64(len(tail))
+	req.ContentLength = formLength(head, size, tail)
 	req.Header.Set("Content-Type", formType)
 	req.Header.Set("User-Agent", c.UserAgent)
 	hc := runhttp.Client(uploadWindow)

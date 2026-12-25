@@ -1,6 +1,7 @@
 package doctor
 
 import (
+	"errors"
 	"reflect"
 	"strings"
 	"testing"
@@ -117,5 +118,17 @@ func TestW032(t *testing.T) {
 				t.Errorf("%s: finding %+v", c.name, f)
 			}
 		}
+	}
+}
+
+func TestReadKeyOwners(t *testing.T) {
+	if got := readKeyOwners(Repo{HasManifest: true}); got == nil {
+		t.Error("a manifest that reads has owners, even none")
+	}
+	if got := readKeyOwners(Repo{HasManifest: true, ManifestErr: errors.New("bad")}); got != nil {
+		t.Errorf("a manifest that does not read: %v", got)
+	}
+	if got := readKeyOwners(Repo{}); got != nil {
+		t.Errorf("no manifest: %v", got)
 	}
 }

@@ -294,33 +294,6 @@ type mcpCalls struct {
 	cancelled map[string]bool
 }
 
-func (c *mcpCalls) start(id string, cancel context.CancelFunc) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.cancel[id] = cancel
-}
-
-func (c *mcpCalls) stop(id string) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if cancel, ok := c.cancel[id]; ok {
-		cancel()
-		if c.cancelled == nil {
-			c.cancelled = map[string]bool{}
-		}
-		c.cancelled[id] = true
-	}
-}
-
-func (c *mcpCalls) end(id string) bool {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	delete(c.cancel, id)
-	was := c.cancelled[id]
-	delete(c.cancelled, id)
-	return was
-}
-
 type lineTap struct {
 	mu       sync.Mutex
 	n        int
@@ -335,23 +308,15 @@ type tapWriter struct {
 
 func (t *lineTap) writer(buf *bytes.Buffer) io.Writer { return &tapWriter{tap: t, buf: buf} }
 
-func (w *tapWriter) Write(p []byte) (int, error) {
-	w.tap.mu.Lock()
-	defer w.tap.mu.Unlock()
-	w.buf.Write(p)
-	w.pending = append(w.pending, p...)
-	for {
-		i := bytes.IndexByte(w.pending, '\n')
-		if i < 0 {
-			return len(p), nil
-		}
-		line := strings.TrimSpace(string(w.pending[:i]))
-		w.pending = w.pending[i+1:]
-		if line != "" {
-			w.tap.n++
-			w.tap.progress(w.tap.n, clip(line, 500))
-		}
-	}
+var mcpNoWait = map[string]bool{"deploy": true, "rollback": true, "envs_start": true, "apps_restart": true}
+
+type tappedLines struct {
+	lines []string
+	rest  []byte
 }
 
-var mcpNoWait = map[string]bool{"deploy": true, "rollback": true, "envs_start": true, "apps_restart": true}
+func completeLines(pending []byte) tappedLines {
+	end := bytes.LastIndexByte(pending, '\n') + 1
+	lines := lo.Map(strings.Split(string(pending[:end]), "\n"), func(l string, _ int) string { return strings.TrimSpace(l) })
+	return tappedLines{lines: lo.Compact(lines), rest: pending[end:]}
+}

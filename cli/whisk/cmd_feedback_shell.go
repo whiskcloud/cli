@@ -128,21 +128,20 @@ func sendFeedback(s *session, f feedbackFlags, args []string) error {
 }
 
 func (s *session) shownFeedback(id string) (apitypes.OwnFeedback, error) {
-	client := s.clientOrAnonymous()
-	f, err := api.Call(s.ctx, client, endpoints.ShowFeedback, id)
-	retry := retryAnonymously(client.Token != "", err)
-	if retry {
-		return api.Call(s.ctx, s.anonymousClient(), endpoints.ShowFeedback, id)
-	}
-	return f, err
+	return orAnonymously(s, func(c *api.Client) (apitypes.OwnFeedback, error) {
+		return api.Call(s.ctx, c, endpoints.ShowFeedback, id)
+	})
 }
 
 func (s *session) deliverFeedback(in api.FeedbackInput) (api.FeedbackReceipt, error) {
+	return orAnonymously(s, func(c *api.Client) (api.FeedbackReceipt, error) { return c.SendFeedback(s.ctx, in) })
+}
+
+func orAnonymously[T any](s *session, send func(*api.Client) (T, error)) (T, error) {
 	client := s.clientOrAnonymous()
-	receipt, err := client.SendFeedback(s.ctx, in)
-	retry := retryAnonymously(client.Token != "", err)
-	if retry {
-		return s.anonymousClient().SendFeedback(s.ctx, in)
+	got, err := send(client)
+	if retryAnonymously(client.Token, err) {
+		return send(s.anonymousClient())
 	}
-	return receipt, err
+	return got, err
 }

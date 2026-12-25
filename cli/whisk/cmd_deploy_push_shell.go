@@ -107,12 +107,8 @@ func (s *session) push(token string, plan pushPlan, gitURL string) (gitcmd.Sideb
 }
 
 func (s *session) retryPush(run pushRun, attempt int, env, args []string) (pushRun, error) {
-	ok := run.res.OK()
-	if ok {
-		return run, nil
-	}
-	wait, again := retryWait(run.res, s.now().Sub(run.started), attempt)
-	if !again {
+	wait, ok := retryWait(run.res, s.now().Sub(run.started), attempt)
+	if !ok {
 		return run, nil
 	}
 	s.printer.Progress("git push could not reach the platform (%s); trying again in %s.", lastLine(gitcmd.LastLines(run.res.Stderr, 1)), wait)
@@ -140,15 +136,19 @@ func (s *session) throughSchannel(res gitcmd.Result, needed bool, env, args []st
 		return res, false, nil
 	}
 	s.printer.Progress("git's OpenSSL does not trust %s; retrying with the Windows certificate store.", gitHost(gitURL))
-	again, err := s.gitRun(env, slices.Concat(gitcmd.SchannelArgs, args)...)
+	again, err := s.pushThroughSchannel(env, args)
+	return again, err == nil, err
+}
+
+func (s *session) pushThroughSchannel(env, args []string) (gitcmd.Result, error) {
+	res, err := s.gitRun(env, slices.Concat(gitcmd.SchannelArgs, args)...)
 	if err != nil {
-		return again, false, err
+		return res, err
 	}
-	worked := again.OK()
-	for range lo.Compact([]bool{worked}) {
+	if res.OK() {
 		s.printer.Progress("Pushed through the Windows certificate store. Run git config http.sslBackend schannel in this repository to make git do that itself.")
 	}
-	return again, true, nil
+	return res, nil
 }
 
 func (s *session) deployPush(client *api.Client, cred config.Credential, plan pushPlan, sha, gitURL string, repo repoState, opts deployOptions, org, app string) (pushedDeploy, error) {

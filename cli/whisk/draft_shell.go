@@ -20,7 +20,7 @@ import (
 func (s *session) draftsFirst(opts deployOptions) bool {
 	_, bound, loadErr := config.LoadBinding(s.env.Dir)
 	cred, found, credErr := s.credential()
-	return deployDrafts(opts, s.orgFlag, s.appFlag, bound, found && cred.Token != "", errors.Join(loadErr, credErr))
+	return deployDrafts(opts, s.orgFlag, s.appFlag, bound, found, cred, errors.Join(loadErr, credErr))
 }
 
 func (s *session) askDraft(tool string, args map[string]any) (draftState, error) {

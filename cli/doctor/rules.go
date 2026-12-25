@@ -215,6 +215,8 @@ func bindingTracked(r Repo) bool {
 	return false
 }
 
+func bindsRemote(r Repo) bool { return bindingTracked(r) && r.WhiskRemote != "" }
+
 func w006(r Repo, c Context) outcome {
 	switch {
 	case !bindingTracked(r):

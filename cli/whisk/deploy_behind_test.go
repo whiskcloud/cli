@@ -2,6 +2,7 @@ package whisk
 
 import (
 	"context"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -292,5 +293,16 @@ func TestCaughtUp(t *testing.T) {
 	}
 	if got := caughtUpNote("main", behind{Behind: 3}, "0123456789"); got != "main on Whisk had 3 new commit(s) from someone else; this copy had none of its own and now matches it, at 0123456." {
 		t.Errorf("%q", got)
+	}
+}
+
+func TestCatchUpRefusal(t *testing.T) {
+	b := behind{Branch: "main", Src: "main", Behind: 2, Ahead: 1}
+	if err := catchUpRefusal(b, catchUpFacts{Current: "main", Src: "main", Ahead: 1, Unshared: 1, UnsharedOK: true}); err != nil {
+		t.Errorf("commits nobody else has: %v", err)
+	}
+	var e *output.Error
+	if err := catchUpRefusal(b, catchUpFacts{Current: "main", Src: "main", Ahead: 1}); !errors.As(err, &e) || e.Code != "PUSH_BEHIND" || e.Details["reason"] != "shared" {
+		t.Errorf("commits someone may have: %v", err)
 	}
 }

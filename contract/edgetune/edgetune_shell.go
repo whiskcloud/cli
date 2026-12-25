@@ -18,6 +18,12 @@ func current() map[string]int64 {
 	return *p
 }
 
+func Apply(values map[string]int64) (refused []string) {
+	kept, knobs := accepted(values), &stored
+	knobs.Store(&kept)
+	return refusals(values)
+}
+
 func Values() map[string]int64 { return maps.Collect(maps.All(current())) }
 
 func (k Knob) Get() int64 { return k.in(current()) }

@@ -7,7 +7,7 @@ import (
 	"net/http"
 	"net/url"
 	"reflect"
-	"slices"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -111,63 +111,30 @@ type Table struct {
 	specs []Spec
 }
 
-func (t *Table) Add(specs ...Spec) struct{} {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	t.specs = append(t.specs, specs...)
-	return struct{}{}
-}
-
-func (t *Table) Sorted() []Spec {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	out := slices.Clone(t.specs)
-	slices.SortFunc(out, func(a, b Spec) int { return strings.Compare(a.Pattern(), b.Pattern()) })
-	return out
-}
-
 var public = &Table{}
 
-func Public() []Spec { return public.Sorted() }
-
-func All[In, T any](ctx context.Context, do Doer, r Route[In, apitypes.Page[T]], in In, values ...string) ([]T, error) {
-	all := []T{}
-	q := reflect.ValueOf(&in).Elem()
-	cursor, limit := queryField(q, "cursor"), queryField(q, "limit")
-	if !cursor.IsValid() {
-		page, err := Send(ctx, do, r, in, values...)
-		switch {
-		case err != nil:
-			return nil, err
-		case page.NextCursor != "":
-			return nil, fmt.Errorf("endpoints: %s answered a next page and takes no cursor to ask for it", r.Pattern())
-		}
-		return append(all, page.Items...), nil
+func sentBody(nothing, queried bool, in any) any {
+	if nothing || queried {
+		return nil
 	}
-	if limit.IsValid() && limit.CanInt() && limit.Int() == 0 {
-		limit.SetInt(100)
-	}
-	for {
-		page, err := Send(ctx, do, r, in, values...)
-		if err != nil {
-			return nil, err
-		}
-		all = append(all, page.Items...)
-		if page.NextCursor == "" {
-			return all, nil
-		}
-		cursor.SetString(page.NextCursor)
-	}
+	return in
 }
 
-func queryField(v reflect.Value, name string) reflect.Value {
-	if v.Kind() != reflect.Struct {
-		return reflect.Value{}
+func onlyPage[T any](pattern string, page apitypes.Page[T], err error) ([]T, error) {
+	switch {
+	case err != nil:
+		return nil, err
+	case page.NextCursor != "":
+		return nil, fmt.Errorf("endpoints: %s answered a next page and takes no cursor to ask for it", pattern)
 	}
-	for i := range v.NumField() {
-		if v.Type().Field(i).Tag.Get("query") == name {
-			return v.Field(i)
-		}
+	return append([]T{}, page.Items...), nil
+}
+
+func splitPattern(pattern string) (string, string) {
+	method, path, ok := strings.Cut(pattern, " ")
+	broken := malformed(method, path, ok)
+	if broken {
+		panic("endpoints: a route's pattern is \"METHOD /v1/path\", got " + strconv.Quote(pattern))
 	}
-	return reflect.Value{}
+	return method, path
 }

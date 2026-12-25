@@ -1,7 +1,7 @@
 package doctor
 
 import (
-	"bytes"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -58,96 +58,68 @@ func mappingValue(m *yaml.Node, key string) *yaml.Node {
 	return nil
 }
 
-func mappingSet(m *yaml.Node, key string, value *yaml.Node) {
-	for i := 0; i+1 < len(m.Content); i += 2 {
-		if m.Content[i].Value == key {
-			m.Content[i+1] = value
-			return
-		}
-	}
-	m.Content = append(m.Content, &yaml.Node{Kind: yaml.ScalarNode, Value: key}, value)
-}
-
 func strNode(v string) *yaml.Node { return &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: v} }
 
-func parseDoc(src []byte) (*yaml.Node, *yaml.Node, error) {
-	var doc yaml.Node
-	if err := yaml.Unmarshal(src, &doc); err != nil {
-		return nil, nil, err
-	}
-	if len(doc.Content) == 0 || doc.Content[0].Kind != yaml.MappingNode {
-		doc = yaml.Node{Kind: yaml.DocumentNode, Content: []*yaml.Node{{Kind: yaml.MappingNode}}}
-	}
-	return &doc, doc.Content[0], nil
+func withContent(n *yaml.Node, content []*yaml.Node) *yaml.Node {
+	return &yaml.Node{Kind: n.Kind, Style: n.Style, Tag: n.Tag, Value: n.Value, Anchor: n.Anchor, Alias: n.Alias, Content: content,
+		HeadComment: n.HeadComment, LineComment: n.LineComment, FootComment: n.FootComment, Line: n.Line, Column: n.Column}
 }
 
-func marshalDoc(doc *yaml.Node) ([]byte, error) {
-	var buf bytes.Buffer
-	enc := yaml.NewEncoder(&buf)
-	enc.SetIndent(2)
-	if err := enc.Encode(doc); err != nil {
-		return nil, err
+func withKey(m *yaml.Node, key string, value *yaml.Node) *yaml.Node {
+	i := over.First(0, len(m.Content)/2, func(i int) bool { return m.Content[2*i].Value == key })
+	if i == len(m.Content)/2 {
+		return withContent(m, slices.Concat(m.Content, []*yaml.Node{{Kind: yaml.ScalarNode, Value: key}, value}))
 	}
-	_ = enc.Close()
-	return buf.Bytes(), nil
+	return withContent(m, slices.Concat(m.Content[:2*i+1], []*yaml.Node{value}, m.Content[2*i+2:]))
 }
 
-func manifestAddSecret(src []byte, name string) ([]byte, error) {
-	doc, root, err := parseDoc(src)
-	if err != nil {
-		return nil, err
-	}
-	list := mappingValue(root, "secrets")
-	if list == nil || list.Kind != yaml.SequenceNode {
-		list = &yaml.Node{Kind: yaml.SequenceNode, Style: yaml.FlowStyle}
-		mappingSet(root, "secrets", list)
-	}
-	for _, n := range list.Content {
-		if n.Value == name {
-			return src, nil
-		}
-	}
-	list.Content = append(list.Content, strNode(name))
-	return marshalDoc(doc)
+func isMapping(doc yaml.Node) bool {
+	return len(doc.Content) > 0 && doc.Content[0].Kind == yaml.MappingNode
 }
 
-func manifestRemovePublic(src []byte, entries []string) ([]byte, error) {
-	doc, root, err := parseDoc(src)
-	if err != nil {
-		return nil, err
+func rootMapping(doc yaml.Node) *yaml.Node {
+	if !isMapping(doc) {
+		return &yaml.Node{Kind: yaml.MappingNode}
 	}
+	return doc.Content[0]
+}
+
+func rooted(doc yaml.Node, root *yaml.Node) *yaml.Node {
+	if !isMapping(doc) {
+		return &yaml.Node{Kind: yaml.DocumentNode, Content: []*yaml.Node{root}}
+	}
+	return withContent(&doc, slices.Concat([]*yaml.Node{root}, doc.Content[1:]))
+}
+
+func ofKind(n *yaml.Node, kind yaml.Kind, otherwise *yaml.Node) *yaml.Node {
+	if n == nil || n.Kind != kind {
+		return otherwise
+	}
+	return n
+}
+
+func secretAdded(root *yaml.Node, name string) (*yaml.Node, bool) {
+	list := ofKind(mappingValue(root, "secrets"), yaml.SequenceNode, &yaml.Node{Kind: yaml.SequenceNode, Style: yaml.FlowStyle})
+	if slices.ContainsFunc(list.Content, func(n *yaml.Node) bool { return n.Value == name }) {
+		return root, false
+	}
+	return withKey(root, "secrets", withContent(list, slices.Concat(list.Content, []*yaml.Node{strNode(name)}))), true
+}
+
+func publicRemoved(root *yaml.Node, entries []string) (*yaml.Node, bool) {
 	routes := mappingValue(root, "routes")
 	if routes == nil {
-		return src, nil
+		return root, false
 	}
-	list := mappingValue(routes, "public")
-	if list == nil || list.Kind != yaml.SequenceNode {
-		return src, nil
+	list := ofKind(mappingValue(routes, "public"), yaml.SequenceNode, nil)
+	if list == nil {
+		return root, false
 	}
-	drop := map[string]bool{}
-	for _, e := range entries {
-		drop[e] = true
-	}
-	kept := list.Content[:0]
-	for _, n := range list.Content {
-		if !drop[n.Value] {
-			kept = append(kept, n)
-		}
-	}
-	list.Content = kept
-	return marshalDoc(doc)
+	kept := over.Keep(list.Content, func(n *yaml.Node) bool { return !slices.Contains(entries, n.Value) })
+	return withKey(root, "routes", withKey(routes, "public", withContent(list, kept))), true
 }
 
-func manifestSetHealthPath(src []byte, path string) ([]byte, error) {
-	doc, root, err := parseDoc(src)
-	if err != nil {
-		return nil, err
-	}
-	health := mappingValue(root, "health")
-	if health == nil || health.Kind != yaml.MappingNode {
-		health = &yaml.Node{Kind: yaml.MappingNode}
-		mappingSet(root, "health", health)
-	}
-	mappingSet(health, "path", strNode(path))
-	return marshalDoc(doc)
+func healthPathSet(root *yaml.Node, path string) *yaml.Node {
+	health := ofKind(mappingValue(root, "health"), yaml.MappingNode, &yaml.Node{Kind: yaml.MappingNode})
+	return withKey(root, "health", withKey(health, "path", strNode(path)))
 }

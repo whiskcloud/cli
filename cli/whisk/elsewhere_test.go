@@ -27,3 +27,13 @@ func TestAnUnknownCommandNamesWhereThatWordIs(t *testing.T) {
 		t.Fatalf("got %v, hint %q", err, elsewhereOf(err))
 	}
 }
+
+func TestAnsweredOrgs(t *testing.T) {
+	got, err := answeredOrgs([]*orgAsk{{org: "acme", got: orgPackages{Org: "acme"}}, {org: "globex", err: errors.New("globex: late")}})
+	if len(got) != 1 || got[0].Org != "acme" || err == nil || err.Error() != "globex: late" {
+		t.Errorf("one business did not answer: %+v %v", got, err)
+	}
+	if got, err := answeredOrgs(nil); got == nil || len(got) != 0 || err != nil {
+		t.Errorf("no business to ask: %+v %v", got, err)
+	}
+}

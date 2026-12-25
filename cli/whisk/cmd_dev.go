@@ -7,15 +7,10 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/whisk-run/cli/internal/output"
+	"github.com/whisk-run/contract/manifest"
 )
 
-type devRun struct {
-	down, status bool
-}
-
-func (r devRun) engine(wanted, kind string) bool {
-	return wanted == kind && !r.down && !r.status
-}
+type devRun struct{ Down, Status, Commerce, Content bool }
 
 func devNoCommandNote(args []string, as string) string {
 	if len(args) != 0 {
@@ -65,4 +60,9 @@ with the compose plugin.
 type devIdentity = struct {
 	As, Name, Audience string
 	Groups, Roles      []string
+}
+
+func devRunOf(down, status bool, m manifest.Manifest) devRun {
+	serves := !down && !status
+	return devRun{Down: down, Status: status, Commerce: serves && m.Commerce == "medusa", Content: serves && m.Content == "payload"}
 }

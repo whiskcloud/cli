@@ -24,3 +24,17 @@ func TestApply(t *testing.T) {
 		t.Error("a value left out did not go back to its default")
 	}
 }
+
+func TestAllowed(t *testing.T) {
+	for _, c := range []struct {
+		key  string
+		v    int64
+		want bool
+	}{
+		{"edge.trap_strikes", 1, true}, {"edge.trap_strikes", 20, true}, {"edge.trap_strikes", 0, false}, {"edge.trap_strikes", 21, false}, {"edge.nothing", 1, false},
+	} {
+		if got := allowed(c.key, c.v); got != c.want {
+			t.Errorf("allowed(%q, %d) = %v", c.key, c.v, got)
+		}
+	}
+}

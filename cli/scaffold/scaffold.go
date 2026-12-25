@@ -7,12 +7,9 @@ import (
 	"os"
 	"regexp"
 	"slices"
-	"strconv"
 	"strings"
 
 	"github.com/samber/lo"
-
-	"gopkg.in/yaml.v3"
 
 	"github.com/whisk-run/cli/internal/hostfiles"
 	"github.com/whisk-run/cli/internal/stack"
@@ -45,14 +42,6 @@ func CheckSlug(s string) error {
 		return fmt.Errorf("%q is not a valid app slug: 3 to 40 characters of a-z, 0-9 and single hyphens, starting and ending with a letter or digit", s)
 	}
 	return nil
-}
-
-func ManifestName(slug string) string {
-	var v any
-	if err := yaml.Unmarshal([]byte(slug), &v); err == nil && v == slug {
-		return slug
-	}
-	return strconv.Quote(slug)
 }
 
 func origin(h hostfiles.Found) []string {

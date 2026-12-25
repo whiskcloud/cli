@@ -4,7 +4,6 @@ package whisk
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"io"
 
@@ -89,11 +88,6 @@ func (s *session) reportMove(mv appMoving, noWait bool) error {
 		}
 	})
 	return nil
-}
-
-func refusedAgentCall(err error) bool {
-	var ae *api.Error
-	return errors.As(err, &ae) && refusedAsAgent(ae)
 }
 
 func (s *session) moveTarget(client *api.Client, org, appID, to string, undo bool) (string, error) {

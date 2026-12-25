@@ -273,8 +273,7 @@ func (s *session) client() (*api.Client, config.Credential, error) {
 const renewTimeout = 5 * time.Second
 
 func (s *session) renewIfDue(c *api.Client, cred *config.Credential) {
-	due := config.RenewDue(*cred, s.now())
-	if !due {
+	if !config.RenewDue(*cred, s.now()) {
 		return
 	}
 	ctx, cancel := context.WithTimeout(s.ctx, renewTimeout)
@@ -283,11 +282,7 @@ func (s *session) renewIfDue(c *api.Client, cred *config.Credential) {
 	if err != nil {
 		return
 	}
-	extended := out.ExpiresAt.After(cred.ExpiresAt)
-	if !extended {
-		return
-	}
-	if kept, _ := config.Renew(s.store, s.profile, cred.Token, out.ExpiresAt); kept {
+	if ok, _ := config.Renew(s.store, s.profile, cred.Token, out.ExpiresAt); ok {
 		cred.ExpiresAt = out.ExpiresAt
 	}
 }

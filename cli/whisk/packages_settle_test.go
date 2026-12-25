@@ -90,11 +90,14 @@ func TestReadyCommandWords(t *testing.T) {
 		if got, ok := ecosystemNamed(c.word); got != c.want || ok != c.ok {
 			t.Fatalf("%s: got %q %v", c.word, got, ok)
 		}
-		if _, unknown := unknownEcosystem(c.word); unknown == c.ok {
+		if unknown := unknownEcosystem(c.word); (unknown == nil) != c.ok {
 			t.Fatalf("%s: unknown %v", c.word, unknown)
 		}
 	}
-	if _, none := readyRefusal(supply.Crate, "fresh", nil, 7); !none {
+	if none := readyRefusal(supply.Crate, "fresh", nil, 7); none == nil || none.Error() == "" {
 		t.Fatal("a package with nothing old enough must be refused")
+	}
+	if none := readyRefusal(supply.Crate, "settled", []readyVersion{{}}, 7); none != nil {
+		t.Fatalf("a package with a release old enough: %v", none)
 	}
 }

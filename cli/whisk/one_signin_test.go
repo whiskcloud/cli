@@ -103,23 +103,20 @@ func TestReplacedBy(t *testing.T) {
 
 func TestProfileAfterLogin(t *testing.T) {
 	for _, c := range []struct {
-		name         string
-		loaded       bool
-		cfgProfile   string
-		current      string
-		lookupOK     bool
-		stillHeld    bool
-		check, moves bool
+		name       string
+		cfgProfile string
+		current    string
+		lookupOK   bool
+		stillHeld  bool
+		moves      bool
 	}{
-		{"the computer's profile is the one just signed in", true, "jane", "jane", false, false, false, false},
-		{"another profile that is still signed in", true, "default", "jane", true, true, true, false},
-		{"the default was replaced", true, "default", "jane", true, false, true, true},
-		{"the store could not be asked", true, "default", "jane", false, false, true, false},
-		{"the config could not be read", false, "", "jane", true, false, false, false},
+		{"the computer's profile is the one just signed in", "jane", "jane", true, false, false},
+		{"another profile that is still signed in", "default", "jane", true, true, false},
+		{"the default was replaced", "default", "jane", true, false, true},
+		{"the store could not be asked", "default", "jane", false, false, false},
 	} {
-		check := heldCheckNeeded(c.loaded, c.cfgProfile, c.current)
-		if check != c.check || (check && profileMoves(c.lookupOK, c.stillHeld) != c.moves) {
-			t.Errorf("%s: check %v moves %v", c.name, check, profileMoves(c.lookupOK, c.stillHeld))
+		if got := profileMoves(c.cfgProfile, c.current, c.lookupOK, c.stillHeld); got != c.moves {
+			t.Errorf("%s: moves %v", c.name, got)
 		}
 	}
 	cfg := config.Config{API: "https://api.whisk.run", Profile: "default", Telemetry: true, Dashboard: "d"}

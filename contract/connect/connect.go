@@ -1,14 +1,12 @@
 package connect
 
 import (
-	"bytes"
 	"cmp"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"maps"
 	"net/http"
 	"net/textproto"
@@ -690,29 +688,6 @@ func (e Env) withToken(token string) Env {
 	return Env{Secrets: e.Secrets, Token: token, Now: e.Now, Nonce: e.Nonce, UUID: e.UUID}
 }
 
-func DecodeBody(body []byte) (any, error) {
-	dec := json.NewDecoder(bytes.NewReader(body))
-	dec.UseNumber()
-	var doc any
-	if err := dec.Decode(&doc); err != nil {
-		return nil, ErrBodyNotJSON
-	}
-	if _, err := dec.Token(); err != io.EOF {
-		return nil, ErrBodyNotJSON
-	}
-	return doc, nil
-}
-
-func EncodeBody(doc any) ([]byte, error) {
-	var out bytes.Buffer
-	enc := json.NewEncoder(&out)
-	enc.SetEscapeHTML(false)
-	if err := enc.Encode(doc); err != nil {
-		return nil, ErrBodyNotJSON
-	}
-	return bytes.TrimSuffix(out.Bytes(), []byte("\n")), nil
-}
-
 type Placed struct {
 	Headers http.Header
 	Query   url.Values
@@ -958,4 +933,12 @@ func EnvName(name string) string { return "WHISK_CONNECTION_" + strings.ToUpper(
 
 func sortedKeys[V any](m map[string]V) []string {
 	return append([]string{}, slices.Sorted(maps.Keys(m))...)
+}
+
+func renderSecret(src string, env Env) (string, error) {
+	absent := src == ""
+	if absent {
+		return "", nil
+	}
+	return render(src, Context{}, env)
 }

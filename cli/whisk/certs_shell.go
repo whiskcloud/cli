@@ -15,20 +15,19 @@ import (
 
 func extraRoots(goos string, getenv func(string) string, system func() (*x509.CertPool, error),
 	readFile func(string) ([]byte, error), readDir func(string) ([]os.DirEntry, error)) *x509.CertPool {
-	use, files, dirs := extraRootSources(goos, getenv("SSL_CERT_FILE"), getenv("SSL_CERT_DIR"))
-	if !use {
+	sources := extraRootSources(goos, getenv("SSL_CERT_FILE"), getenv("SSL_CERT_DIR"))
+	if !sources.Use {
 		return nil
 	}
 	pool, err := system()
-	usable := poolUsable(pool, err)
-	if !usable {
+	if !poolUsable(pool, err) {
 		return nil
 	}
-	listed := lo.FlatMap(dirs, func(dir string, _ int) []string {
+	listed := lo.FlatMap(sources.Dirs, func(dir string, _ int) []string {
 		entries, _ := readDir(dir)
 		return certFilesIn(dir, entries)
 	})
-	for _, path := range slices.Concat(files, listed) {
+	for _, path := range slices.Concat(sources.Files, listed) {
 		if pem, err := readFile(path); err == nil {
 			pool.AppendCertsFromPEM(pem)
 		}

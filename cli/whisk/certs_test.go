@@ -30,9 +30,9 @@ func TestExtraRootSources(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			use, files, dirs := extraRootSources(c.goos, c.file, c.dirs)
-			if use != c.use || !slices.Equal(files, c.files) || !slices.Equal(dirs, c.dirList) {
-				t.Errorf("extraRootSources = %v, %v, %v", use, files, dirs)
+			got := extraRootSources(c.goos, c.file, c.dirs)
+			if got.Use != c.use || !slices.Equal(got.Files, c.files) || !slices.Equal(got.Dirs, c.dirList) {
+				t.Errorf("extraRootSources = %+v", got)
 			}
 		})
 	}

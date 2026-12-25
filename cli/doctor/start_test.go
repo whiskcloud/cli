@@ -421,3 +421,20 @@ func TestW104Unbundled(t *testing.T) {
 		t.Errorf("the message names the app from whisk.yaml: %+v", o.findings)
 	}
 }
+
+func TestStartVisit(t *testing.T) {
+	c := startCommand{File: "package.json", Line: 3, Text: "node server.js"}
+	first := startWalk{}.visit(c, 0)
+	if first.ends || len(first.walk.found) != 1 {
+		t.Errorf("a command not seen yet: %+v", first)
+	}
+	if again := first.walk.visit(c, 0); !again.ends || len(again.walk.found) != 1 {
+		t.Errorf("a command seen before: %+v", again)
+	}
+	if deep := (startWalk{}).visit(c, 2); deep.ends {
+		t.Error("two scripts deep is still followed")
+	}
+	if deepest := (startWalk{}).visit(c, 3); !deepest.ends || len(deepest.walk.found) != 1 {
+		t.Errorf("three scripts deep is the last: %+v", deepest)
+	}
+}

@@ -43,15 +43,14 @@ func deployOptionsOf(flags *pflag.FlagSet) deployOptions {
 }
 
 func (s *session) checkBoundRemote(org, app, gitURL string) error {
-	flagsGiven := s.orgFlag != "" || s.appFlag != ""
-	if flagsGiven {
+	if appNamed(s.orgFlag, s.appFlag) {
 		return nil
 	}
 	cur, err := s.gitRun(nil, "remote", "get-url", "whisk")
 	if err != nil {
 		return err
 	}
-	if verdict := bindingVerdict(flagsGiven, cur.Out(), gitcmd.Redact(cur.Out()), cur.OK(), gitURL, org+"/"+app); verdict != nil {
+	if verdict := bindingVerdict(cur.Out(), gitcmd.Redact(cur.Out()), cur.OK(), gitURL, org+"/"+app); verdict != nil {
 		return verdict
 	}
 	return nil

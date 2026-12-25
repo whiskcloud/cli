@@ -61,3 +61,17 @@ func TestRestoreFailed(t *testing.T) {
 }
 
 func ptr[T any](v T) *T { return &v }
+
+func TestRestoreFollowed(t *testing.T) {
+	for _, c := range []struct {
+		wait   bool
+		status string
+		want   bool
+	}{
+		{true, "queued", true}, {true, "done", false}, {true, "failed", false}, {false, "queued", false}, {false, "done", false},
+	} {
+		if got := restoreFollowed(c.wait, c.status); got != c.want {
+			t.Errorf("restoreFollowed(%v, %q) = %v", c.wait, c.status, got)
+		}
+	}
+}

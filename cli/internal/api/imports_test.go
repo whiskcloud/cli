@@ -103,3 +103,9 @@ func TestFormPartsHeader(t *testing.T) {
 		t.Errorf("file part header:\n%s", head)
 	}
 }
+
+func TestFormLength(t *testing.T) {
+	if got := formLength([]byte("head"), 100, []byte("end")); got != 107 {
+		t.Errorf("formLength = %d", got)
+	}
+}

@@ -23,9 +23,11 @@ func (s *session) currentDeploy(client *api.Client, org, app string, id string, 
 	if !wanted {
 		return nil, nil
 	}
-	d, err := api.Call(s.ctx, client, endpoints.GetDeploy, org, app, id)
-	lookup := idLookupOf(err)
-	switch lookup {
+	return shownDeploy(api.Call(s.ctx, client, endpoints.GetDeploy, org, app, id))
+}
+
+func shownDeploy(d api.Deploy, err error) (*api.Deploy, error) {
+	switch idLookupOf(err) {
 	case idFound:
 		return &d, nil
 	case idUnlisted:
@@ -91,7 +93,7 @@ func (s *session) appURL(org, app string, wanted bool) (string, error) {
 }
 
 func (s *session) open(args []string, noBrowser bool) error {
-	target, page, refused := openTarget(args)
+	plan, refused := openTarget(args)
 	if refused != nil {
 		return refused
 	}
@@ -99,15 +101,15 @@ func (s *session) open(args []string, noBrowser bool) error {
 	if err != nil {
 		return err
 	}
-	appURL, err := s.appURL(org, app, target == "app")
+	appURL, err := s.appURL(org, app, plan.App)
 	if err != nil {
 		return err
 	}
-	url := openURL(target, appURL, appPage(s.dashboard(), org, app, page))
+	url := openURL(plan, appURL, appPage(s.dashboard(), org, app, plan.Page))
 	if !noBrowser && s.env.IsTerminal {
 		openBrowser(url)
 	}
-	s.printer.Result(map[string]any{"org": org, "app": app, "target": target, "url": url}, func(w io.Writer) {
+	s.printer.Result(map[string]any{"org": org, "app": app, "target": plan.Target, "url": url}, func(w io.Writer) {
 		fmt.Fprintln(w, url)
 	})
 	return nil

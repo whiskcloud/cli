@@ -19,12 +19,12 @@ func (p Printer) Result(v map[string]any, human func(w io.Writer)) {
 }
 
 func (p Printer) Line(v any, text string) {
-	if p.JSON {
+	form := lineFormOf(p.JSON, text)
+	if form.json {
 		writeJSON(p.Out, v)
 		return
 	}
-	wordless := text == ""
-	if wordless {
+	if form.silent {
 		return
 	}
 	fmt.Fprintln(p.Out, text)

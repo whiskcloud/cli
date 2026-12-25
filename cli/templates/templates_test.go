@@ -131,3 +131,15 @@ func must(t *testing.T, err error) {
 		t.Fatal(err)
 	}
 }
+
+func TestRenamed(t *testing.T) {
+	for _, c := range []struct{ src, want string }{
+		{"name: old\nplan: team\n", "name: crm\nplan: team\n"},
+		{"plan: team\nname: old\nother:\n  name: kept", "plan: team\nname: crm\nother:\n  name: kept"},
+		{"plan: team\n", "plan: team\n"},
+	} {
+		if got := renamed(c.src, "crm"); got != c.want {
+			t.Errorf("renamed(%q) = %q", c.src, got)
+		}
+	}
+}

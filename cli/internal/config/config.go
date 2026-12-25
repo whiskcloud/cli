@@ -132,13 +132,6 @@ func NewMemoryStore(profile string, c Credential) *MemoryStore {
 	return &MemoryStore{m: map[string]Credential{profile: c}}
 }
 
-func (s *MemoryStore) Delete(profile string) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	delete(s.m, profile)
-	return nil
-}
-
 type fileStore struct{ path string }
 
 type credentialsFile struct {

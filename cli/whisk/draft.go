@@ -12,6 +12,7 @@ import (
 	"github.com/samber/lo"
 
 	"github.com/whisk-run/cli/internal/api"
+	"github.com/whisk-run/cli/internal/config"
 	"github.com/whisk-run/cli/internal/output"
 	"github.com/whisk-run/contract/status"
 )
@@ -67,8 +68,9 @@ type draftFile struct {
 	Encoding string `json:"encoding,omitempty"`
 }
 
-func deployDrafts(opts deployOptions, orgFlag, appFlag string, bound, signedIn bool, failed error) bool {
-	return failed == nil && !bound && !signedIn && orgFlag == "" && appFlag == "" && opts.Env == "" && opts.Branch == ""
+func deployDrafts(opts deployOptions, orgFlag, appFlag string, bound, found bool, cred config.Credential, failed error) bool {
+	signedIn := found && cred.Token != ""
+	return failed == nil && !bound && !signedIn && !appNamed(orgFlag, appFlag) && opts.Env == "" && opts.Branch == ""
 }
 
 func draftCall(tool string, args map[string]any) map[string]any {

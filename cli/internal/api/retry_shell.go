@@ -32,6 +32,14 @@ func streamed[T any](ctx context.Context, c *Client, path string, read func(io.R
 	return got, streamError(err, ctx.Err(), context.Cause(connCtx))
 }
 
+func (i *idleReader) Read(p []byte) (int, error) {
+	n, err := i.r.Read(p)
+	if n > 0 {
+		i.timer.Reset(i.idle)
+	}
+	return n, err
+}
+
 func readStream[T any](ctx context.Context, c *Client, path string, timer *time.Timer, idle time.Duration, read func(io.Reader) (T, error)) (T, error) {
 	var none T
 	resp, err := c.open(ctx, path, "text/event-stream")
@@ -105,4 +113,46 @@ func logBatch(data []string) ([]LogLine, bool) {
 	}
 	err := json.Unmarshal([]byte(strings.Join(data, "\n")), &batch)
 	return batch, err == nil
+}
+
+type followed struct {
+	hand func([]LogLine) error
+	cur  tailCursor
+	got  bool
+	err  error
+}
+
+func (f *followed) take(batch []LogLine) error {
+	fresh, next := f.cur.advance(batch)
+	f.got, f.cur = true, next
+	if len(fresh) == 0 {
+		return nil
+	}
+	f.err = f.hand(fresh)
+	return f.err
+}
+
+func (f *followed) read(r io.Reader) error { return readLineEvents(r, f.take) }
+
+func (c *Client) followLines(ctx context.Context, path func(since string) string, since string, fn func([]LogLine) error) error {
+	cur := tailCursor{}
+	failures := 0
+	for {
+		f := &followed{hand: fn, cur: cur}
+		err := c.stream(ctx, path(cur.since(since)), f.read)
+		if ctx.Err() != nil {
+			return nil
+		}
+		if f.err != nil {
+			return f.err
+		}
+		next, wait, ok := streamStep(failures, f.got, err, c.jitter())
+		if !ok {
+			return cutOff(err)
+		}
+		cur, failures = f.cur, next
+		if c.pause(ctx, wait) != nil {
+			return nil
+		}
+	}
 }

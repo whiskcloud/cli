@@ -3,6 +3,7 @@ package doctor
 import (
 	"bytes"
 	"cmp"
+	"io/fs"
 	"path"
 	"slices"
 	"strconv"
@@ -217,4 +218,13 @@ func (r Repo) AllCode() []File {
 
 func lineAt(content []byte, offset int) int {
 	return bytes.Count(content[:min(offset, len(content))], []byte{'\n'}) + 1
+}
+
+type foundFile struct {
+	regular bool
+	over    bool
+}
+
+func fileFound(mode fs.FileMode, size, most int64) foundFile {
+	return foundFile{regular: mode.IsRegular(), over: size > most}
 }

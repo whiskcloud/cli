@@ -13,7 +13,6 @@ import (
 
 	"github.com/whisk-run/contract/apitypes"
 	"github.com/whisk-run/contract/endpoints"
-	werrors "github.com/whisk-run/contract/errors"
 )
 
 type Environment = apitypes.Environment
@@ -158,16 +157,6 @@ func Drifted(d Drift) bool { return len(d.Unexpected) > 0 || len(d.NeverRan) > 0
 type Function = apitypes.WorkflowFunction
 
 type Run = apitypes.Run
-
-func Platform(e *werrors.Detail) bool {
-	if e == nil {
-		return false
-	}
-	if f, ok := e.Details["fault"].(string); ok {
-		return f == "platform"
-	}
-	return strings.HasPrefix(e.Code, "PLATFORM_")
-}
 
 type Approval = apitypes.Approval
 

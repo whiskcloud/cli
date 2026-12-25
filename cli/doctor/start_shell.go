@@ -31,16 +31,11 @@ func walkStart(r Repo) []startCommand {
 }
 
 func walkFrom(r Repo, w startWalk, c startCommand, depth int) startWalk {
-	seen := w.has(c)
-	if seen {
-		return w
+	visit := w.visit(c, depth)
+	if visit.ends {
+		return visit.walk
 	}
-	next := w.with(c)
-	deepest := depth >= 3
-	if deepest {
-		return next
-	}
-	return over.Fold(followed(r, c), next, func(w startWalk, n startCommand) startWalk { return walkFrom(r, w, n, depth+1) })
+	return over.Fold(followed(r, c), visit.walk, func(w startWalk, n startCommand) startWalk { return walkFrom(r, w, n, depth+1) })
 }
 
 func finalStartInstructions(file string, ins []instruction) []startCommand {
@@ -91,4 +86,10 @@ func execCommands(file string, line int, args []string, env map[string]string) [
 		return lineCommands(file, line, script, env)
 	}
 	return execLine(file, line, args, env)
+}
+
+func lineCommands(file string, line int, text string, env map[string]string) []startCommand {
+	return lo.Map(shellCommands(text, env), func(c shellCommand, _ int) startCommand {
+		return startCommand{File: file, Line: line, Text: c.Text, env: env}
+	})
 }

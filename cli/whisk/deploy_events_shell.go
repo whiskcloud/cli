@@ -9,8 +9,8 @@ func printEvent(s *session, ev api.DeployEvent) {
 		s.printer.Line(ev, "")
 		return
 	}
-	line, shown := phaseLine(ev.Phase, ev.Phase.At.Local())
-	if !shown {
+	line, ok := phaseLine(ev.Phase, ev.Phase.At.Local())
+	if !ok {
 		return
 	}
 	s.printer.Progress("%s", line)

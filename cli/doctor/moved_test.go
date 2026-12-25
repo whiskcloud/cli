@@ -1,9 +1,11 @@
 package doctor
 
 import (
+	"io/fs"
 	"reflect"
 	"testing"
 
+	"github.com/whisk-run/contract/custom"
 	"github.com/whisk-run/contract/manifest"
 )
 
@@ -47,5 +49,31 @@ func TestMovedRule(t *testing.T) {
 				t.Errorf("findings\n%+v\nwant\n%+v", got, tc.want)
 			}
 		})
+	}
+}
+
+func TestFileFound(t *testing.T) {
+	for _, c := range []struct {
+		mode fs.FileMode
+		size int64
+		want foundFile
+	}{
+		{0o644, 10, foundFile{regular: true}},
+		{0o644, 11, foundFile{regular: true, over: true}},
+		{fs.ModeSymlink | 0o777, 4, foundFile{}},
+	} {
+		if got := fileFound(c.mode, c.size, 10); got != c.want {
+			t.Errorf("fileFound(%s, %d) = %+v", c.mode, c.size, got)
+		}
+	}
+}
+
+func TestReadNotes(t *testing.T) {
+	notes, problems := readNotes([]noteRead{{path: "moved/a.yaml", note: custom.Moved{ID: "a"}}, unnamedNote("moved/B.yaml")})
+	if len(notes) != 1 || notes[0].ID != "a" {
+		t.Errorf("notes %+v", notes)
+	}
+	if len(problems) != 1 || len(problems["moved/B.yaml"]) != 1 {
+		t.Errorf("problems %+v", problems)
 	}
 }

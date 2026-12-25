@@ -40,18 +40,18 @@ func ReadFork(ctx context.Context, dir string) (*Fork, error) {
 }
 
 func forkFrom(ctx context.Context, dir, tip string) (*Fork, error) {
-	_, committed, err := gitAnswer(ctx, dir, "rev-parse", "--verify", "--quiet", "HEAD^{commit}")
+	_, ok, err := gitAnswer(ctx, dir, "rev-parse", "--verify", "--quiet", "HEAD^{commit}")
 	if err != nil {
 		return &Fork{}, err
 	}
-	if !committed {
+	if !ok {
 		return &Fork{}, nil
 	}
-	_, joined, err := gitAnswer(ctx, dir, "merge-base", "HEAD", tip)
+	_, ok, err = gitAnswer(ctx, dir, "merge-base", "HEAD", tip)
 	if err != nil {
 		return &Fork{}, err
 	}
-	if !joined {
+	if !ok {
 		return &Fork{}, nil
 	}
 	held, _, err := gitAnswer(ctx, dir, "log", "--committer="+custom.LineCommitter, "--format=%H%x00%cn%x00%s", "HEAD", "--")
@@ -132,12 +132,11 @@ func recordFile(path string) ([]byte, bool, error) {
 	if err != nil {
 		return nil, false, err
 	}
-	regular := info.Mode().IsRegular()
-	if !regular {
+	found := fileFound(info.Mode(), info.Size(), custom.RecordMax)
+	if !found.regular {
 		return nil, false, nil
 	}
-	oversized := info.Size() > custom.RecordMax
-	if oversized {
+	if found.over {
 		return make([]byte, custom.RecordMax+1), true, nil
 	}
 	src, err := os.ReadFile(path)

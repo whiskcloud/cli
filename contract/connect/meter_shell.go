@@ -71,11 +71,15 @@ func (m *Meter) Write(p []byte) (int, error) {
 		m.feedLines(taken)
 		return n, nil
 	}
+	m.pipe(taken)
+	return n, nil
+}
+
+func (m *Meter) pipe(taken []byte) {
 	_, _ = m.pw.Write(taken)
-	if full := meteredOut(m.read); full {
+	if meteredOut(m.read) {
 		_ = m.pw.Close()
 	}
-	return n, nil
 }
 
 func (m *Meter) Close() map[int]float64 {
@@ -104,23 +108,26 @@ func (m *Meter) finish() {
 func (m *Meter) feedLines(p []byte) {
 	pieces := bytes.Split(p, []byte("\n"))
 	last := len(pieces) - 1
-	for i, chunk := range pieces {
-		m.feed(chunk, i < last)
+	for _, chunk := range pieces[:last] {
+		m.feed(chunk)
+		m.endLine()
 	}
+	m.feed(pieces[last])
 }
 
-func (m *Meter) feed(chunk []byte, ends bool) {
-	m.overlong = m.overlong || m.line.Len()+len(chunk) > MaxEventLine
+func (m *Meter) feed(chunk []byte) {
+	m.overlong = lineOverlong(m.overlong, m.line.Len(), len(chunk))
 	if m.overlong {
 		m.line = bytes.Buffer{}
-	} else {
-		m.line.Write(chunk)
+		return
 	}
-	if ends {
-		m.event(m.line.Bytes())
-		m.line.Reset()
-		m.overlong = false
-	}
+	m.line.Write(chunk)
+}
+
+func (m *Meter) endLine() {
+	m.event(m.line.Bytes())
+	m.line.Reset()
+	m.overlong = false
 }
 
 func (m *Meter) event(line []byte) {

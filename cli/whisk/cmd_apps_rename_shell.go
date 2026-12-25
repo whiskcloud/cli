@@ -65,8 +65,8 @@ func (s *session) rebind(renamed bool, org, oldSlug, id, slug string) (bool, boo
 	if err != nil {
 		return false, false, err
 	}
-	next, rebind := rebindPlan(b, ok, org, oldSlug, id, slug)
-	if !rebind {
+	next, ok := rebindPlan(b, ok, org, oldSlug, id, slug)
+	if !ok {
 		return false, false, nil
 	}
 	if err := config.SaveBinding(s.env.Dir, next); err != nil {
@@ -83,8 +83,8 @@ func (s *session) rebind(renamed bool, org, oldSlug, id, slug string) (bool, boo
 	if err != nil {
 		return true, false, err
 	}
-	out, changed := renameManifest(src, oldSlug, slug)
-	if !changed {
+	out, ok := renameManifest(src, oldSlug, slug)
+	if !ok {
 		return true, false, nil
 	}
 	return true, true, safefile.Write(s.env.Dir, manifestPath, out, 0o644)

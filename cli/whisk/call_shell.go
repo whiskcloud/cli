@@ -6,8 +6,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
-	"crypto/tls"
-	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -108,18 +106,18 @@ func (s *session) callCredential() (string, ed25519.PrivateKey, error) {
 	if err != nil {
 		return "", nil, err
 	}
-	token, parse, err := callCredentialPlan(s.profile, cred, ok, s.env.Getenv("WHISK_TOKEN") != "")
+	plan, err := callCredentialPlan(s.profile, cred, ok, s.env.Getenv("WHISK_TOKEN") != "")
 	if err != nil {
 		return "", nil, err
 	}
-	if !parse {
-		return token, nil, nil
+	if !plan.Signed {
+		return plan.Token, nil, nil
 	}
 	key, err := tokensig.ParsePrivate(cred.PrivateKey)
 	if err != nil {
 		return "", nil, keyUnreadable(s.profile, err)
 	}
-	return token, key, nil
+	return plan.Token, key, nil
 }
 
 func (s *session) appAddress(client *api.Client, org, app, env string) (string, string, error) {
@@ -159,12 +157,11 @@ func (s *session) callOnce(res *callAddressResolver, hc *http.Client, method, pa
 		return nil, "", callAnswer{}, err
 	}
 	a, gone, err := s.sendCall(hc, method, u, header, body, token, key, timeout)
-	retry := needsRefresh(cached, a, gone, err)
-	if !retry {
+	if !needsRefresh(cached, a, gone, err) {
 		return u, envName, a, err
 	}
-	fresh, freshEnv, changed := res.refresh(base)
-	if !changed {
+	fresh, freshEnv, ok := res.refresh(base)
+	if !ok {
 		return u, envName, a, err
 	}
 	return s.callAt(callRequest{hc: hc, method: method, path: path, header: header, body: body, token: token, key: key, timeout: timeout}, fresh, freshEnv)
@@ -216,23 +213,6 @@ func signatureOf(key ed25519.PrivateKey, req *http.Request, body []byte, token s
 func timedOut(err error) bool {
 	var ne net.Error
 	return errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &ne) && ne.Timeout())
-}
-
-func unreached(err error) bool {
-	return neverConnected(err) || serverUnverified(err)
-}
-
-func neverConnected(err error) bool {
-	var dns *net.DNSError
-	var op *net.OpError
-	return errors.As(err, &dns) || (errors.As(err, &op) && op.Op == "dial")
-}
-
-func serverUnverified(err error) bool {
-	var host x509.HostnameError
-	var unknown x509.UnknownAuthorityError
-	var verify *tls.CertificateVerificationError
-	return errors.As(err, &host) || errors.As(err, &unknown) || errors.As(err, &verify)
 }
 
 func callHTTPClient(timeout time.Duration) *http.Client {
@@ -349,9 +329,7 @@ func (s *session) sendBatch(b preparedBatch, parallel int) []map[string]any {
 
 func (s *session) batchOutcome(b preparedBatch, results []map[string]any, took time.Duration) error {
 	failed, summary := batchSummary(b.items, results)
-	if !s.printer.Quiet {
-		fmt.Fprint(s.env.Stderr, batchStatusLine(len(b.items), b.org, b.app, took, len(failed)))
-	}
+	s.printer.Progress("%s", batchStatusLine(len(b.items), b.org, b.app, took, len(failed)))
 	if summary != nil {
 		return summary
 	}

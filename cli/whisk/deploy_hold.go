@@ -15,6 +15,10 @@ func unsettled(d api.Deploy) bool {
 	return (d.Data != nil && d.Data.EndedAt == nil) || (d.Hold != nil && d.Hold.EndedAt == nil)
 }
 
+func settlesOn(d api.Deploy, done bool, now, deadline time.Time) bool {
+	return !done && unsettled(d) && now.Before(deadline)
+}
+
 func followedFacts(loc *time.Location, d api.Deploy) (map[string]any, []string) {
 	facts := lo.Assign(entry("data", d.Data != nil, d.Data), entry("hold", d.Hold != nil, d.Hold))
 	return facts, slices.Concat(dataLines(loc, d.Data), holdLines(loc, d.Hold))

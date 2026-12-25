@@ -32,15 +32,22 @@ func (d *describer) describe(t reflect.Type) int {
 	return at
 }
 
+var spelledTypes = map[reflect.Type]shape{
+	reflect.TypeFor[None]():            {none: true},
+	reflect.TypeFor[time.Time]():       {instant: true},
+	reflect.TypeFor[json.RawMessage](): {raw: true},
+}
+
 func (d *describer) facts(t reflect.Type) shape {
+	known := spelledTypes[t]
 	return shape{
 		kind:     t.Kind(),
 		name:     t.Name(),
 		pkg:      t.PkgPath(),
 		text:     t.String(),
-		none:     t == reflect.TypeFor[None](),
-		instant:  t == reflect.TypeFor[time.Time](),
-		raw:      t == reflect.TypeFor[json.RawMessage](),
+		none:     known.none,
+		instant:  known.instant,
+		raw:      known.raw,
 		marshals: marshalsItself(t),
 		elem:     d.element(t),
 		members:  d.members(t),

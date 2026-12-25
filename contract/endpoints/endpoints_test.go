@@ -3,7 +3,9 @@ package endpoints
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -150,4 +152,48 @@ func TestExecAndAll(t *testing.T) {
 	if _, err := All(ctx, do, once, None{}); err == nil {
 		t.Errorf("a list with no cursor that answers a next page is an error, not a short list")
 	}
+}
+
+func TestSentBody(t *testing.T) {
+	for _, c := range []struct {
+		nothing, queried bool
+		want             any
+	}{{false, false, "in"}, {true, false, nil}, {false, true, nil}} {
+		if got := sentBody(c.nothing, c.queried, "in"); got != c.want {
+			t.Errorf("sentBody(%v, %v) = %v", c.nothing, c.queried, got)
+		}
+	}
+}
+
+func TestOnlyPage(t *testing.T) {
+	late := errors.New("late")
+	for _, c := range []struct {
+		name  string
+		page  apitypes.Page[string]
+		err   error
+		items []string
+		fails bool
+	}{
+		{"one page", apitypes.Page[string]{Items: []string{"a"}}, nil, []string{"a"}, false},
+		{"an empty page", apitypes.Page[string]{}, nil, []string{}, false},
+		{"a next page nobody can ask for", apitypes.Page[string]{Items: []string{"a"}, NextCursor: "c"}, nil, nil, true},
+		{"no answer", apitypes.Page[string]{Items: []string{"a"}}, late, nil, true},
+	} {
+		items, err := onlyPage("GET /v1/once", c.page, c.err)
+		if (err != nil) != c.fails || !slices.Equal(items, c.items) || (items == nil) != (c.items == nil) {
+			t.Errorf("%s: %v %v", c.name, items, err)
+		}
+	}
+}
+
+func TestSplitPattern(t *testing.T) {
+	if method, path := splitPattern("GET /v1/things"); method != "GET" || path != "/v1/things" {
+		t.Errorf("split %q %q", method, path)
+	}
+	defer func() {
+		if recover() == nil {
+			t.Error("a pattern with no path must panic")
+		}
+	}()
+	splitPattern("GET")
 }

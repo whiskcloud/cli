@@ -40,24 +40,24 @@ func moveWords(m custom.SQLMove) string {
 	return "removes " + m.Name
 }
 
-func movedNotes(r Repo) ([]custom.Moved, map[string][]custom.Problem) {
-	var notes []custom.Moved
-	problems := map[string][]custom.Problem{}
-	for _, f := range r.Files {
-		if !custom.InMoved(f.Path) {
-			continue
-		}
-		id, ok := custom.MovedID(f.Path)
-		if !ok {
-			problems[f.Path] = []custom.Problem{{Message: "is not a note: " + custom.MovedDir + "/ holds one file for each note, named in lower-case letters, digits and dashes and ending .yaml"}}
-			continue
-		}
-		n, ps := custom.ParseMoved(id, recordContent(f))
-		if len(ps) > 0 {
-			problems[f.Path] = ps
-			continue
-		}
-		notes = append(notes, n)
-	}
-	return notes, problems
+type noteRead struct {
+	path     string
+	note     custom.Moved
+	problems []custom.Problem
+}
+
+func movedFiles(files []File) []File {
+	return over.Keep(files, func(f File) bool { return custom.InMoved(f.Path) })
+}
+
+func unnamedNote(path string) noteRead {
+	return noteRead{path: path, problems: []custom.Problem{{Message: "is not a note: " + custom.MovedDir + "/ holds one file for each note, named in lower-case letters, digits and dashes and ending .yaml"}}}
+}
+
+func (n noteRead) failed() bool { return len(n.problems) > 0 }
+
+func readNotes(read []noteRead) ([]custom.Moved, map[string][]custom.Problem) {
+	wrong, right := lo.FilterReject(read, func(n noteRead, _ int) bool { return n.failed() })
+	return lo.Map(right, func(n noteRead, _ int) custom.Moved { return n.note }),
+		lo.SliceToMap(wrong, func(n noteRead) (string, []custom.Problem) { return n.path, n.problems })
 }

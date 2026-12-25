@@ -3,7 +3,6 @@ package main
 import (
 	"fmt"
 	"maps"
-	"os"
 	"slices"
 	"strings"
 
@@ -52,9 +51,4 @@ func entriesOf(set map[string]source.File) []entry {
 		f := set[p]
 		return entry{p, fmt.Sprintf("\t\t%q: {Mode: %#o, Content: %q},\n", p, uint32(f.Mode), f.Content)}
 	})
-}
-
-func fail(err error) {
-	fmt.Fprintln(os.Stderr, err)
-	os.Exit(1)
 }

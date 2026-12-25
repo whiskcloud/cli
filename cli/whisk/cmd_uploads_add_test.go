@@ -1,7 +1,9 @@
 package whisk
 
 import (
+	"bytes"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -459,5 +461,17 @@ func TestFolderFilesReadsVisibleFiles(t *testing.T) {
 	}
 	if _, err := folderFiles(filepath.Join(dir, "missing")); err == nil {
 		t.Error("a missing folder was read")
+	}
+}
+
+func TestUploadLog(t *testing.T) {
+	stderr := &bytes.Buffer{}
+	for _, c := range []struct {
+		quiet, json bool
+		want        io.Writer
+	}{{false, false, stderr}, {true, false, io.Discard}, {false, true, io.Discard}} {
+		if got := (&session{quiet: c.quiet, json: c.json, env: Env{Stderr: stderr}}).uploadLog(); got != c.want {
+			t.Errorf("quiet %v, json %v: %v", c.quiet, c.json, got)
+		}
 	}
 }

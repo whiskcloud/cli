@@ -3,6 +3,7 @@ package whisk
 import (
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -459,4 +460,14 @@ type addingAll struct {
 
 func (a addingAll) ended(files int) bool {
 	return a.failed || a.at == files
+}
+
+func (s *session) uploadLog() io.Writer {
+	if s.quiet {
+		return io.Discard
+	}
+	if s.json {
+		return io.Discard
+	}
+	return s.env.Stderr
 }

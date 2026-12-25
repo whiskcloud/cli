@@ -139,9 +139,8 @@ func TestBindClonePlan(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			save, hide := bindClonePlan(c.bound, c.fork)
-			if save != c.wantSave || hide != c.wantHide {
-				t.Errorf("bindClonePlan = %v, %v", save, hide)
+			if got := bindClonePlan(c.bound, c.fork); got != (clonePlan{Save: c.wantSave, Exclude: c.wantHide}) {
+				t.Errorf("bindClonePlan = %+v", got)
 			}
 		})
 	}
@@ -330,5 +329,23 @@ func TestCredentialHelper(t *testing.T) {
 	}
 	if plain := credentialRefusal(errors.New("boom")); plain != "whisk: AUTH_REQUIRED: boom\nwhisk: fix: Run whisk login, then run the git command again.\n" {
 		t.Errorf("plain refusal %q", plain)
+	}
+}
+
+func TestCredentialLine(t *testing.T) {
+	for _, c := range []struct {
+		read bool
+		text string
+		line string
+		more bool
+	}{
+		{true, "host=git.whisk.run\r", "host=git.whisk.run", true},
+		{true, "\r", "", false},
+		{true, "", "", false},
+		{false, "left over", "left over", false},
+	} {
+		if line, more := credentialLine(c.read, c.text); line != c.line || more != c.more {
+			t.Errorf("credentialLine(%v, %q) = %q %v", c.read, c.text, line, more)
+		}
 	}
 }

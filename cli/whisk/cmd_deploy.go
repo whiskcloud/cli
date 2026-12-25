@@ -209,8 +209,8 @@ func previewNote(environment string) string {
 	return fmt.Sprintf("This is a preview of branch %s; production is unchanged. To put it live, merge %s into main and run whisk deploy from main.", branch, branch)
 }
 
-func bindingVerdict(flagsGiven bool, remoteURL, shownRemote string, remoteOK bool, gitURL, ref string) *output.Error {
-	if flagsGiven || !remoteOK || !gitcmd.RemoteDisagrees(remoteURL, gitURL) {
+func bindingVerdict(remoteURL, shownRemote string, remoteOK bool, gitURL, ref string) *output.Error {
+	if !remoteOK || !gitcmd.RemoteDisagrees(remoteURL, gitURL) {
 		return nil
 	}
 	return output.New("INVALID_REQUEST",
@@ -517,6 +517,9 @@ func needsSchannel(res gitcmd.Result, goos string) bool {
 }
 
 func retryWait(res gitcmd.Result, took time.Duration, attempt int) (time.Duration, bool) {
+	if res.OK() {
+		return 0, false
+	}
 	outcome, _ := gitcmd.ParsePush(res.Stdout)
 	return pushRetry(res.Stderr, outcome, took, attempt)
 }
@@ -554,6 +557,8 @@ func noRepository(gitURL, org, app string) *output.Error {
 func noLocalBranch(branch string) *output.Error {
 	return output.New("INVALID_REQUEST", fmt.Sprintf("There is no local branch named %s.", branch), "Pass --branch with a branch that exists (git branch lists them).", map[string]any{"branch": branch})
 }
+
+func headPushed(src, branch string) bool { return src == "HEAD" || src == branch }
 
 func queuedDeploy(d api.Deploy, sha string, plan pushPlan, caughtUp map[string]any) (map[string]any, string) {
 	note := previewNote(plan.Environment)
@@ -719,3 +724,12 @@ func hookRefusal(kind locateKind, d *werrors.Detail) error {
 	}
 	return hookError(d)
 }
+
+func branchSHA(branch string, res gitcmd.Result) (string, error) {
+	if !res.OK() {
+		return "", noLocalBranch(branch)
+	}
+	return res.Out(), nil
+}
+
+func appNamed(orgFlag, appFlag string) bool { return orgFlag != "" || appFlag != "" }

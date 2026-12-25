@@ -306,18 +306,14 @@ func (s *session) doctorUnlessForced(force bool, org, app string, client *api.Cl
 }
 
 func (s *session) pushSHA(src string, repo repoState) (string, error) {
-	if src == "HEAD" || src == repo.Branch {
+	if headPushed(src, repo.Branch) {
 		return repo.SHA, nil
 	}
 	res, err := s.gitRun(nil, "rev-parse", "--verify", "--quiet", "refs/heads/"+src)
 	if err != nil {
 		return "", err
 	}
-	found := res.OK()
-	if !found {
-		return "", noLocalBranch(src)
-	}
-	return res.Out(), nil
+	return branchSHA(src, res)
 }
 
 func (s *session) deployOfPush(client *api.Client, org, app string, plan pushPlan, p pushedDeploy) (api.Deploy, error) {

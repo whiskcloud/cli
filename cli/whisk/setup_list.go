@@ -67,6 +67,13 @@ func setupAnswerUsable(a callAnswer, err error) bool {
 	return err == nil && a.Status == http.StatusOK && !a.Truncated
 }
 
+func setupAnswered(path string, a callAnswer, err error) (map[string]any, []string) {
+	if !setupAnswerUsable(a, err) {
+		return nil, nil
+	}
+	return setupView(path, a.Body)
+}
+
 func setupView(path string, body []byte) (map[string]any, []string) {
 	ready, left, ok := setupLeft(body)
 	if !ok {

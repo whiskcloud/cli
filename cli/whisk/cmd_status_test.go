@@ -83,21 +83,21 @@ func TestOpenTarget(t *testing.T) {
 		{[]string{"Deploys"}, "deploys", "/deploys", ""},
 		{[]string{"nope"}, "", "", "INVALID_REQUEST"},
 	} {
-		target, page, refused := openTarget(c.args)
+		plan, refused := openTarget(c.args)
 		code := ""
 		if refused != nil {
 			code = refused.Code
 		}
-		if target != c.target || page != c.page || code != c.code {
-			t.Errorf("openTarget(%v) = %q %q %v", c.args, target, page, refused)
+		if plan.Target != c.target || plan.Page != c.page || plan.App != (c.target == "app") || code != c.code {
+			t.Errorf("openTarget(%v) = %+v %v", c.args, plan, refused)
 		}
 	}
-	_, _, refused := openTarget([]string{"Nope"})
+	_, refused := openTarget([]string{"Nope"})
 	if refused.Message != `"Nope" is not something whisk open knows.` || !strings.Contains(refused.Fix, "analytics, app, dashboard, deploys") || output.ExitCode(refused) != 1 {
 		t.Errorf("%+v", refused)
 	}
-	if openURL("app", "https://crm--acme.whisk.page", "https://whisk.run/o/acme/apps/crm") != "https://crm--acme.whisk.page" ||
-		openURL("dashboard", "", "https://whisk.run/o/acme/apps/crm") != "https://whisk.run/o/acme/apps/crm" {
+	if openURL(openPlan{Target: "app", App: true}, "https://crm--acme.whisk.page", "https://whisk.run/o/acme/apps/crm") != "https://crm--acme.whisk.page" ||
+		openURL(openPlan{Target: "dashboard"}, "", "https://whisk.run/o/acme/apps/crm") != "https://whisk.run/o/acme/apps/crm" {
 		t.Error("openURL")
 	}
 }

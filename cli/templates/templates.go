@@ -4,11 +4,9 @@ package templates
 
 import (
 	"os"
-	"sort"
+	"slices"
 	"strings"
 	"sync"
-
-	"github.com/whisk-run/cli/scaffold"
 )
 
 type File struct {
@@ -25,32 +23,11 @@ type fileSet struct {
 
 var Names = map[string]string{"ts": "typescript", "typescript": "typescript", "py": "python", "python": "python", "go": "go", "next": "next", "nextjs": "next", "astro": "astro", "shop": "shop", "site": "site", "website": "site"}
 
-func add(name string, set map[string]File) { files.add(name, set) }
-
-func Files(name string) (map[string]File, bool) {
-	folder, ok := Names[name]
-	if !ok {
-		return nil, false
-	}
-	return files.get(folder)
-}
-
-func List() []string {
-	out := files.names()
-	for k := range Remote {
-		out = append(out, k)
-	}
-	sort.Strings(out)
-	return out
-}
-
-func RenameManifest(src, slug string) string {
+func renamed(src, name string) string {
 	lines := strings.Split(src, "\n")
-	for i, l := range lines {
-		if strings.HasPrefix(l, "name:") {
-			lines[i] = "name: " + scaffold.ManifestName(slug)
-			break
-		}
+	i := slices.IndexFunc(lines, func(l string) bool { return strings.HasPrefix(l, "name:") })
+	if i < 0 {
+		return src
 	}
-	return strings.Join(lines, "\n")
+	return strings.Join(slices.Concat(lines[:i], []string{"name: " + name}, lines[i+1:]), "\n")
 }

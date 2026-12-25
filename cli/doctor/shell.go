@@ -17,10 +17,6 @@ var printers = map[string]bool{"echo": true, "printf": true, ":": true, "true": 
 
 var shells = map[string]bool{"sh": true, "bash": true, "dash": true, "ash": true, "zsh": true}
 
-func shellCommands(text string, env map[string]string) []shellCommand {
-	return shellCommandsAt(text, env, 0, 0)
-}
-
 type callKind int
 
 const (
@@ -118,12 +114,4 @@ func unescapedAt(s string, i int) (string, int) {
 		return "", i + 2
 	}
 	return s[i+1 : i+2], i + 2
-}
-
-func printed(n syntax.Node) string {
-	var b strings.Builder
-	if syntax.NewPrinter().Print(&b, n) != nil {
-		return ""
-	}
-	return b.String()
 }

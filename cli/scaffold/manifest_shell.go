@@ -4,10 +4,12 @@ package scaffold
 
 import (
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/whisk-run/cli/internal/hostfiles"
 	"github.com/whisk-run/cli/internal/stack"
+	"gopkg.in/yaml.v3"
 )
 
 func Manifest(slug string, s stack.Stack, h hostfiles.Found) string {
@@ -25,4 +27,12 @@ func Manifest(slug string, s stack.Stack, h hostfiles.Found) string {
 		storeAndWorkers(h),
 		trailingExamples,
 	), "\n") + "\n"
+}
+
+func ManifestName(slug string) string {
+	var v any
+	if err := yaml.Unmarshal([]byte(slug), &v); err == nil && v == slug {
+		return slug
+	}
+	return strconv.Quote(slug)
 }

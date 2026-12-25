@@ -120,6 +120,11 @@ func credentialForUs(req map[string]string) bool {
 	return req["protocol"] == "" || req["protocol"] == "https"
 }
 
+func credentialLine(read bool, text string) (string, bool) {
+	line := strings.TrimRight(text, "\r")
+	return line, read && line != ""
+}
+
 func credentialAnswer(req map[string]string, token string) string {
 	if !credentialForUs(req) {
 		return ""
@@ -180,8 +185,8 @@ func credentialsRefused(err error, gitURL string) error {
 	return output.New("PLATFORM_UNAVAILABLE", err.Error()+".", "Check WHISK_API points at the Whisk platform you meant, then retry.", map[string]any{"git_url": gitURL})
 }
 
-func bindClonePlan(alreadyBound, fork bool) (bool, bool) {
-	return !alreadyBound, !alreadyBound && fork
+func bindClonePlan(alreadyBound, fork bool) clonePlan {
+	return clonePlan{Save: !alreadyBound, Exclude: !alreadyBound && fork}
 }
 
 func headSha(res gitcmd.Result, err error) string {
@@ -234,3 +239,5 @@ func credentialFields(lines []string) map[string]string {
 	})
 	return lo.SliceToMap(pairs, func(e lo.Entry[string, string]) (string, string) { return e.Key, e.Value })
 }
+
+type clonePlan struct{ Save, Exclude bool }

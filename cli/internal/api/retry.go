@@ -1,7 +1,6 @@
 package api
 
 import (
-	"context"
 	"errors"
 	"io"
 	"maps"
@@ -74,14 +73,6 @@ type idleReader struct {
 	idle  time.Duration
 }
 
-func (i *idleReader) Read(p []byte) (int, error) {
-	n, err := i.r.Read(p)
-	if n > 0 {
-		i.timer.Reset(i.idle)
-	}
-	return n, err
-}
-
 type tailCursor struct {
 	at   time.Time
 	seen map[string]bool
@@ -147,40 +138,9 @@ func retryAfterAsked(v string, date time.Time, dateErr error, now time.Time) (ti
 	return 0, false
 }
 
-func (c *Client) followLines(ctx context.Context, path func(since string) string, since string, fn func([]LogLine) error) error {
-	cur := tailCursor{}
-	failures := 0
-	for {
-		got := false
-		var fnErr error
-		err := c.stream(ctx, path(cur.since(since)), func(r io.Reader) error {
-			return readLineEvents(r, func(batch []LogLine) error {
-				got = true
-				fresh, next := cur.advance(batch)
-				cur = next
-				if len(fresh) == 0 {
-					return nil
-				}
-				fnErr = fn(fresh)
-				return fnErr
-			})
-		})
-		if ctx.Err() != nil {
-			return nil
-		}
-		if fnErr != nil {
-			return fnErr
-		}
-		next, wait, again := streamStep(failures, got, err, c.jitter())
-		if !again {
-			if err == nil {
-				return &Unavailable{Err: errStreamEnded}
-			}
-			return err
-		}
-		failures = next
-		if c.pause(ctx, wait) != nil {
-			return nil
-		}
+func cutOff(err error) error {
+	if err == nil {
+		return &Unavailable{Err: errStreamEnded}
 	}
+	return err
 }

@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/spf13/cobra"
+	"github.com/spf13/pflag"
 
 	"github.com/whisk-run/contract/apitypes"
 )
@@ -156,6 +157,34 @@ func TestReportsOff(t *testing.T) {
 	for _, c := range cases {
 		if got := reportsOff(func(k string) string { return c.env[k] }); got != c.want {
 			t.Errorf("%v: got %v, want %v", c.env, got, c.want)
+		}
+	}
+}
+
+func TestMissesSubcommand(t *testing.T) {
+	for _, c := range []struct {
+		runnable, groups bool
+		word             string
+		want             bool
+	}{{false, true, "lst", true}, {true, true, "lst", false}, {false, false, "lst", false}, {false, true, "", false}} {
+		if got := missesSubcommand(c.runnable, c.groups, c.word); got != c.want {
+			t.Errorf("missesSubcommand(%v, %v, %q) = %v", c.runnable, c.groups, c.word, got)
+		}
+	}
+}
+
+func TestMissFlagOf(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		f    *pflag.Flag
+		want missFlag
+	}{
+		{"no such flag", nil, missFlag{}},
+		{"a flag with a value", &pflag.Flag{Name: "org"}, missFlag{name: "org", known: true, takesValue: true}},
+		{"a switch", &pflag.Flag{Name: "json", NoOptDefVal: "true"}, missFlag{name: "json", known: true}},
+	} {
+		if got := missFlagOf(c.f); got != c.want {
+			t.Errorf("%s: %+v", c.name, got)
 		}
 	}
 }

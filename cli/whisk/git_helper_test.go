@@ -150,3 +150,57 @@ func TestCredentialAnswer(t *testing.T) {
 		t.Errorf("%v", req)
 	}
 }
+
+func TestGitFault(t *testing.T) {
+	down := errors.New("git is not installed")
+	for _, c := range []struct {
+		name string
+		res  gitcmd.Result
+		err  error
+		want string
+	}{
+		{"it worked", gitcmd.Result{}, nil, ""},
+		{"it did not run", gitcmd.Result{}, down, "git is not installed"},
+		{"it refused", gitcmd.Result{ExitCode: 128, Stderr: "fatal: no\n"}, nil, "git status failed (exit 128): fatal: no"},
+	} {
+		got := ""
+		if fault := gitFault("git status", c.res, c.err); fault != nil {
+			got = fault.Error()
+		}
+		if got != c.want {
+			t.Errorf("%s: %q", c.name, got)
+		}
+	}
+}
+
+func TestHelperSteps(t *testing.T) {
+	for _, c := range []struct {
+		failed    bool
+		at, steps int
+		want      bool
+	}{{false, 0, 2, true}, {false, 1, 2, true}, {false, 2, 2, false}, {true, 0, 2, false}} {
+		if got := helperGoesOn(c.failed, c.at, c.steps); got != c.want {
+			t.Errorf("helperGoesOn(%v, %d, %d) = %v", c.failed, c.at, c.steps, got)
+		}
+	}
+	for _, c := range []struct {
+		verified bool
+		gitURL   string
+		want     bool
+	}{{true, "https://git.whisk.run/a/b.git", true}, {true, "", false}, {false, "https://git.whisk.run/a/b.git", false}} {
+		if got := repoints(c.verified, c.gitURL); got != c.want {
+			t.Errorf("repoints(%v, %q) = %v", c.verified, c.gitURL, got)
+		}
+	}
+}
+
+func TestHelperOrigin(t *testing.T) {
+	for _, c := range []struct {
+		gitURL, origin string
+		ok             bool
+	}{{"https://git.whisk.run/a/b.git", "https://git.whisk.run", true}, {"http://localhost:8080/a/b.git", "http://localhost:8080", false}, {"", "", false}} {
+		if origin, ok := helperOrigin(c.gitURL); ok != c.ok || (ok && origin != c.origin) {
+			t.Errorf("helperOrigin(%q) = %q %v", c.gitURL, origin, ok)
+		}
+	}
+}

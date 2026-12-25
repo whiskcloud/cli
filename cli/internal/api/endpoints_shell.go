@@ -12,13 +12,6 @@ import (
 
 const MCP = "/mcp"
 
-func address(base, path string) string {
-	if path == MCP {
-		return base + path
-	}
-	return base + "/v1" + path
-}
-
 func Call[Out any](ctx context.Context, c *Client, r endpoints.Route[endpoints.None, Out], values ...string) (Out, error) {
 	return endpoints.Call(ctx, c.doer, r, values...)
 }

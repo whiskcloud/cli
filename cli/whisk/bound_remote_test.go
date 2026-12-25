@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/whisk-run/cli/internal/gitcmd"
+	"github.com/whisk-run/cli/internal/output"
 )
 
 func TestSplitLocal(t *testing.T) {
@@ -31,22 +32,20 @@ func TestBindingVerdict(t *testing.T) {
 	const gitURL = "https://git.whisk.run/01J/a1.git"
 	cases := []struct {
 		name      string
-		flags     bool
 		remote    string
 		remoteOK  bool
 		wantFix   string
 		wantShown string
 	}{
-		{"explicit --org and --app", true, "https://user:pw@git.whisk.run/02K/b7.git", true, "", ""},
-		{"no remote yet", false, "", false, "", ""},
-		{"remote read but empty", false, "", true, "", ""},
-		{"the bound app's remote", false, gitURL, true, "", ""},
-		{"the bound app's remote with a trailing slash", false, gitURL + "/", true, "", ""},
-		{"remote of another app with credentials", false, "https://user:pw@git.whisk.run/02K/b7.git", true, "whisk use acme/crm", "https://git.whisk.run/02K/b7.git"},
+		{"no remote yet", "", false, "", ""},
+		{"remote read but empty", "", true, "", ""},
+		{"the bound app's remote", gitURL, true, "", ""},
+		{"the bound app's remote with a trailing slash", gitURL + "/", true, "", ""},
+		{"remote of another app with credentials", "https://user:pw@git.whisk.run/02K/b7.git", true, "whisk use acme/crm", "https://git.whisk.run/02K/b7.git"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			e := bindingVerdict(c.flags, c.remote, gitcmd.Redact(c.remote), c.remoteOK, gitURL, "acme/crm")
+			e := bindingVerdict(c.remote, gitcmd.Redact(c.remote), c.remoteOK, gitURL, "acme/crm")
 			if c.wantFix == "" {
 				if e != nil {
 					t.Fatalf("refused: %+v", e)
@@ -60,5 +59,33 @@ func TestBindingVerdict(t *testing.T) {
 				t.Errorf("remote shown wrongly: %+v", e)
 			}
 		})
+	}
+}
+
+func TestAppNamed(t *testing.T) {
+	for _, c := range []struct {
+		org, app string
+		want     bool
+	}{{"", "", false}, {"acme", "", true}, {"", "crm", true}, {"acme", "crm", true}} {
+		if got := appNamed(c.org, c.app); got != c.want {
+			t.Errorf("appNamed(%q, %q) = %v", c.org, c.app, got)
+		}
+	}
+}
+
+func TestPushedCommit(t *testing.T) {
+	for _, c := range []struct {
+		src, branch string
+		want        bool
+	}{{"HEAD", "main", true}, {"main", "main", true}, {"draft", "main", false}} {
+		if got := headPushed(c.src, c.branch); got != c.want {
+			t.Errorf("headPushed(%q, %q) = %v", c.src, c.branch, got)
+		}
+	}
+	if sha, err := branchSHA("draft", gitcmd.Result{Stdout: "abc\n"}); sha != "abc" || err != nil {
+		t.Errorf("a branch that exists: %q %v", sha, err)
+	}
+	if sha, err := branchSHA("draft", gitcmd.Result{ExitCode: 1, Stdout: "abc"}); sha != "" || output.ExitCode(err) != 1 {
+		t.Errorf("a branch that does not exist: %q %v", sha, err)
 	}
 }

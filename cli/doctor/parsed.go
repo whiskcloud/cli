@@ -43,3 +43,11 @@ func chainable(set RedirectSet, out outcome, problems []redirects.Problem) Redir
 	}
 	return set
 }
+
+func readKeyOwners(r Repo) map[string][]string {
+	unread := !manifestValid(r)
+	if unread {
+		return nil
+	}
+	return connectionKeyOwners(r.Manifest)
+}

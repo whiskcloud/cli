@@ -25,14 +25,6 @@ type startCommand struct {
 	env  map[string]string
 }
 
-func lineCommands(file string, line int, text string, env map[string]string) []startCommand {
-	var out []startCommand
-	for _, c := range shellCommands(text, env) {
-		out = append(out, startCommand{File: file, Line: line, Text: c.Text, env: env})
-	}
-	return out
-}
-
 type startWalk struct {
 	found []startCommand
 	keys  []string
@@ -44,6 +36,18 @@ func (w startWalk) has(c startCommand) bool { return slices.Contains(w.keys, sta
 
 func (w startWalk) with(c startCommand) startWalk {
 	return startWalk{found: slices.Concat(w.found, []startCommand{c}), keys: slices.Concat(w.keys, []string{startKey(c)})}
+}
+
+func (w startWalk) visit(c startCommand, depth int) startVisit {
+	if w.has(c) {
+		return startVisit{walk: w, ends: true}
+	}
+	return startVisit{walk: w.with(c), ends: depth >= 3}
+}
+
+type startVisit struct {
+	walk startWalk
+	ends bool
 }
 
 type startForm int

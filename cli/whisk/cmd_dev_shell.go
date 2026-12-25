@@ -50,20 +50,20 @@ func (s *session) runDev(flags *pflag.FlagSet, args []string) error {
 	down, _ := flags.GetBool("down")
 	wipe, _ := flags.GetBool("wipe")
 	status, _ := flags.GetBool("status")
+	wanted := devRunOf(down, status, m)
 	log := s.env.Stderr
-	if down {
+	if wanted.Down {
 		return dev.Down(s.ctx, s.env.Dir, m, wipe, log)
 	}
 	if err := dev.CheckDocker(s.ctx); err != nil {
 		return dockerMissing(err)
 	}
 	o := s.devOptions(flags, m)
-	wanted := devRun{down: down, status: status}
-	commerce, err := s.engineSetting(wanted.engine(m.Commerce, "medusa"), "WHISK_COMMERCE_ENGINE=", s.devEngine)
+	commerce, err := s.engineSetting(wanted.Commerce, "WHISK_COMMERCE_ENGINE=", s.devEngine)
 	if err != nil {
 		return err
 	}
-	content, err := s.engineSetting(wanted.engine(m.Content, "payload"), "WHISK_CONTENT_ENGINE=", s.devContentEngine)
+	content, err := s.engineSetting(wanted.Content, "WHISK_CONTENT_ENGINE=", s.devContentEngine)
 	if err != nil {
 		return err
 	}
@@ -72,7 +72,7 @@ func (s *session) runDev(flags *pflag.FlagSet, args []string) error {
 	if err != nil {
 		return devStackFault(err)
 	}
-	if status {
+	if wanted.Status {
 		s.printer.Result(st.Status(), func(w io.Writer) { fmt.Fprintln(w, dev.JSON(st.Status())) })
 		return nil
 	}

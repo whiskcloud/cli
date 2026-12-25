@@ -111,22 +111,16 @@ func (s *session) installRelease(base, exe, served string, result map[string]any
 
 func (s *session) verifySums(base string, sums []byte) (bool, error) {
 	pinned := release.Pinned([]string{ReleasePublicKey, ReleasePublicKeyNext})
-	keyed := ReleasePublicKey != ""
-	if !keyed {
+	if ReleasePublicKey == "" {
 		s.printer.Progress("this build embeds no release key; verifying the checksum only")
 		return false, nil
 	}
 	sig, err := s.fetchText(base + "/SHA256SUMS.sig")
-	missing := isNotFound(err)
-	if missing {
-		return false, signatureRefusal(base, false, nil)
-	}
 	if err != nil {
-		return false, err
+		return false, signatureUnread(base, err)
 	}
 	ok, err := release.VerifyAny(pinned, sums, sig)
-	bad := signatureRefusal(base, true, secondSignature(err, sums))
-	if bad != nil {
+	if bad := signatureRefusal(base, secondSignature(err, sums)); bad != nil {
 		return false, bad
 	}
 	return ok, nil

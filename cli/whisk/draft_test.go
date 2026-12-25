@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -110,5 +111,33 @@ func TestDraftLost(t *testing.T) {
 	claimed := draftProblem{Code: "DRAFT_GONE", Details: map[string]any{"claimed": true}}.refusal()
 	if !draftLost(savedDraft{Key: "k"}, lost) || draftLost(savedDraft{Key: "k"}, claimed) || draftLost(savedDraft{}, lost) || draftLost(savedDraft{Key: "k"}, nil) {
 		t.Fatal("only a draft that was deleted starts again under a new key")
+	}
+}
+
+func TestDeployDrafts(t *testing.T) {
+	signedIn := config.Credential{Token: "whsk_agent_x"}
+	for _, c := range []struct {
+		name         string
+		opts         deployOptions
+		org, app     string
+		bound, found bool
+		cred         config.Credential
+		failed       error
+		want         bool
+	}{
+		{name: "nobody signed in and no app", want: true},
+		{name: "a stored sign-in with no token", found: true, want: true},
+		{name: "a token nothing holds", cred: signedIn, want: true},
+		{name: "signed in", found: true, cred: signedIn},
+		{name: "bound to an app", bound: true},
+		{name: "a business named", org: "acme"},
+		{name: "an app named", app: "crm"},
+		{name: "an environment named", opts: deployOptions{Env: "preview"}},
+		{name: "a branch named", opts: deployOptions{Branch: "main"}},
+		{name: "the store could not be read", failed: errors.New("locked")},
+	} {
+		if got := deployDrafts(c.opts, c.org, c.app, c.bound, c.found, c.cred, c.failed); got != c.want {
+			t.Errorf("%s: %v", c.name, got)
+		}
 	}
 }

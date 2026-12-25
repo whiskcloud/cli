@@ -13,6 +13,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/whisk-run/cli/internal/api"
 	"github.com/whisk-run/cli/internal/config"
 	"github.com/whisk-run/cli/internal/output"
 	"github.com/whisk-run/cli/internal/release"
@@ -161,19 +162,16 @@ func TestDigestMismatch(t *testing.T) {
 
 func TestSignatureRefusal(t *testing.T) {
 	cases := []struct {
-		name  string
-		found bool
-		err   error
-		code  string
-		text  string
+		name string
+		err  error
+		code string
+		text string
 	}{
-		{"verified", true, nil, "", ""},
-		{"no signature served", false, nil, "UPDATE_FAILED", "The platform serves no SHA256SUMS.sig, and this build requires a signed release."},
-		{"no signature, whatever else", false, errors.New("x"), "UPDATE_FAILED", "The platform serves no SHA256SUMS.sig, and this build requires a signed release."},
-		{"wrong key", true, errors.New("bad signature"), "UPDATE_FAILED", "The release is not signed by the keys this build trusts: bad signature"},
+		{"verified", nil, "", ""},
+		{"wrong key", errors.New("bad signature"), "UPDATE_FAILED", "The release is not signed by the keys this build trusts: bad signature"},
 	}
 	for _, c := range cases {
-		got := signatureRefusal("https://x/dl", c.found, c.err)
+		got := signatureRefusal("https://x/dl", c.err)
 		if (got == nil) != (c.code == "") || (got != nil && (got.Code != c.code || got.Message != c.text || got.Details["url"] != "https://x/dl/SHA256SUMS.sig")) {
 			t.Errorf("%s: got %+v", c.name, got)
 		}
@@ -271,4 +269,30 @@ func withoutReleaseKey(t *testing.T) {
 	old := ReleasePublicKey
 	ReleasePublicKey = ""
 	t.Cleanup(func() { ReleasePublicKey = old })
+}
+
+func TestSignatureUnread(t *testing.T) {
+	var e *output.Error
+	if err := signatureUnread("https://x/dl", &api.Error{Code: "NOT_FOUND"}); !errors.As(err, &e) || e.Code != "UPDATE_FAILED" ||
+		e.Message != "The platform serves no SHA256SUMS.sig, and this build requires a signed release." || e.Details["url"] != "https://x/dl/SHA256SUMS.sig" {
+		t.Errorf("no signature served: %v", err)
+	}
+	late := errors.New("late")
+	if err := signatureUnread("https://x/dl", late); !errors.Is(err, late) {
+		t.Errorf("a signature that could not be read: %v", err)
+	}
+}
+
+func TestReleaseBuild(t *testing.T) {
+	was := Version
+	t.Cleanup(func() { Version = was })
+	for _, c := range []struct {
+		version string
+		want    bool
+	}{{"dev", false}, {"1.8.0", true}} {
+		Version = c.version
+		if got := ReleaseBuild(); got != c.want {
+			t.Errorf("ReleaseBuild at %s = %v", c.version, got)
+		}
+	}
 }

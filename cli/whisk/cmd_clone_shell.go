@@ -9,7 +9,6 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
-	"strings"
 
 	"github.com/whisk-run/cli/internal/safefile"
 	"github.com/whisk-run/contract/over"
@@ -159,31 +158,32 @@ func (s *session) cloneTried(env, args []string, target, gitURL string) (gitcmd.
 
 func (s *session) bindClone(target, org, app string, fork bool) error {
 	_, bound, _ := config.LoadBinding(target)
-	save, exclude := bindClonePlan(bound, fork)
-	if !save {
+	plan := bindClonePlan(bound, fork)
+	if !plan.Save {
 		return nil
 	}
 	if err := config.SaveBinding(target, config.Binding{Org: org, App: app, API: s.cfg.API}); err != nil {
 		return err
 	}
-	if !exclude {
+	if !plan.Exclude {
 		return nil
 	}
 	return excludeBinding(target)
 }
 
 func gitCredentialCmd(s *session) *cobra.Command {
-	return gitCredentialCommand(func(_ *cobra.Command, args []string) error { return s.gitCredential(args[0] == "get") })
-}
-
-func (s *session) gitCredential(get bool) error {
-	if !get {
+	return gitCredentialCommand(func(_ *cobra.Command, args []string) error {
+		if args[0] == "get" {
+			return s.gitCredential()
+		}
 		_, _ = io.Copy(io.Discard, s.env.Stdin)
 		return nil
-	}
+	})
+}
+
+func (s *session) gitCredential() error {
 	req := parseCredentialRequest(s.env.Stdin)
-	ours := credentialForUs(req)
-	if !ours {
+	if !credentialForUs(req) {
 		return nil
 	}
 	secret, err := s.signedInSecret()
@@ -235,9 +235,9 @@ func (s *session) gitSecret(client *api.Client, cred config.Credential) (string,
 
 func parseCredentialRequest(r io.Reader) map[string]string {
 	return credentialFields(over.Unfold(bufio.NewScanner(r), func(sc *bufio.Scanner) (string, *bufio.Scanner, bool) {
-		more := sc.Scan()
-		line := strings.TrimRight(sc.Text(), "\r")
-		return line, sc, more && line != ""
+		read := sc.Scan()
+		line, ok := credentialLine(read, sc.Text())
+		return line, sc, ok
 	}))
 }
 

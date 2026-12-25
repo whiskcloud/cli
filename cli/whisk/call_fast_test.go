@@ -2,6 +2,8 @@ package whisk
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"net"
 	"slices"
@@ -167,7 +169,7 @@ func TestBatchSummary(t *testing.T) {
 			t.Errorf("summary %d, %+v", len(failed), err.Details)
 		}
 	})
-	if got := batchStatusLine(6, "acme", "crm", 1500*time.Millisecond, 2); got != "6 requests to acme/crm in 1.5s: 4 answered 2xx, 2 failed\n" {
+	if got := batchStatusLine(6, "acme", "crm", 1500*time.Millisecond, 2); got != "6 requests to acme/crm in 1.5s: 4 answered 2xx, 2 failed" {
 		t.Errorf("status line %q", got)
 	}
 }
@@ -198,5 +200,25 @@ func TestValidateBatchArgs(t *testing.T) {
 				t.Errorf("validateBatchArgs = %+v, want %q", e, c.wantCode)
 			}
 		})
+	}
+}
+
+func TestNeverConnected(t *testing.T) {
+	for _, c := range []struct {
+		name           string
+		err            error
+		never, reached bool
+	}{
+		{"no such host", &net.DNSError{}, true, false},
+		{"nothing listens", &net.OpError{Op: "dial", Err: errors.New("refused")}, true, false},
+		{"cut off while reading", &net.OpError{Op: "read", Err: errors.New("reset")}, false, true},
+		{"another server's certificate", x509.HostnameError{Certificate: &x509.Certificate{}}, false, false},
+		{"a certificate nobody vouches for", x509.UnknownAuthorityError{}, false, false},
+		{"a certificate that does not verify", &tls.CertificateVerificationError{Err: errors.New("expired")}, false, false},
+		{"anything else", errors.New("late"), false, true},
+	} {
+		if never, away := neverConnected(c.err), unreached(c.err); never != c.never || away == c.reached {
+			t.Errorf("%s: never connected %v, unreached %v", c.name, never, away)
+		}
 	}
 }

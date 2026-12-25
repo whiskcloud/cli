@@ -10,6 +10,8 @@ import (
 	"testing"
 	"time"
 	"unicode/utf8"
+
+	werrors "github.com/whisk-run/contract/errors"
 )
 
 type recorder struct {
@@ -139,6 +141,33 @@ func TestStreamStatus(t *testing.T) {
 		}
 		if resp != nil {
 			resp.Body.Close()
+		}
+	}
+}
+
+func TestAddress(t *testing.T) {
+	if got := address("https://api.whisk.run", MCP); got != "https://api.whisk.run"+MCP {
+		t.Errorf("the MCP endpoint: %s", got)
+	}
+	if got := address("https://api.whisk.run", "/orgs"); got != "https://api.whisk.run/v1/orgs" {
+		t.Errorf("any other: %s", got)
+	}
+}
+
+func TestPlatform(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		e    *werrors.Detail
+		want bool
+	}{
+		{"no error", nil, false},
+		{"said to be the platform's", &werrors.Detail{Code: "BUILD_FAILED", Details: map[string]any{"fault": "platform"}}, true},
+		{"said to be the app's", &werrors.Detail{Code: "PLATFORM_UNAVAILABLE", Details: map[string]any{"fault": "app"}}, false},
+		{"a platform code", &werrors.Detail{Code: "PLATFORM_UNAVAILABLE"}, true},
+		{"another code", &werrors.Detail{Code: "BUILD_FAILED"}, false},
+	} {
+		if got := Platform(c.e); got != c.want {
+			t.Errorf("%s: %v", c.name, got)
 		}
 	}
 }

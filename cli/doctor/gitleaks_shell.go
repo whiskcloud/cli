@@ -3,10 +3,14 @@
 package doctor
 
 import (
+	"fmt"
 	"slices"
+	"strings"
 	"sync"
 
 	"github.com/samber/lo"
+	"github.com/spf13/viper"
+	"github.com/zricethezav/gitleaks/v8/config"
 	"github.com/zricethezav/gitleaks/v8/detect"
 
 	"github.com/whisk-run/contract/over"
@@ -25,6 +29,28 @@ func newDetector(r Repo) (*detect.Detector, error) {
 		_ = d.AddGitleaksIgnore(r.Dir + "/.gitleaksignore")
 	}
 	return d, nil
+}
+
+func gitleaksConfig(src string) (config.Config, error) {
+	read := &configs
+	if c, ok := read.Load(src); ok {
+		return c.(config.Config), nil
+	}
+	v := viper.New()
+	v.SetConfigType("toml")
+	if err := v.ReadConfig(strings.NewReader(src)); err != nil {
+		return config.Config{}, fmt.Errorf(".gitleaks.toml: %v", err)
+	}
+	vc := &config.ViperConfig{}
+	if err := v.Unmarshal(vc); err != nil {
+		return config.Config{}, fmt.Errorf(".gitleaks.toml: %v", err)
+	}
+	cfg, err := vc.Translate()
+	if err != nil {
+		return config.Config{}, fmt.Errorf(".gitleaks.toml: %v", err)
+	}
+	read.Store(src, cfg)
+	return cfg, nil
 }
 
 func secretFindings(r Repo) ([]secretHit, error) {

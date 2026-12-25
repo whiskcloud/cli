@@ -73,8 +73,8 @@ func (s *session) settlePackages(base string) error {
 }
 
 func (s *session) readyPackages(word, name string) error {
-	if bad, unknown := unknownEcosystem(word); unknown {
-		return refusal(bad)
+	if unknown := unknownEcosystem(word); unknown != nil {
+		return unknown
 	}
 	ecosystem, _ := ecosystemNamed(word)
 	releases, err := supply.FetchReleases(s.ctx, supply.Options{}, ecosystem, name)
@@ -83,8 +83,8 @@ func (s *session) readyPackages(word, name string) error {
 			"Check the package's name and the registry, then run it again.", map[string]any{"ecosystem": ecosystem, "name": name})
 	}
 	ready := readyVersions(releases, cutoffFor(time.Now(), supply.DefaultDays))
-	if bad, none := readyRefusal(ecosystem, name, ready, supply.DefaultDays); none {
-		return refusal(bad)
+	if none := readyRefusal(ecosystem, name, ready, supply.DefaultDays); none != nil {
+		return none
 	}
 	s.printer.Result(readySummary(ecosystem, name, ready, supply.DefaultDays), func(w io.Writer) {
 		printReady(w, ecosystem, name, ready, supply.DefaultDays)
@@ -135,18 +135,25 @@ func runSettleStep(ctx context.Context, dir string, st settleStep, progress func
 	if err != nil {
 		return []settleFailure{{Dir: st.Dir, Command: []string{"read", st.Lockfile}, Output: err.Error()}}
 	}
-	edit := editsLock(st)
-	if edit {
-		if err := dropNPMVersions(lock, original, st.Packages); err != nil {
-			return []settleFailure{{Dir: st.Dir, Command: []string{"edit", st.Lockfile}, Output: err.Error()}}
-		}
+	if editsLock(st) {
+		return settleEditedLock(ctx, dir, lock, original, st, progress)
 	}
-	failed := lo.FlatMap(st.Commands, func(c []string, _ int) []settleFailure { return runSettleCommand(ctx, dir, st.Dir, c, progress) })
-	restore := restoresLock(st, failed)
-	if restore {
+	return runSettleCommands(ctx, dir, st, progress)
+}
+
+func settleEditedLock(ctx context.Context, dir, lock string, original []byte, st settleStep, progress func(string, ...any)) []settleFailure {
+	if err := dropNPMVersions(lock, original, st.Packages); err != nil {
+		return []settleFailure{{Dir: st.Dir, Command: []string{"edit", st.Lockfile}, Output: err.Error()}}
+	}
+	failed := runSettleCommands(ctx, dir, st, progress)
+	if len(failed) > 0 {
 		_ = os.WriteFile(lock, original, 0o644)
 	}
 	return failed
+}
+
+func runSettleCommands(ctx context.Context, dir string, st settleStep, progress func(string, ...any)) []settleFailure {
+	return lo.FlatMap(st.Commands, func(c []string, _ int) []settleFailure { return runSettleCommand(ctx, dir, st.Dir, c, progress) })
 }
 
 func runSettleCommand(ctx context.Context, dir, sub string, c []string, progress func(string, ...any)) []settleFailure {

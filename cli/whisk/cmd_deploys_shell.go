@@ -110,29 +110,25 @@ func (s *session) streamDeployLog(client *api.Client, org, app, buildID string, 
 }
 
 func (s *session) streamBuildLog(client *api.Client, org, app, buildID string, out io.Writer) error {
-	unbuilt := buildID == ""
-	if unbuilt {
+	if buildID == "" {
 		return nil
 	}
-	err := client.StreamBuildLog(s.ctx, org, app, buildID, out)
-	missing := api.IsCode(err, "NOT_FOUND")
-	if missing {
-		return nil
-	}
-	return wrap(err)
+	return buildLogError(client.StreamBuildLog(s.ctx, org, app, buildID, out))
 }
 
 func (s *session) wholeBuildLog(client *api.Client, org, app, buildID string) (string, error) {
-	unbuilt := buildID == ""
-	if unbuilt {
+	if buildID == "" {
 		return "", nil
 	}
 	text, err := client.BuildLog(s.ctx, org, app, buildID)
-	missing := api.IsCode(err, "NOT_FOUND")
-	if missing {
-		return text, nil
+	return text, buildLogError(err)
+}
+
+func buildLogError(err error) error {
+	if api.IsCode(err, "NOT_FOUND") {
+		return nil
 	}
-	return text, wrap(err)
+	return wrap(err)
 }
 
 type logTail struct {

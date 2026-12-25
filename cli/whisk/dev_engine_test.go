@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/whisk-run/cli/internal/api"
+	"github.com/whisk-run/contract/manifest"
 )
 
 func TestEngineName(t *testing.T) {
@@ -65,16 +66,16 @@ func TestEngineAfter(t *testing.T) {
 }
 
 func TestEngineDigests(t *testing.T) {
-	if why, refuse := noDigestWhy(""); !refuse || why != "the platform named no digest for it." {
+	if err := digestUnnamed("commerce engine", ""); err == nil || !strings.Contains(err.Error(), "the platform named no digest for it.") {
 		t.Error("an engine with no digest is refused")
 	}
-	if _, refuse := noDigestWhy("abc"); refuse {
+	if err := digestUnnamed("commerce engine", "abc"); err != nil {
 		t.Error("a named digest is refused")
 	}
-	if why, refuse := mismatchWhy("a", "b"); !refuse || why != "what arrived is not what the platform named." {
+	if err := engineMismatch("commerce engine", "a", "b"); err == nil || !strings.Contains(err.Error(), "what arrived is not what the platform named.") {
 		t.Error("an engine that does not match is refused")
 	}
-	if _, refuse := mismatchWhy("a", "a"); refuse {
+	if err := engineMismatch("commerce engine", "a", "a"); err != nil {
 		t.Error("a matching engine is refused")
 	}
 	for _, c := range []struct{ computed, recorded, want string }{
@@ -126,5 +127,24 @@ func TestKeepEngineWritesAnExecutableWithItsDigest(t *testing.T) {
 	}
 	if keptEngine(path) != "" {
 		t.Error("a kept engine that no longer matches its digest is run")
+	}
+}
+
+func TestDevRunOf(t *testing.T) {
+	both := manifest.Manifest{Commerce: "medusa", Content: "payload"}
+	for _, c := range []struct {
+		name         string
+		down, status bool
+		m            manifest.Manifest
+		want         devRun
+	}{
+		{"both engines", false, false, both, devRun{Commerce: true, Content: true}},
+		{"no engine", false, false, manifest.Manifest{Commerce: "none", Content: "none"}, devRun{}},
+		{"stopping", true, false, both, devRun{Down: true}},
+		{"asking how it stands", false, true, both, devRun{Status: true}},
+	} {
+		if got := devRunOf(c.down, c.status, c.m); got != c.want {
+			t.Errorf("%s: %+v", c.name, got)
+		}
 	}
 }

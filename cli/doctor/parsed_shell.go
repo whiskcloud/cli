@@ -9,6 +9,8 @@ import (
 
 	"github.com/whisk-run/cli/internal/gitcmd"
 	"github.com/whisk-run/cli/internal/stack"
+	"github.com/whisk-run/contract/custom"
+	"github.com/whisk-run/contract/over"
 	"github.com/whisk-run/contract/redirects"
 )
 
@@ -23,8 +25,8 @@ func readBuild(r Repo) []instruction {
 
 func withParsed(r Repo) Repo {
 	built := r.with(r.Undeployed, parsedRepo{dockerfile: readBuild(r)}, r.secrets)
-	changes, changeProblems := forkRecords(built)
-	moved, movedProblems := movedNotes(built)
+	changes, changeProblems := custom.Records(recordSources(built.Files))
+	moved, movedProblems := readNotes(over.Map(movedFiles(built.Files), readNote))
 	links := readOldLinks(built.Files)
 	read := readRedirects(built)
 	return built.with(built.Undeployed, parsedRepo{
@@ -60,14 +62,6 @@ func readManifestProblems(r Repo) []problem {
 	return problems(r.ManifestErr)
 }
 
-func readKeyOwners(r Repo) map[string][]string {
-	unread := !manifestValid(r)
-	if unread {
-		return nil
-	}
-	return connectionKeyOwners(r.Manifest)
-}
-
 func readRedirects(r Repo) redirectRead {
 	set, out := loadRedirects(r)
 	problems := redirects.Check(set.Rules)
@@ -84,4 +78,13 @@ func readSentOn(links map[string][]oldLink, rules []redirects.Rule) map[oldAddre
 		_, ok := matcher.Match(a.path, a.query, "https://app.example")
 		return a, ok
 	})
+}
+
+func readNote(f File) noteRead {
+	id, ok := custom.MovedID(f.Path)
+	if !ok {
+		return unnamedNote(f.Path)
+	}
+	note, problems := custom.ParseMoved(id, recordContent(f))
+	return noteRead{path: f.Path, note: note, problems: problems}
 }

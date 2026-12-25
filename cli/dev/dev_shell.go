@@ -96,13 +96,13 @@ func writeStack(ctx context.Context, o Options) (Stack, error) {
 	file := filepath.Join(dir, "compose.yaml")
 	internal := o.Port + 2
 	hostNet := runtime.GOOS == "linux" && !DockerDesktop(ctx)
-	running, reuse := runningPorts(ctx, file, "whisk-"+o.Manifest.Name, o.Manifest, internal, hostNet)
-	ports, portsErr := chosenPorts(o.Manifest, running, reuse)
+	running, ok := runningPorts(ctx, file, "whisk-"+o.Manifest.Name, o.Manifest, internal, hostNet)
+	ports, portsErr := chosenPorts(o.Manifest, running, ok)
 	if portsErr != nil {
 		return Stack{}, portsErr
 	}
 	plan := BuildPlan(o.Manifest, ports, internal, hostNet)
-	if !reuse {
+	if !ok {
 		if err := safefile.WriteFile(file, []byte(plan.Compose), 0o644); err != nil {
 			return Stack{}, err
 		}

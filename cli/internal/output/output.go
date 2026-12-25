@@ -234,3 +234,19 @@ func updateNotice(current, latest string) map[string]any {
 }
 
 func unheard(n *SecurityNotices, v string) bool { return n == nil || v == "" }
+
+type lineForm struct {
+	json   bool
+	silent bool
+}
+
+func lineFormOf(json bool, text string) lineForm {
+	return lineForm{json: json, silent: !json && text == ""}
+}
+
+func withNotice(seen []string, v string) []string {
+	if slices.Contains(seen, v) {
+		return seen
+	}
+	return slices.Concat(seen, []string{v})
+}

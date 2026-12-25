@@ -49,13 +49,23 @@ func partsText(ps []syntax.WordPart, env map[string]string) string {
 }
 
 func partText(p syntax.WordPart, env map[string]string) string {
-	text, plain := plainText(p, env)
-	if plain {
+	if text, ok := plainText(p, env); ok {
 		return text
 	}
-	quoted, isQuoted := p.(*syntax.DblQuoted)
-	if isQuoted {
+	if quoted, ok := p.(*syntax.DblQuoted); ok {
 		return partsText(quoted.Parts, env)
 	}
 	return printed(p)
+}
+
+func shellCommands(text string, env map[string]string) []shellCommand {
+	return shellCommandsAt(text, env, 0, 0)
+}
+
+func printed(n syntax.Node) string {
+	var b strings.Builder
+	if syntax.NewPrinter().Print(&b, n) != nil {
+		return ""
+	}
+	return b.String()
 }

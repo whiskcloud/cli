@@ -50,17 +50,12 @@ func (s *session) rebasedOnto(b behind, tracking, branch string) (string, error)
 	if err != nil {
 		return "", err
 	}
-	rebasedOK := rebased.OK()
-	if !rebasedOK {
+	if !rebased.OK() {
 		return "", s.abandonRebase(b, rebased)
 	}
 	head, err := s.gitRun(nil, "rev-parse", "--verify", "--quiet", "HEAD")
-	if err != nil {
-		return "", err
-	}
-	headOK := head.OK()
-	if !headOK {
-		return "", gitFailed("git rev-parse HEAD", head)
+	if fault := gitFault("git rev-parse HEAD", head, err); fault != nil {
+		return "", fault
 	}
 	s.noteCaughtUp(caughtUpOf(branch, b, head.Out()))
 	s.printer.Progress("%s", caughtUpNote(branch, b, head.Out()))
@@ -79,8 +74,7 @@ func (s *session) catchUp(secret, gitURL string, plan pushPlan, current string, 
 	if err != nil {
 		return "", err
 	}
-	fetchedOK := fetched.OK()
-	if !fetchedOK {
+	if !fetched.OK() {
 		return "", pushBehind(withGit(b, gitcmd.LastLines(fetched.Stderr, 10)))
 	}
 	counted, err := s.countedBehind(b, tracking, plan.Src)
@@ -91,9 +85,9 @@ func (s *session) catchUp(secret, gitURL string, plan pushPlan, current string, 
 	if err != nil {
 		return "", err
 	}
-	reason, blocked := catchUpBlock(catchUpFacts{Current: current, Src: plan.Src, Ahead: counted.Ahead, Unshared: unshared, UnsharedOK: unsharedOK})
-	if blocked {
-		return "", pushBehind(withReason(counted, reason))
+	facts := catchUpFacts{Current: current, Src: plan.Src, Ahead: counted.Ahead, Unshared: unshared, UnsharedOK: unsharedOK}
+	if blocked := catchUpRefusal(counted, facts); blocked != nil {
+		return "", blocked
 	}
 	return s.rebasedOnto(counted, tracking, plan.Dst)
 }

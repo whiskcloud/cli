@@ -10,9 +10,8 @@ import (
 	"fmt"
 	"maps"
 	"net/http"
-	"slices"
-
 	"net/url"
+	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -20,6 +19,7 @@ import (
 	"github.com/samber/lo"
 
 	"github.com/whisk-run/contract/apitypes"
+	werrors "github.com/whisk-run/contract/errors"
 	"github.com/whisk-run/contract/over"
 )
 
@@ -236,3 +236,20 @@ type AppMove = apitypes.AppMove
 type DeletedApp = apitypes.DeletedApp
 
 func notStored(status int) bool { return status/100 != 2 }
+
+func address(base, path string) string {
+	if path == MCP {
+		return base + path
+	}
+	return base + "/v1" + path
+}
+
+func Platform(e *werrors.Detail) bool {
+	if e == nil {
+		return false
+	}
+	if f, ok := e.Details["fault"].(string); ok {
+		return f == "platform"
+	}
+	return strings.HasPrefix(e.Code, "PLATFORM_")
+}

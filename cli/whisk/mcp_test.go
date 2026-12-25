@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -322,5 +323,23 @@ func TestToolResult(t *testing.T) {
 	}
 	if b, _ := io.ReadAll(got.Stdin); len(b) != 0 {
 		t.Errorf("a tool call reads no input: %q", b)
+	}
+}
+
+func TestCompleteLines(t *testing.T) {
+	for _, c := range []struct {
+		pending string
+		lines   []string
+		rest    string
+	}{
+		{"", nil, ""},
+		{"build", nil, "build"},
+		{"build\n", []string{"build"}, ""},
+		{" build \r\n\n  \nstart\nrun", []string{"build", "start"}, "run"},
+	} {
+		got := completeLines([]byte(c.pending))
+		if !slices.Equal(got.lines, c.lines) || string(got.rest) != c.rest {
+			t.Errorf("completeLines(%q) = %q %q", c.pending, got.lines, got.rest)
+		}
 	}
 }

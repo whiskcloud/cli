@@ -263,13 +263,12 @@ func walkFolder(root, rel string) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	return joinWalks(lo.Map(entries, func(e os.DirEntry, _ int) walkResult {
-		step := walkAction(e.Name(), e.IsDir(), e.Type().IsRegular())
-		return walkEntry(root, filepath.Join(rel, e.Name()), step)
-	}))
+	return joinWalks(lo.Map(entries, func(e os.DirEntry, _ int) walkResult { return walkEntry(root, rel, e) }))
 }
 
-func walkEntry(root, rel string, step walkStep) walkResult {
+func walkEntry(root, folder string, e os.DirEntry) walkResult {
+	rel := filepath.Join(folder, e.Name())
+	step := walkAction(e.Name(), e.IsDir(), e.Type().IsRegular())
 	if step.Descend {
 		rels, err := walkFolder(root, rel)
 		return walkResult{rels: rels, err: err}
@@ -321,16 +320,6 @@ func (s *session) addUploads(flags *pflag.FlagSet, args []string) error {
 	return nil
 }
 
-func (s *session) uploadLog() io.Writer {
-	if s.quiet {
-		return io.Discard
-	}
-	if s.json {
-		return io.Discard
-	}
-	return s.env.Stderr
-}
-
 type addedUpload struct {
 	u   api.Upload
 	err error
@@ -375,10 +364,13 @@ func closeUploads(files []uploadFile) {
 }
 
 func addUpload(s *session, client *api.Client, org, app string, f uploadFile, visibility string, log io.Writer) (api.Upload, error) {
-	large := f.size > partsFrom
-	if large {
+	if f.size > partsFrom {
 		return addInParts(s, client, org, app, f, visibility, log)
 	}
+	return addWhole(s, client, org, app, f, visibility, log)
+}
+
+func addWhole(s *session, client *api.Client, org, app string, f uploadFile, visibility string, log io.Writer) (api.Upload, error) {
 	auth, err := client.AuthoriseUpload(s.ctx, org, app, f.name, f.contentType, visibility, f.size, false, copyNames(f.copies))
 	if err != nil {
 		return api.Upload{}, wrap(err)

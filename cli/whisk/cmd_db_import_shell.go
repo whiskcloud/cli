@@ -61,8 +61,7 @@ func (s *session) importDump(path string, swap, wait bool) error {
 	if startErr != nil {
 		return wrap(startErr)
 	}
-	follow := wait && !restoreEnded(started.Status)
-	r, followErr := s.followedRestore(follow, client, org, app, started)
+	r, followErr := s.followedRestore(wait, client, org, app, started)
 	if followErr != nil {
 		return wrap(followErr)
 	}

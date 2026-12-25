@@ -121,14 +121,6 @@ func RenderClient(s SignIn, env Env) (Client, error) {
 	return Client{ID: id, Secret: secret}, nil
 }
 
-func renderSecret(src string, env Env) (string, error) {
-	absent := src == ""
-	if absent {
-		return "", nil
-	}
-	return render(src, Context{}, env)
-}
-
 func ReadToken(t TokenStep, body []byte) (string, int, error) {
 	var doc any
 	if err := json.Unmarshal(body, &doc); err != nil {

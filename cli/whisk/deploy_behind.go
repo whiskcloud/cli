@@ -103,6 +103,14 @@ func catchUpBlock(f catchUpFacts) (string, bool) {
 	return "", false
 }
 
+func catchUpRefusal(b behind, f catchUpFacts) error {
+	reason, blocked := catchUpBlock(f)
+	if !blocked {
+		return nil
+	}
+	return pushBehind(withReason(b, reason))
+}
+
 func checkedOut(current, src string) bool {
 	return current != "" && src == current
 }

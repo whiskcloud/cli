@@ -23,6 +23,13 @@ func (s *MemoryStore) Set(profile string, c Credential) error {
 	return nil
 }
 
+func (s *MemoryStore) Delete(profile string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.m, profile)
+	return nil
+}
+
 func (s *MemoryStore) List() ([]string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()

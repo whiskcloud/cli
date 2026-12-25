@@ -151,14 +151,14 @@ func TestCallCredentialPlan(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			token, key, err := callCredentialPlan("default", c.cred, c.found, c.envToken)
+			plan, err := callCredentialPlan("default", c.cred, c.found, c.envToken)
 			var e *output.Error
 			code := ""
 			if errors.As(err, &e) {
 				code = e.Code
 			}
-			if token != c.wantToken || key != c.wantKey || code != c.wantCode || (code == "") != (err == nil) {
-				t.Errorf("plan = %q, %v, %v; want %q, %v, %q", token, key, err, c.wantToken, c.wantKey, c.wantCode)
+			if plan.Token != c.wantToken || plan.Signed != c.wantKey || code != c.wantCode || (code == "") != (err == nil) {
+				t.Errorf("plan = %q, %v, %v; want %q, %v, %q", plan.Token, plan.Signed, err, c.wantToken, c.wantKey, c.wantCode)
 			}
 		})
 	}

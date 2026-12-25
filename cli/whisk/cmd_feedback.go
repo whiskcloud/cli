@@ -79,8 +79,8 @@ func feedbackQuery(q api.FeedbackQuery, org string) api.FeedbackQuery {
 	return api.FeedbackQuery{Status: q.Status, Kind: q.Kind, Org: org, Cursor: q.Cursor, Limit: q.Limit}
 }
 
-func retryAnonymously(hasToken bool, err error) bool {
-	return hasToken && err != nil && isAuthFailure(err)
+func retryAnonymously(token string, err error) bool {
+	return token != "" && err != nil && isAuthFailure(err)
 }
 
 func renderFeedbackReceipt(r api.FeedbackReceipt) []string {

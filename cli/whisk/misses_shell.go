@@ -10,7 +10,6 @@ import (
 
 	"github.com/samber/lo"
 	"github.com/spf13/cobra"
-	"github.com/spf13/pflag"
 
 	"github.com/whisk-run/cli/internal/api"
 
@@ -54,8 +53,7 @@ func missOf(err error, root *cobra.Command, args []string) (apitypes.CLIMiss, bo
 }
 
 func helpMiss(root *cobra.Command, args []string) (apitypes.CLIMiss, bool) {
-	asked := helpWanted(args)
-	if asked {
+	if helpWanted(args) {
 		return apitypes.CLIMiss{}, false
 	}
 	cmd, rest, err := root.Find(args)
@@ -65,18 +63,13 @@ func helpMiss(root *cobra.Command, args []string) (apitypes.CLIMiss, bool) {
 	if cmd == nil {
 		return apitypes.CLIMiss{}, false
 	}
-	groups := onlyGroups(cmd.Runnable(), cmd.HasSubCommands())
-	if !groups {
-		return apitypes.CLIMiss{}, false
-	}
 	return unknownSubcommandMiss(root, cmd, args, rest)
 }
 
 func unknownSubcommandMiss(root, cmd *cobra.Command, args, rest []string) (apitypes.CLIMiss, bool) {
 	flags := missFlagsOf(cmd, args)
 	word := firstArg(flags, rest)
-	named := namesSubcommand(word)
-	if !named {
+	if !missesSubcommand(cmd.Runnable(), cmd.HasSubCommands(), word) {
 		return apitypes.CLIMiss{}, false
 	}
 	return apitypes.CLIMiss{Kind: apitypes.MissUnknownCommand, Command: commandPath(root, cmd), Word: commandToken(word),
@@ -88,13 +81,6 @@ func missFlagsOf(cmd *cobra.Command, args []string) missFlags {
 	long := lo.SliceToMap(longAsked(args), func(name string) (string, missFlag) { return name, missFlagOf(fs.Lookup(name)) })
 	short := lo.SliceToMap(shortAsked(args), func(letter string) (string, missFlag) { return letter, missFlagOf(fs.ShorthandLookup(letter)) })
 	return missFlags{long: long, short: short}
-}
-
-func missFlagOf(f *pflag.Flag) missFlag {
-	if f == nil {
-		return missFlag{}
-	}
-	return missFlag{name: f.Name, known: true, takesValue: f.NoOptDefVal == ""}
 }
 
 func (s *session) reportMiss(m apitypes.CLIMiss) {

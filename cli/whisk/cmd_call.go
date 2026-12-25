@@ -2,8 +2,12 @@ package whisk
 
 import (
 	"bytes"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/url"
 	"path/filepath"
@@ -336,15 +340,15 @@ func pickEnvironment(org, app string, envs []apitypes.Environment, want string) 
 	return "", "", output.New("NOT_FOUND", fmt.Sprintf("%s/%s has no environment %q.", org, app, want), "Pass one of: "+strings.Join(names, ", ")+".", map[string]any{"environment": want, "environments": names})
 }
 
-func callCredentialPlan(profile string, cred config.Credential, found, envToken bool) (string, bool, error) {
+func callCredentialPlan(profile string, cred config.Credential, found, envToken bool) (credentialPlan, error) {
 	if !found || cred.Token == "" {
-		return "", false, output.New("AUTH_REQUIRED", "No token for profile "+profile+".", "Run whisk login, or set WHISK_TOKEN to your agent identity's credential or a token from whisk agent-token create.", map[string]any{"profile": profile})
+		return credentialPlan{}, output.New("AUTH_REQUIRED", "No token for profile "+profile+".", "Run whisk login, or set WHISK_TOKEN to your agent identity's credential or a token from whisk agent-token create.", map[string]any{"profile": profile})
 	}
 	if !strings.HasPrefix(cred.Token, agentCredentialPrefix) {
-		return "", false, output.New("TOKEN_SCOPE", "Only a whisk login or an agent's credential reaches an app as its person; this token is neither.",
+		return credentialPlan{}, output.New("TOKEN_SCOPE", "Only a whisk login or an agent's credential reaches an app as its person; this token is neither.",
 			"Run whisk login, or set WHISK_TOKEN to an agent identity's credential, or ask the person to run whisk agent-token create --label \"<agent>\" and set it as WHISK_TOKEN.", nil)
 	}
-	return cred.Token, cred.PrivateKey != "" && !envToken, nil
+	return credentialPlan{Token: cred.Token, Signed: cred.PrivateKey != "" && !envToken}, nil
 }
 
 func keyUnreadable(profile string, err error) error {
@@ -378,7 +382,7 @@ func batchSummary(items []callBatchItem, results []map[string]any) ([]int, *outp
 }
 
 func batchStatusLine(requests int, org, app string, took time.Duration, failed int) string {
-	return fmt.Sprintf("%d requests to %s/%s in %s: %d answered 2xx, %d failed\n", requests, org, app, took, requests-failed, failed)
+	return fmt.Sprintf("%d requests to %s/%s in %s: %d answered 2xx, %d failed", requests, org, app, took, requests-failed, failed)
 }
 
 func callVerb(raw string) string { return strings.ToUpper(raw) }
@@ -390,4 +394,26 @@ func sentOutcome(method string, u *url.URL, a callAnswer, err error) error {
 		return err
 	}
 	return callOutcome(method, u, a)
+}
+
+type credentialPlan struct {
+	Token  string
+	Signed bool
+}
+
+func unreached(err error) bool {
+	return neverConnected(err) || serverUnverified(err)
+}
+
+func neverConnected(err error) bool {
+	var dns *net.DNSError
+	var op *net.OpError
+	return errors.As(err, &dns) || (errors.As(err, &op) && op.Op == "dial")
+}
+
+func serverUnverified(err error) bool {
+	var host x509.HostnameError
+	var unknown x509.UnknownAuthorityError
+	var verify *tls.CertificateVerificationError
+	return errors.As(err, &host) || errors.As(err, &unknown) || errors.As(err, &verify)
 }

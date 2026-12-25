@@ -23,12 +23,12 @@ func (s *session) org() (string, error) {
 	if org, ok := given(s.orgFlag); ok {
 		return org, nil
 	}
-	b, bound, _ := config.LoadBinding(s.env.Dir)
-	if bound {
+	b, ok, _ := config.LoadBinding(s.env.Dir)
+	if ok {
 		return b.Org, nil
 	}
-	cred, ok, err := s.credential()
-	if org, scoped := credentialOrg(cred, ok, err); scoped {
+	cred, found, err := s.credential()
+	if org, ok := credentialOrg(cred, found, err); ok {
 		return org, nil
 	}
 	return s.onlyOrg()

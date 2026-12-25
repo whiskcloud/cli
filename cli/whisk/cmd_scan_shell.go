@@ -36,13 +36,16 @@ func scanCmd(s *session) *cobra.Command {
 }
 
 func (s *session) scan(f scanFlags) error {
-	bad := scanFlagsRefusal(f)
-	if bad != nil {
+	if bad := scanFlagsRefusal(f); bad != nil {
 		return bad
 	}
 	if f.all {
 		return scanAll(s)
 	}
+	return s.scanOne(f)
+}
+
+func (s *session) scanOne(f scanFlags) error {
 	org, app, err := s.target()
 	if err != nil {
 		return err
@@ -51,14 +54,9 @@ func (s *session) scan(f scanFlags) error {
 	if err != nil {
 		return wrap(err)
 	}
-	if f.now {
-		if err := s.scanNow(client, org, app); err != nil {
-			return err
-		}
-	}
-	p, err := api.Call(s.ctx, client, endpoints.GetPackages, org, app)
+	p, err := s.scannedPackages(client, org, app, f.now)
 	if err != nil {
-		return wrap(err)
+		return err
 	}
 	if f.fix {
 		return scanFixApp(s, org, app, p)
@@ -70,6 +68,16 @@ func (s *session) scan(f scanFlags) error {
 		}
 	})
 	return nil
+}
+
+func (s *session) scannedPackages(client *api.Client, org, app string, now bool) (api.Packages, error) {
+	if now {
+		if err := s.scanNow(client, org, app); err != nil {
+			return api.Packages{}, err
+		}
+	}
+	p, err := api.Call(s.ctx, client, endpoints.GetPackages, org, app)
+	return p, wrap(err)
 }
 
 func (s *session) scanNow(client *api.Client, org, app string) error {

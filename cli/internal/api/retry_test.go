@@ -389,3 +389,14 @@ func TestDeployEventsIdleIsUnavailable(t *testing.T) {
 		t.Fatalf("done %v, %d events, err %v", done, n, err)
 	}
 }
+
+func TestCutOff(t *testing.T) {
+	var ended *Unavailable
+	if err := cutOff(nil); !errors.As(err, &ended) || !errors.Is(ended.Err, errStreamEnded) {
+		t.Errorf("a stream that ended early: %v", err)
+	}
+	broken := errors.New("reset")
+	if err := cutOff(broken); !errors.Is(err, broken) {
+		t.Errorf("a stream that broke: %v", err)
+	}
+}

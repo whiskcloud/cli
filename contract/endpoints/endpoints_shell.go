@@ -6,9 +6,10 @@ import (
 	"context"
 	"fmt"
 	"reflect"
-	"strconv"
+	"slices"
 	"strings"
 
+	"github.com/whisk-run/contract/apitypes"
 	"github.com/whisk-run/contract/over"
 )
 
@@ -36,20 +37,8 @@ func Send[In, Out any](ctx context.Context, do Doer, r Route[In, Out], in In, va
 	if err != nil {
 		return out, err
 	}
-	query, body := carried(in)
-	return out, do(ctx, r.Method, path+query, body, answerInto(&out))
-}
-
-func carried[In any](in In) (string, any) {
-	none := isNone[In]()
-	if none {
-		return "", nil
-	}
-	queried := hasQuery(reflect.TypeFor[In]())
-	if queried {
-		return Query(in), nil
-	}
-	return "", in
+	body := sentBody(isNone[In](), hasQuery(reflect.TypeFor[In]()), in)
+	return out, do(ctx, r.Method, path+Query(in), body, answerInto(&out))
 }
 
 func answerInto[Out any](out *Out) any {
@@ -103,13 +92,65 @@ func Exec(ctx context.Context, do Doer, r Route[None, None], values ...string) e
 	return err
 }
 
-func splitPattern(pattern string) (string, string) {
-	method, path, ok := strings.Cut(pattern, " ")
-	broken := malformed(method, path, ok)
-	if broken {
-		panic("endpoints: a route's pattern is \"METHOD /v1/path\", got " + strconv.Quote(pattern))
-	}
-	return method, path
+func isNone[T any]() bool { return reflect.TypeFor[T]() == reflect.TypeFor[None]() }
+
+func (t *Table) Add(specs ...Spec) struct{} {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.specs = slices.Concat(t.specs, specs)
+	return struct{}{}
 }
 
-func isNone[T any]() bool { return reflect.TypeFor[T]() == reflect.TypeFor[None]() }
+func (t *Table) Sorted() []Spec {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return slices.SortedFunc(slices.Values(t.specs), func(a, b Spec) int { return strings.Compare(a.Pattern(), b.Pattern()) })
+}
+
+func Public() []Spec {
+	table := public
+	return table.Sorted()
+}
+
+func All[In, T any](ctx context.Context, do Doer, r Route[In, apitypes.Page[T]], in In, values ...string) ([]T, error) {
+	fields := queryFields(reflect.ValueOf(&in).Elem())
+	cursor, ok := fields["cursor"]
+	if !ok {
+		page, err := Send(ctx, do, r, in, values...)
+		return onlyPage(r.Pattern(), page, err)
+	}
+	fillLimit(fields)
+	all := []T{}
+	for {
+		page, err := Send(ctx, do, r, in, values...)
+		if err != nil {
+			return nil, err
+		}
+		all = append(all, page.Items...)
+		if page.NextCursor == "" {
+			return all, nil
+		}
+		cursor.SetString(page.NextCursor)
+	}
+}
+
+func fillLimit(fields map[string]reflect.Value) {
+	limit, ok := fields["limit"]
+	if !ok {
+		return
+	}
+	if limit.Interface() == any(0) {
+		limit.SetInt(100)
+	}
+}
+
+func queryFields(v reflect.Value) map[string]reflect.Value {
+	if v.Kind() != reflect.Struct {
+		return nil
+	}
+	named := map[string]reflect.Value{}
+	for i := range v.NumField() {
+		named[v.Type().Field(i).Tag.Get("query")] = v.Field(i)
+	}
+	return named
+}

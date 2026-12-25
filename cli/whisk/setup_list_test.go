@@ -118,3 +118,13 @@ func TestSetupView(t *testing.T) {
 		t.Errorf("all done: %v %q", got, lines)
 	}
 }
+
+func TestSetupAnswered(t *testing.T) {
+	body := []byte(`{"ready": true, "items": []}`)
+	if got, _ := setupAnswered("/s", callAnswer{Status: 200, Body: body}, nil); got["ready"] != true {
+		t.Errorf("an answer that can be used: %v", got)
+	}
+	if got, lines := setupAnswered("/s", callAnswer{Status: 500, Body: body}, nil); got != nil || lines != nil {
+		t.Errorf("an answer that failed: %v %v", got, lines)
+	}
+}

@@ -30,12 +30,10 @@ func (s *session) export(wait bool) error {
 	}
 	started, startErr := api.Call(s.ctx, client, endpoints.StartExport, org)
 	plan := exportStart(wait, started, startErr)
-	refuse := plan.Refuse
-	if refuse {
+	if plan.Refuse {
 		return wrap(startErr)
 	}
-	resumed := plan.Resumed
-	if resumed {
+	if plan.Resumed {
 		fmt.Fprintln(s.env.Stderr, exportResumedLine(plan.Export.ID))
 	}
 	if !wait {
@@ -105,12 +103,10 @@ func follow[T any](ctx context.Context, every time.Duration, last string, log io
 	}
 	now := line(v)
 	step := followNext(last, now, ended(v))
-	say := step.Say
-	if say {
+	if step.Say {
 		fmt.Fprintln(log, now)
 	}
-	done := step.Done
-	if done {
+	if step.Done {
 		return v, nil
 	}
 	select {

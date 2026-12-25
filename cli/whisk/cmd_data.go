@@ -132,6 +132,8 @@ var restorePoll = 3 * time.Second
 
 func restoreEnded(status string) bool { return status == "done" || status == "failed" }
 
+func restoreFollowed(wait bool, status string) bool { return wait && !restoreEnded(status) }
+
 func restoreFailed(r api.Restore) error {
 	e := api.RestoreError(r)
 	if e == nil {

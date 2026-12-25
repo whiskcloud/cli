@@ -33,14 +33,29 @@ func helperWanted(setUp bool, gitURL string) bool {
 	return setUp && gitURL != ""
 }
 
-func gitSucceeded(res gitcmd.Result, err error) bool {
-	return err == nil && res.OK()
-}
+func repoints(verified bool, gitURL string) bool { return verified && gitURL != "" }
 
 func helperChanged(failed bool, steps int) bool {
 	return !failed && steps > 0
 }
 
+func helperGoesOn(failed bool, at, steps int) bool { return !failed && at < steps }
+
 func remoteOutdated(cur gitcmd.Result, gitURL string) bool {
 	return cur.OK() && gitcmd.RemoteDisagrees(cur.Out(), gitURL)
+}
+
+func gitFault(what string, res gitcmd.Result, err error) error {
+	if err != nil {
+		return err
+	}
+	if !res.OK() {
+		return gitFailed(what, res)
+	}
+	return nil
+}
+
+func helperOrigin(gitURL string) (string, bool) {
+	origin, err := gitcmd.CredentialOrigin(gitURL)
+	return origin, err == nil && strings.HasPrefix(origin, "https://")
 }

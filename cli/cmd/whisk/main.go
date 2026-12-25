@@ -22,7 +22,7 @@ func main() {
 		IsTerminal:   term.IsTerminal(int(os.Stdin.Fd())) && term.IsTerminal(int(os.Stdout.Fd())),
 		ReadHidden:   readHidden(),
 		ReportMisses: true,
-		SetupGit:     whisk.Version != "dev",
+		SetupGit:     whisk.ReleaseBuild(),
 	}))
 }
 

@@ -160,19 +160,21 @@ func (s *session) replaceOthers(allOrgs bool) []string {
 		s.signOut(held[name])
 		_ = s.store.Delete(name)
 	}
-	if !allOrgs {
-		return replaced
-	}
-	cfg, cerr := config.Load(s.cfgDir)
-	check := heldCheckNeeded(cerr == nil, cfg.Profile, s.profile)
-	if check {
-		_, stillHeld, lerr := s.store.Get(cfg.Profile)
-		move := profileMoves(lerr == nil, stillHeld)
-		if move {
-			_ = config.Save(s.cfgDir, withProfile(cfg, s.profile))
-		}
+	if allOrgs {
+		s.moveProfile()
 	}
 	return replaced
+}
+
+func (s *session) moveProfile() {
+	cfg, err := config.Load(s.cfgDir)
+	if err != nil {
+		return
+	}
+	_, stillHeld, err := s.store.Get(cfg.Profile)
+	if profileMoves(cfg.Profile, s.profile, err == nil, stillHeld) {
+		_ = config.Save(s.cfgDir, withProfile(cfg, s.profile))
+	}
 }
 
 func (s *session) signOut(c config.Credential) bool {
@@ -349,7 +351,7 @@ func (s *session) use(ref string) error {
 }
 
 func (s *session) repointVerified(verified bool, gitURL string) bool {
-	if !verified {
+	if !repoints(verified, gitURL) {
 		return false
 	}
 	repointed := s.repointRemote(gitURL)
@@ -358,9 +360,6 @@ func (s *session) repointVerified(verified bool, gitURL string) bool {
 }
 
 func (s *session) repointRemote(gitURL string) bool {
-	if gitURL == "" {
-		return false
-	}
 	cur, err := s.git.Run(s.ctx, s.env.Dir, nil, "remote", "get-url", "whisk")
 	if err != nil {
 		return false
@@ -369,7 +368,7 @@ func (s *session) repointRemote(gitURL string) bool {
 		return false
 	}
 	res, err := s.git.Run(s.ctx, s.env.Dir, nil, "remote", "set-url", "whisk", gitURL)
-	if !gitSucceeded(res, err) {
+	if fault := gitFault("git remote set-url", res, err); fault != nil {
 		s.printer.Progress("Could not point the git remote whisk at %s; whisk deploy will refuse until it does (git remote set-url whisk %s).", gitURL, gitURL)
 		return false
 	}

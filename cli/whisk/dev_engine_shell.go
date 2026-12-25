@@ -84,8 +84,8 @@ func copiedDigest(dst io.WriteCloser, body io.Reader) (string, error) {
 }
 
 func keepEngine(dir, path string, got api.Engine, what string) error {
-	if why, refuse := noDigestWhy(got.Digest); refuse {
-		return engineFailure(what, why)
+	if unnamed := digestUnnamed(what, got.Digest); unnamed != nil {
+		return unnamed
 	}
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return engineFailure(what, err.Error())
@@ -99,8 +99,8 @@ func keepEngine(dir, path string, got api.Engine, what string) error {
 	if err != nil {
 		return engineFailure(what, err.Error())
 	}
-	if why, refuse := mismatchWhy(computed, got.Digest); refuse {
-		return engineFailure(what, why)
+	if mismatch := engineMismatch(what, computed, got.Digest); mismatch != nil {
+		return mismatch
 	}
 	if err := os.Chmod(tmp.Name(), 0o755); err != nil {
 		return engineFailure(what, err.Error())

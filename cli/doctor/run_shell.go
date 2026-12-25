@@ -92,7 +92,7 @@ func askPackages(ctx context.Context, opts Options, repo Repo) (*api.Packages, *
 }
 
 func askBoundURL(ctx context.Context, opts Options, repo Repo) (string, string) {
-	asked := opts.BoundGitURL != nil && bindingTracked(repo) && repo.WhiskRemote != ""
+	asked := opts.BoundGitURL != nil && bindsRemote(repo)
 	if !asked {
 		return "", ""
 	}

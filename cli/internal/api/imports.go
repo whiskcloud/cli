@@ -21,3 +21,7 @@ type counting struct {
 func quoted(filename string) string {
 	return strings.ReplaceAll(strings.ReplaceAll(filename, `\`, `\\`), `"`, `\"`)
 }
+
+func formLength(head []byte, file int64, tail []byte) int64 {
+	return int64(len(head)) + file + int64(len(tail))
+}

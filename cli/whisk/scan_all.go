@@ -1,7 +1,6 @@
 package whisk
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -15,8 +14,6 @@ import (
 	"github.com/whisk-run/cli/internal/api"
 	"github.com/whisk-run/cli/internal/output"
 	"github.com/whisk-run/contract/apitypes"
-	"github.com/whisk-run/contract/endpoints"
-	"github.com/whisk-run/contract/run"
 	"github.com/whisk-run/contract/status"
 )
 
@@ -38,36 +35,15 @@ func fixingOrgs(orgs []apitypes.Org) []string {
 	})
 }
 
-func packagesEverywhere(ctx context.Context, client *api.Client) ([]orgPackages, error) {
-	ctx, cancel := context.WithTimeout(ctx, elsewhereLimit)
-	defer cancel()
-	page, err := api.Call(ctx, client, endpoints.ListOrgs)
-	if err != nil {
-		return nil, err
-	}
-	slugs := fixingOrgs(page.Items)
-	got := make([]orgPackages, len(slugs))
-	errs := make([]error, len(slugs))
-	idx := make([]int, len(slugs))
-	for i := range idx {
-		idx[i] = i
-	}
-	_ = run.Each(ctx, elsewhereAtOnce, idx, func(ctx context.Context, i int) error {
-		p, err := api.Call(ctx, client, endpoints.GetOrgPackages, slugs[i])
-		if err != nil {
-			errs[i] = fmt.Errorf("%s: %w", slugs[i], err)
-			return nil
-		}
-		got[i] = orgPackages{Org: slugs[i], Included: p.Included, Apps: p.Apps}
-		return nil
-	})
-	out := []orgPackages{}
-	for i := range slugs {
-		if errs[i] == nil {
-			out = append(out, got[i])
-		}
-	}
-	return out, errors.Join(errs...)
+type orgAsk struct {
+	org string
+	got orgPackages
+	err error
+}
+
+func answeredOrgs(asks []*orgAsk) ([]orgPackages, error) {
+	answered := lo.FilterMap(asks, func(a *orgAsk, _ int) (orgPackages, bool) { return a.got, a.err == nil })
+	return answered, errors.Join(lo.Map(asks, func(a *orgAsk, _ int) error { return a.err })...)
 }
 
 func otherApps(orgs []orgPackages) []doctor.OtherApp {

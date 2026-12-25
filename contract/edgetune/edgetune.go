@@ -2,7 +2,11 @@ package edgetune
 
 import (
 	"fmt"
+	"maps"
+	"slices"
 	"time"
+
+	"github.com/whisk-run/contract/over"
 )
 
 type Kind string
@@ -36,18 +40,18 @@ var Knobs = []Knob{
 	{Key: "edge.cert_lock_ttl", Label: "How long a certificate lock lasts without being renewed", Kind: Duration, Default: int64(time.Minute), Min: int64(15 * time.Second), Max: int64(10 * time.Minute)},
 }
 
-func Apply(values map[string]int64) (refused []string) {
-	m := map[string]int64{}
-	for k, v := range values {
-		knob, ok := ByKey(k)
-		if !ok || v < knob.Min || v > knob.Max {
-			refused = append(refused, k)
-			continue
-		}
-		m[k] = v
-	}
-	stored.Store(&m)
-	return refused
+func refusals(values map[string]int64) []string {
+	return over.Keep(slices.Sorted(maps.Keys(values)), func(key string) bool { return !allowed(key, values[key]) })
+}
+
+func accepted(values map[string]int64) map[string]int64 {
+	kept := over.Keep(slices.Sorted(maps.Keys(values)), func(key string) bool { return allowed(key, values[key]) })
+	return over.Table(kept, func(key string) (string, int64) { return key, values[key] })
+}
+
+func allowed(key string, v int64) bool {
+	knob, ok := ByKey(key)
+	return ok && v >= knob.Min && v <= knob.Max
 }
 
 func ByKey(key string) (Knob, bool) {

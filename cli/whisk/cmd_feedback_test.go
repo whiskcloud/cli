@@ -84,22 +84,22 @@ func TestBuildFeedbackInput(t *testing.T) {
 func TestRetryAnonymously(t *testing.T) {
 	coded := func(code string) error { return &api.Error{Code: code} }
 	cases := []struct {
-		name     string
-		hasToken bool
-		err      error
-		want     bool
+		name  string
+		token string
+		err   error
+		want  bool
 	}{
-		{"auth required", true, coded("AUTH_REQUIRED"), true},
-		{"token expired", true, coded("TOKEN_EXPIRED"), true},
-		{"token revoked", true, coded("TOKEN_REVOKED"), true},
-		{"token signature", true, coded("TOKEN_SIGNATURE"), true},
-		{"another code", true, coded("NOT_FOUND"), false},
-		{"no token", false, coded("TOKEN_EXPIRED"), false},
-		{"no error", true, nil, false},
-		{"not an api error", true, output.New("AUTH_REQUIRED", "x", "y", nil), false},
+		{"auth required", "t", coded("AUTH_REQUIRED"), true},
+		{"token expired", "t", coded("TOKEN_EXPIRED"), true},
+		{"token revoked", "t", coded("TOKEN_REVOKED"), true},
+		{"token signature", "t", coded("TOKEN_SIGNATURE"), true},
+		{"another code", "t", coded("NOT_FOUND"), false},
+		{"no token", "", coded("TOKEN_EXPIRED"), false},
+		{"no error", "t", nil, false},
+		{"not an api error", "t", output.New("AUTH_REQUIRED", "x", "y", nil), false},
 	}
 	for _, c := range cases {
-		if got := retryAnonymously(c.hasToken, c.err); got != c.want {
+		if got := retryAnonymously(c.token, c.err); got != c.want {
 			t.Errorf("%s: got %v", c.name, got)
 		}
 	}

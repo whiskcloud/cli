@@ -26,9 +26,5 @@ func (s *session) fetchSetup(path, appURL string, wanted bool) (map[string]any, 
 		return nil, nil
 	}
 	a, _, err := s.sendCall(callHTTPClient(30*time.Second), http.MethodGet, u, http.Header{}, nil, token, key, 30*time.Second)
-	usable := setupAnswerUsable(a, err)
-	if !usable {
-		return nil, nil
-	}
-	return setupView(path, a.Body)
+	return setupAnswered(path, a, err)
 }

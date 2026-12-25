@@ -251,3 +251,31 @@ func writeFile(t *testing.T, dir, p, content string) {
 		t.Fatal(err)
 	}
 }
+
+func TestManifestEdits(t *testing.T) {
+	secret := func(src string) ([]byte, error) { return manifestAddSecret([]byte(src), "STRIPE_KEY") }
+	health := func(src string) ([]byte, error) { return manifestSetHealthPath([]byte(src), "/up") }
+	public := func(src string) ([]byte, error) { return manifestRemovePublic([]byte(src), []string{"/health"}) }
+	for _, c := range []struct {
+		name string
+		edit func(string) ([]byte, error)
+		src  string
+		want string
+	}{
+		{"a first secret", secret, "name: crm\n", "name: crm\nsecrets: [STRIPE_KEY]\n"},
+		{"an empty file", secret, "", "secrets: [STRIPE_KEY]\n"},
+		{"one more secret", secret, "secrets: [A]\nname: crm\n", "secrets: [A, STRIPE_KEY]\nname: crm\n"},
+		{"a secret already named", secret, "secrets: [STRIPE_KEY]\nname:   crm\n", "secrets: [STRIPE_KEY]\nname:   crm\n"},
+		{"secrets that are no list", secret, "secrets: nothing\nname: crm\n", "secrets: [STRIPE_KEY]\nname: crm\n"},
+		{"a first health path", health, "name: crm\n", "name: crm\nhealth:\n  path: /up\n"},
+		{"another health path", health, "health:\n  path: /old\n  grace: 10\nname: crm\n", "health:\n  path: /up\n  grace: 10\nname: crm\n"},
+		{"a public path taken out", public, "routes:\n  public: [/health, /docs]\n  other: 1\n", "routes:\n  public: [/docs]\n  other: 1\n"},
+		{"no routes", public, "name:   crm\n", "name:   crm\n"},
+		{"public that is no list", public, "routes:\n  public:   all\n", "routes:\n  public:   all\n"},
+	} {
+		got, err := c.edit(c.src)
+		if err != nil || string(got) != c.want {
+			t.Errorf("%s: %v\n%s", c.name, err, got)
+		}
+	}
+}

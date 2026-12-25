@@ -176,7 +176,7 @@ type settling struct {
 
 func (s *session) dataSettled(client *api.Client, org, app string, d api.Deploy) api.Deploy {
 	deadline := time.Now().Add(dataSettleWait)
-	more := func(st settling) bool { return !st.done && unsettled(st.d) && time.Now().Before(deadline) }
+	more := func(st settling) bool { return settlesOn(st.d, st.done, time.Now(), deadline) }
 	return over.While(settling{d: d}, more, func(st settling) settling {
 		select {
 		case <-s.ctx.Done():

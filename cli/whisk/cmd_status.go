@@ -110,13 +110,13 @@ func problemLines(a api.App, bad func(string) string, loc *time.Location) []stri
 	return append([]string{head}, lo.Map(a.Problem.Log, func(l string, _ int) string { return "    " + l })...)
 }
 
-func openTarget(args []string) (string, string, *output.Error) {
+func openTarget(args []string) (openPlan, *output.Error) {
 	target := openWord(args)
 	page, ok := openTargets[target]
 	if !ok {
-		return "", "", output.New("INVALID_REQUEST", fmt.Sprintf("%q is not something whisk open knows.", args[0]), "Pass one of: "+strings.Join(output.SortedKeys(openTargets), ", ")+".", nil)
+		return openPlan{}, output.New("INVALID_REQUEST", fmt.Sprintf("%q is not something whisk open knows.", args[0]), "Pass one of: "+strings.Join(output.SortedKeys(openTargets), ", ")+".", nil)
 	}
-	return target, page, nil
+	return openPlan{Target: target, Page: page, App: target == "app"}, nil
 }
 
 func openWord(args []string) string {
@@ -126,6 +126,11 @@ func openWord(args []string) string {
 	return "dashboard"
 }
 
-func openURL(target, appURL, pageURL string) string {
-	return lo.Ternary(target == "app", appURL, pageURL)
+func openURL(p openPlan, appURL, pageURL string) string {
+	return lo.Ternary(p.App, appURL, pageURL)
+}
+
+type openPlan struct {
+	Target, Page string
+	App          bool
 }

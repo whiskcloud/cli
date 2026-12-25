@@ -98,3 +98,12 @@ func TestPlaceBody(t *testing.T) {
 		t.Errorf("a recipe without placements changed the body")
 	}
 }
+
+func TestRenderSecret(t *testing.T) {
+	if got, err := renderSecret("", Env{}); got != "" || err != nil {
+		t.Errorf("no recipe: %q %v", got, err)
+	}
+	if got, err := renderSecret("fixed", Env{}); got != "fixed" || err != nil {
+		t.Errorf("a recipe: %q %v", got, err)
+	}
+}

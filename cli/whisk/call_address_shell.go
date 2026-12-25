@@ -57,18 +57,19 @@ func (s *session) callResolver(client *api.Client, org, app, env string) *callAd
 func (r *callAddressResolver) address() (url, env string, cached bool, err error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	known := r.url != ""
-	if known {
-		return r.url, r.name, r.cached, nil
+	if r.url == "" {
+		if err := r.find(); err != nil {
+			return "", "", false, err
+		}
 	}
-	remembered := r.recall()
-	if remembered {
-		return r.url, r.name, true, nil
+	return r.url, r.name, r.cached, nil
+}
+
+func (r *callAddressResolver) find() error {
+	if r.recall() {
+		return nil
 	}
-	if err := r.lookup(); err != nil {
-		return "", "", false, err
-	}
-	return r.url, r.name, false, nil
+	return r.lookup()
 }
 
 func (r *callAddressResolver) recall() bool {

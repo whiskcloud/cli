@@ -1,6 +1,7 @@
 package whisk
 
 import (
+	"errors"
 	"fmt"
 	"net/url"
 	"slices"
@@ -122,4 +123,9 @@ func moveFailure(m api.AppMove, page string) error {
 		return nil
 	}
 	return moveFailed(m, page)
+}
+
+func refusedAgentCall(err error) bool {
+	var ae *api.Error
+	return errors.As(err, &ae) && refusedAsAgent(ae)
 }

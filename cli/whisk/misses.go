@@ -294,8 +294,8 @@ func fromClient(m apitypes.CLIMiss, version, os, arch, agent string, terminal bo
 		Version: version, OS: os, Arch: arch, Agent: agent, Terminal: terminal}
 }
 
-func onlyGroups(runnable, hasSubcommands bool) bool {
-	return !runnable && hasSubcommands
+func missesSubcommand(runnable, hasSubcommands bool, word string) bool {
+	return !runnable && hasSubcommands && namesSubcommand(word)
 }
 
 func namesSubcommand(word string) bool {
@@ -304,4 +304,11 @@ func namesSubcommand(word string) bool {
 
 func argsAfterWord(n int) int {
 	return max(n-1, 0)
+}
+
+func missFlagOf(f *pflag.Flag) missFlag {
+	if f == nil {
+		return missFlag{}
+	}
+	return missFlag{name: f.Name, known: true, takesValue: f.NoOptDefVal == ""}
 }

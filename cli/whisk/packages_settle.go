@@ -99,8 +99,6 @@ func commandsFor(ecosystem string, ps []supply.Problem, cutoff time.Time) [][]st
 
 func editsLock(s settleStep) bool { return s.Ecosystem == supply.NPM }
 
-func restoresLock(s settleStep, failed []settleFailure) bool { return editsLock(s) && len(failed) > 0 }
-
 func npmKeysToDrop(entries map[string]npmEntry, drop []supply.Package) []string {
 	gone := lo.SliceToMap(drop, func(p supply.Package) (string, bool) { return p.Key(), true })
 	return lo.Filter(slices.Sorted(maps.Keys(entries)), func(key string, _ int) bool {
@@ -213,10 +211,12 @@ func ecosystemNamed(word string) (string, bool) {
 	return e, ok
 }
 
-func unknownEcosystem(word string) (packageRefusal, bool) {
-	_, ok := ecosystemNamed(word)
-	return packageRefusal{Code: "INVALID_REQUEST", Message: "whisk packages ready does not know the registry " + word + ".",
-		Fix: "Name npm, cargo or pypi, then the package: whisk packages ready cargo chrono."}, !ok
+func unknownEcosystem(word string) error {
+	if _, ok := ecosystemNamed(word); ok {
+		return nil
+	}
+	return refusal(packageRefusal{Code: "INVALID_REQUEST", Message: "whisk packages ready does not know the registry " + word + ".",
+		Fix: "Name npm, cargo or pypi, then the package: whisk packages ready cargo chrono."})
 }
 
 type readyVersion struct {
@@ -230,11 +230,14 @@ func readyVersions(rs []supply.Release, cutoff time.Time) []readyVersion {
 	})
 }
 
-func readyRefusal(ecosystem, name string, ready []readyVersion, days int) (packageRefusal, bool) {
-	return packageRefusal{Code: supply.CodeTooNew,
+func readyRefusal(ecosystem, name string, ready []readyVersion, days int) error {
+	if len(ready) > 0 {
+		return nil
+	}
+	return refusal(packageRefusal{Code: supply.CodeTooNew,
 		Message: fmt.Sprintf("%s %s has no release published %d days ago or more.", ecosystem, name, days),
 		Fix:     "Wait until its first release is a week old, or pick another package.",
-		Details: map[string]any{"ecosystem": ecosystem, "name": name, "days": days}}, len(ready) == 0
+		Details: map[string]any{"ecosystem": ecosystem, "name": name, "days": days}})
 }
 
 func readySummary(ecosystem, name string, ready []readyVersion, days int) map[string]any {

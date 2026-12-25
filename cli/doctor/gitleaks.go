@@ -2,12 +2,10 @@ package doctor
 
 import (
 	"cmp"
-	"fmt"
 	"slices"
 	"strings"
 
 	"github.com/samber/lo"
-	"github.com/spf13/viper"
 	"github.com/zricethezav/gitleaks/v8/config"
 	"github.com/zricethezav/gitleaks/v8/report"
 )
@@ -16,27 +14,6 @@ type secretHit struct {
 	Rule string
 	File string
 	Line int
-}
-
-func gitleaksConfig(src string) (config.Config, error) {
-	if c, ok := configs.Load(src); ok {
-		return c.(config.Config), nil
-	}
-	v := viper.New()
-	v.SetConfigType("toml")
-	if err := v.ReadConfig(strings.NewReader(src)); err != nil {
-		return config.Config{}, fmt.Errorf(".gitleaks.toml: %v", err)
-	}
-	var vc config.ViperConfig
-	if err := v.Unmarshal(&vc); err != nil {
-		return config.Config{}, fmt.Errorf(".gitleaks.toml: %v", err)
-	}
-	cfg, err := vc.Translate()
-	if err != nil {
-		return config.Config{}, fmt.Errorf(".gitleaks.toml: %v", err)
-	}
-	configs.Store(src, cfg)
-	return cfg, nil
 }
 
 func gitleaksSource(r Repo) string {

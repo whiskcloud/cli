@@ -56,6 +56,8 @@ func admitted(closed bool, read int64, p []byte) []byte {
 	return p[:min(int64(len(p)), MaxMetered-read)]
 }
 
+func lineOverlong(already bool, held, more int) bool { return already || held+more > MaxEventLine }
+
 func eventData(line []byte) ([]byte, bool) {
 	rest, ok := bytes.CutPrefix(bytes.TrimRight(line, "\r"), []byte("data:"))
 	if !ok {

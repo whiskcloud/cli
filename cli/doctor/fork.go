@@ -90,16 +90,6 @@ type recordsRead struct {
 	err     error
 }
 
-func forkRecords(r Repo) ([]custom.Change, map[string][]custom.Problem) {
-	files := map[string][]byte{}
-	for _, f := range r.Files {
-		if custom.InChanges(f.Path) {
-			files[f.Path] = recordContent(f)
-		}
-	}
-	return custom.Records(files)
-}
-
 func recordContent(f File) []byte {
 	switch {
 	case f.Size > custom.RecordMax:
@@ -108,4 +98,8 @@ func recordContent(f File) []byte {
 		return []byte{0}
 	}
 	return f.Content
+}
+
+func recordSources(files []File) map[string][]byte {
+	return lo.SliceToMap(over.Keep(files, func(f File) bool { return custom.InChanges(f.Path) }), func(f File) (string, []byte) { return f.Path, recordContent(f) })
 }

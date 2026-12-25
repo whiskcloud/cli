@@ -73,12 +73,18 @@ func engineFailure(what, why string) *output.Error {
 	return output.New("PLATFORM_UNAVAILABLE", "Whisk's "+what+" could not be downloaded: "+why, "Run whisk dev again; if it fails the same way, report it with whisk feedback --kind bug.", nil)
 }
 
-func noDigestWhy(named string) (string, bool) {
-	return "the platform named no digest for it.", named == ""
+func digestUnnamed(what, named string) error {
+	if named != "" {
+		return nil
+	}
+	return engineFailure(what, "the platform named no digest for it.")
 }
 
-func mismatchWhy(computed, named string) (string, bool) {
-	return "what arrived is not what the platform named.", computed != named
+func engineMismatch(what, computed, named string) error {
+	if computed == named {
+		return nil
+	}
+	return engineFailure(what, "what arrived is not what the platform named.")
 }
 
 func matchingDigest(computed, recorded string) string {

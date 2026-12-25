@@ -67,7 +67,14 @@ func (d *describer) describe(t reflect.Type) int {
 	return at
 }
 
+var spelledTypes = map[reflect.Type]shape{
+	reflect.TypeFor[time.Time]():       {instant: true},
+	reflect.TypeFor[json.RawMessage](): {raw: true},
+	reflect.TypeFor[typeParam]():       {param: true},
+}
+
 func (d *describer) facts(t reflect.Type) shape {
+	known := spelledTypes[t]
 	alias, aliased := d.names[t]
 	enum, isEnum := d.enums[t]
 	kind := t.Kind()
@@ -76,9 +83,9 @@ func (d *describer) facts(t reflect.Type) shape {
 		name:    t.Name(),
 		pkg:     t.PkgPath(),
 		text:    t.String(),
-		instant: t == reflect.TypeFor[time.Time](),
-		raw:     t == reflect.TypeFor[json.RawMessage](),
-		param:   t == reflect.TypeFor[typeParam](),
+		instant: known.instant,
+		raw:     known.raw,
+		param:   known.param,
 		isEnum:  isEnum,
 		enum:    enum,
 		aliased: aliased,

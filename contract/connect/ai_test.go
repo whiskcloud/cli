@@ -233,3 +233,15 @@ func TestMeterBounds(t *testing.T) {
 }
 
 func jsonUnmarshal(src string, v any) error { return json.Unmarshal([]byte(src), v) }
+
+func TestLineOverlong(t *testing.T) {
+	for _, c := range []struct {
+		already    bool
+		held, more int
+		want       bool
+	}{{false, MaxEventLine - 1, 1, false}, {false, MaxEventLine, 1, true}, {true, 0, 1, true}} {
+		if got := lineOverlong(c.already, c.held, c.more); got != c.want {
+			t.Errorf("lineOverlong(%v, %d, %d) = %v", c.already, c.held, c.more, got)
+		}
+	}
+}

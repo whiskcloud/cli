@@ -105,16 +105,15 @@ func (s *session) restore(o restoreOptions) error {
 	if startErr != nil {
 		return wrap(startErr)
 	}
-	follow := o.Wait && !restoreEnded(started.Status)
-	r, followErr := s.followedRestore(follow, client, org, app, started)
+	r, followErr := s.followedRestore(o.Wait, client, org, app, started)
 	if followErr != nil {
 		return wrap(followErr)
 	}
 	return s.restoreResult(org, app, r, restoreBlocks(r))
 }
 
-func (s *session) followedRestore(follow bool, client *api.Client, org, app string, started api.Restore) (api.Restore, error) {
-	if !follow {
+func (s *session) followedRestore(wait bool, client *api.Client, org, app string, started api.Restore) (api.Restore, error) {
+	if !restoreFollowed(wait, started.Status) {
 		return started, nil
 	}
 	return followRestore(s.ctx, client, org, app, started.ID, s.env.Stderr, restorePoll)

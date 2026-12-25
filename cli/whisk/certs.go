@@ -12,11 +12,11 @@ func platformStore(goos string) bool {
 	return goos == "windows" || goos == "darwin" || goos == "ios"
 }
 
-func extraRootSources(goos, file, dirs string) (bool, []string, []string) {
+func extraRootSources(goos, file, dirs string) rootSources {
 	if !platformStore(goos) || (file == "" && dirs == "") {
-		return false, nil, nil
+		return rootSources{}
 	}
-	return true, lo.Compact([]string{file}), lo.Compact(filepath.SplitList(dirs))
+	return rootSources{Use: true, Files: lo.Compact([]string{file}), Dirs: lo.Compact(filepath.SplitList(dirs))}
 }
 
 func certFilesIn(dir string, entries []os.DirEntry) []string {
@@ -25,4 +25,9 @@ func certFilesIn(dir string, entries []os.DirEntry) []string {
 
 func poolUsable(pool *x509.CertPool, err error) bool {
 	return err == nil && pool != nil
+}
+
+type rootSources struct {
+	Use         bool
+	Files, Dirs []string
 }

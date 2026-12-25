@@ -32,14 +32,18 @@ func updateResult(current, served, exe, signature string) map[string]any {
 	return map[string]any{"current": current, "latest": served, "path": exe, "signature": signature}
 }
 
-func signatureRefusal(base string, sigFound bool, verifyErr error) *output.Error {
-	switch {
-	case !sigFound:
-		return output.New("UPDATE_FAILED", "The platform serves no SHA256SUMS.sig, and this build requires a signed release.", "Do not install an unsigned release; the whisk you have keeps working. Report it with whisk feedback --kind bug --code UPDATE_FAILED.", map[string]any{"url": base + "/SHA256SUMS.sig"})
-	case verifyErr != nil:
-		return output.New("UPDATE_FAILED", "The release is not signed by the keys this build trusts: "+verifyErr.Error(), "Do not install it. If the key was rotated, reinstall with the install script from https://github.com/Whisk-Hosting/cli/releases/latest/download/install.sh (install.ps1 on Windows); otherwise report it with whisk feedback --kind bug --code UPDATE_FAILED.", map[string]any{"url": base + "/SHA256SUMS.sig"})
+func signatureRefusal(base string, verifyErr error) *output.Error {
+	if verifyErr == nil {
+		return nil
 	}
-	return nil
+	return output.New("UPDATE_FAILED", "The release is not signed by the keys this build trusts: "+verifyErr.Error(), "Do not install it. If the key was rotated, reinstall with the install script from https://github.com/Whisk-Hosting/cli/releases/latest/download/install.sh (install.ps1 on Windows); otherwise report it with whisk feedback --kind bug --code UPDATE_FAILED.", map[string]any{"url": base + "/SHA256SUMS.sig"})
+}
+
+func signatureUnread(base string, err error) error {
+	if isNotFound(err) {
+		return output.New("UPDATE_FAILED", "The platform serves no SHA256SUMS.sig, and this build requires a signed release.", "Do not install an unsigned release; the whisk you have keeps working. Report it with whisk feedback --kind bug --code UPDATE_FAILED.", map[string]any{"url": base + "/SHA256SUMS.sig"})
+	}
+	return err
 }
 
 func needsMLDSA(prior error, key string) bool { return prior == nil && key != "" }
@@ -161,3 +165,5 @@ func selfUpdateCommand(run func(*cobra.Command, []string) error) *cobra.Command 
 		RunE:  run,
 	}
 }
+
+func ReleaseBuild() bool { return Version != "dev" }

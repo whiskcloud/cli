@@ -11,6 +11,7 @@ import (
 	"slices"
 
 	"github.com/whisk-run/cli/internal/safefile"
+	"github.com/whisk-run/cli/scaffold"
 )
 
 func (s *fileSet) add(name string, set map[string]File) {
@@ -34,6 +35,27 @@ func (s *fileSet) names() []string {
 	defer s.mu.Unlock()
 	return slices.Collect(maps.Keys(s.byName))
 }
+
+func add(name string, set map[string]File) {
+	held := files
+	held.add(name, set)
+}
+
+func Files(name string) (map[string]File, bool) {
+	folder, ok := Names[name]
+	if !ok {
+		return nil, false
+	}
+	held := files
+	return held.get(folder)
+}
+
+func List() []string {
+	held := files
+	return slices.Sorted(slices.Values(slices.Concat(held.names(), slices.Collect(maps.Keys(Remote)))))
+}
+
+func RenameManifest(src, slug string) string { return renamed(src, scaffold.ManifestName(slug)) }
 
 func Write(dir, name, slug string) ([]string, error) {
 	tf, ok := Files(name)

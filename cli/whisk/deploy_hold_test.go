@@ -57,3 +57,24 @@ func TestUnsettled(t *testing.T) {
 		}
 	}
 }
+
+func TestSettlesOn(t *testing.T) {
+	now := time.Date(2026, 9, 1, 10, 0, 0, 0, time.UTC)
+	held := api.Deploy{Hold: &apitypes.UpdateHold{State: apitypes.UpdateHoldHeld}}
+	for _, c := range []struct {
+		name     string
+		d        api.Deploy
+		done     bool
+		deadline time.Time
+		want     bool
+	}{
+		{"still held", held, false, now.Add(time.Second), true},
+		{"asked for the last time", held, true, now.Add(time.Second), false},
+		{"nothing left to settle", api.Deploy{}, false, now.Add(time.Second), false},
+		{"out of time", held, false, now, false},
+	} {
+		if got := settlesOn(c.d, c.done, now, c.deadline); got != c.want {
+			t.Errorf("%s: %v", c.name, got)
+		}
+	}
+}

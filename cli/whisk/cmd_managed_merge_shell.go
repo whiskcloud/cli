@@ -301,17 +301,12 @@ func (s *session) cleanForMerge() error {
 	if err != nil {
 		return err
 	}
-	merging := head.OK()
-	if merging {
+	if head.OK() {
 		return mergeUnderWay()
 	}
 	res, err := s.gitRun(nil, "status", "--porcelain", "--untracked-files=all")
-	if err != nil {
-		return err
-	}
-	listed := res.OK()
-	if !listed {
-		return gitFailed("git status", res)
+	if fault := gitFault("git status", res, err); fault != nil {
+		return fault
 	}
 	if dirty := uncommittedFiles(res.Stdout); dirty != nil {
 		return dirty

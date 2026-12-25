@@ -2,6 +2,7 @@ package whisk
 
 import (
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -99,5 +100,18 @@ func TestFollowLine(t *testing.T) {
 	m.Step = apitypes.MoveStepSwitch
 	if got := followLine(m); got != "move: running, switch" {
 		t.Errorf("followLine = %q", got)
+	}
+}
+
+func TestRefusedAgentCall(t *testing.T) {
+	human := &api.Error{Code: "AGENT_CATEGORY", Details: map[string]any{"required": "human"}}
+	for _, c := range []struct {
+		name string
+		err  error
+		want bool
+	}{{"an agent refused", fmt.Errorf("move: %w", human), true}, {"another refusal", &api.Error{Code: "NOT_FOUND"}, false}, {"no answer", errors.New("late"), false}} {
+		if got := refusedAgentCall(c.err); got != c.want {
+			t.Errorf("%s: %v", c.name, got)
+		}
 	}
 }

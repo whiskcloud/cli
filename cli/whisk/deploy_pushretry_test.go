@@ -33,3 +33,13 @@ func TestPushRetry(t *testing.T) {
 		})
 	}
 }
+
+func TestRetryWaitLeavesAPushThatWorked(t *testing.T) {
+	stderr := "fatal: unable to access 'https://git.whisk.run/a/b.git/': Could not resolve host: git.whisk.run\n"
+	if wait, again := retryWait(gitcmd.Result{ExitCode: 128, Stderr: stderr}, time.Second, 1); !again || wait != pushRetries[0] {
+		t.Errorf("a push that did not reach the platform: %s %v", wait, again)
+	}
+	if _, again := retryWait(gitcmd.Result{Stderr: stderr}, time.Second, 1); again {
+		t.Error("a push that worked is not sent again")
+	}
+}

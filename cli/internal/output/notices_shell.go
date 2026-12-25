@@ -14,11 +14,7 @@ func (n *SecurityNotices) Add(v string) {
 	}
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	known := slices.Contains(n.seen, v)
-	if known {
-		return
-	}
-	n.seen = slices.Concat(n.seen, []string{v})
+	n.seen = withNotice(n.seen, v)
 }
 
 func (n *SecurityNotices) All() []string {
