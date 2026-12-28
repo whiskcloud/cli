@@ -322,6 +322,19 @@ it is urgent.
 {"error":{"code":"ORG_UNDER_REVIEW","message":"acme is paused while Whisk reviews it.","fix":"Nothing to do: the owners were emailed what the check found. Whisk reviews every held business within 24 hours and releases it if the check was wrong. Write to support@whisk.run if it is urgent.","docs":"https://skill.whisk.run/errors/ORG_UNDER_REVIEW","details":{"org":"acme"}}}
 ```
 
+## DEPLOYS_PAUSED
+
+Status: 503 · Surface: api, git, deploy
+
+When: Whisk paused every deploy while it deals with a problem of its own. Apps keep running what
+they run, and a deploy already under way waits and goes on by itself.
+
+Fix: Nothing to do in the app: push again in a while.
+
+```json
+{"error":{"code":"DEPLOYS_PAUSED","message":"Deploys are paused across Whisk while a problem is dealt with. Your apps keep running.","fix":"Nothing to do in the app: push again in a while.","docs":"https://skill.whisk.run/errors/DEPLOYS_PAUSED","details":{}}}
+```
+
 ## ACCOUNT_BANNED
 
 Status: 403 · Surface: api, auth
