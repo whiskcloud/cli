@@ -5,6 +5,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"os"
@@ -47,12 +48,16 @@ func boundedStoreCall(parent context.Context, c *minio.Client, bucket string, as
 
 func storeCall(ctx context.Context, c *minio.Client, bucket string, ask storeAsk) error {
 	switch ask.op {
-	case "put":
-		body := bytes.NewReader([]byte("canary"))
-		_, err := c.PutObject(ctx, bucket, ask.name, body, 6, minio.PutObjectOptions{ContentType: "text/plain"})
+	case "put", "over":
+		body := []byte(storeBody(ask.op))
+		_, err := c.PutObject(ctx, bucket, ask.name, bytes.NewReader(body), int64(len(body)), minio.PutObjectOptions{ContentType: "text/plain"})
 		return err
 	case "get":
-		return readObject(ctx, c, bucket, ask.name)
+		_, err := readObject(ctx, c, bucket, ask.name)
+		return err
+	case "whole":
+		held, err := readObject(ctx, c, bucket, ask.name)
+		return errors.Join(err, storeWhole(held, err))
 	case "delete":
 		return c.RemoveObject(ctx, bucket, ask.name, minio.RemoveObjectOptions{})
 	default:
@@ -60,14 +65,13 @@ func storeCall(ctx context.Context, c *minio.Client, bucket string, ask storeAsk
 	}
 }
 
-func readObject(ctx context.Context, c *minio.Client, bucket, name string) error {
+func readObject(ctx context.Context, c *minio.Client, bucket, name string) ([]byte, error) {
 	o, err := c.GetObject(ctx, bucket, name, minio.GetObjectOptions{})
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer o.Close()
-	_, copied := io.Copy(io.Discard, o)
-	return copied
+	return io.ReadAll(o)
 }
 
 func listObjects(ctx context.Context, c *minio.Client, bucket, prefix string) error {

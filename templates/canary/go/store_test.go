@@ -35,3 +35,19 @@ func TestStoreAsks(t *testing.T) {
 		t.Errorf("storeAsks = %v, want %v", got, want)
 	}
 }
+
+func TestStoreWholeTellsAFileWrittenOver(t *testing.T) {
+	for _, tc := range []struct {
+		held    string
+		failure error
+		whole   bool
+	}{
+		{storeBody("put"), nil, true},
+		{storeBody("over"), nil, false},
+		{"", errors.New("not read"), true},
+	} {
+		if err := storeWhole([]byte(tc.held), tc.failure); (err == nil) != tc.whole {
+			t.Errorf("storeWhole(%q, %v) = %v", tc.held, tc.failure, err)
+		}
+	}
+}

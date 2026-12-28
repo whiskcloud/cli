@@ -202,8 +202,23 @@ func unanswered(err error) map[string]any {
 type storeAsk struct{ op, name string }
 
 func storeAsks(q url.Values) []storeAsk {
-	asks := []storeAsk{{"put", q.Get("put")}, {"get", q.Get("get")}, {"delete", q.Get("delete")}, {"list", q.Get("list")}}
+	asks := []storeAsk{{"put", q.Get("put")}, {"get", q.Get("get")}, {"delete", q.Get("delete")}, {"list", q.Get("list")},
+		{"over", q.Get("over")}, {"whole", q.Get("whole")}}
 	return slices.DeleteFunc(asks, func(a storeAsk) bool { return a.name == "" })
+}
+
+func storeBody(op string) string {
+	if op == "over" {
+		return "changed"
+	}
+	return "canary"
+}
+
+func storeWhole(held []byte, failure error) error {
+	if failure != nil || string(held) == storeBody("put") {
+		return nil
+	}
+	return errors.New("the file holds " + strconv.Quote(string(held)))
 }
 
 type syncAsk struct {
