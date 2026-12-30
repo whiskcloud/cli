@@ -548,6 +548,10 @@
       "usage": "a header to send, \"Name: value\"; repeatable"
      },
      {
+      "name": "--method string",
+      "usage": "the method, when it is not given before the path"
+     },
+     {
       "name": "--output string",
       "usage": "save the answer's body to this file instead of printing it"
      },

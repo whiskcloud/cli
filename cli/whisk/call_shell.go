@@ -30,10 +30,11 @@ import (
 
 func callCmd(s *session) *cobra.Command {
 	c := callCommand(func(cmd *cobra.Command, args []string) error { return s.runCall(callOptionsOf(cmd.Flags()), args) })
-	c.Flags().String("data", "", "the body: JSON text, @file to read a file, or - for stdin (or --body)")
+	c.Flags().StringP("data", "d", "", "the body: JSON text, @file to read a file, or - for stdin (or --body)")
 	c.Flags().StringP("output", "o", "", "save the answer's body to this file instead of printing it")
 	c.Flags().SetNormalizeFunc(bodyIsData)
-	c.Flags().StringArray("header", nil, `a header to send, "Name: value"; repeatable`)
+	c.Flags().StringP("method", "X", "", "the method, when it is not given before the path")
+	c.Flags().StringArrayP("header", "H", nil, `a header to send, "Name: value"; repeatable`)
 	c.Flags().String("env", "", "the environment; production when omitted")
 	c.Flags().Duration("timeout", 60*time.Second, "how long to wait for each answer, a sleeping app's wake included")
 	c.Flags().String("batch", "", "a file of requests, one JSON object per line, or - for stdin")
@@ -46,18 +47,18 @@ func callOptionsOf(flags *pflag.FlagSet) callOptions {
 	headers, _ := flags.GetStringArray("header")
 	timeout, _ := flags.GetDuration("timeout")
 	parallel, _ := flags.GetInt("parallel")
-	return callOptions{Data: text("data"), Environment: text("env"), Batch: text("batch"), Output: text("output"), Headers: headers, Timeout: timeout, Parallel: parallel}
+	return callOptions{Method: text("method"), Data: text("data"), Environment: text("env"), Batch: text("batch"), Output: text("output"), Headers: headers, Timeout: timeout, Parallel: parallel}
 }
 
 func (s *session) runCall(o callOptions, args []string) error {
-	batching := o.Batch != ""
+	batching, asked := o.Batch != "", callArgs(o.Method, args)
 	if batching {
-		return s.runCallBatch(o, args)
+		return s.runCallBatch(o, asked)
 	}
-	if refused := validateCallArgs(args, o.Timeout); refused != nil {
+	if refused := validateCallArgs(asked, o.Timeout); refused != nil {
 		return refused
 	}
-	return s.runCallOne(o, args[0], args[1])
+	return s.runCallOne(o, asked[0], asked[1])
 }
 
 func (s *session) runCallBatch(o callOptions, args []string) error {

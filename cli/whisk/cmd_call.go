@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/url"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -295,10 +296,10 @@ edge's own refusals keep their code (AGENT_CATEGORY, TOKEN_SCOPE, TOKEN_SIGNATUR
 }
 
 type callOptions struct {
-	Data, Environment, Batch, Output string
-	Headers                          []string
-	Timeout                          time.Duration
-	Parallel                         int
+	Method, Data, Environment, Batch, Output string
+	Headers                                  []string
+	Timeout                                  time.Duration
+	Parallel                                 int
 }
 
 func timeoutProblem(timeout time.Duration) *output.Error {
@@ -306,6 +307,10 @@ func timeoutProblem(timeout time.Duration) *output.Error {
 		return nil
 	}
 	return output.New("INVALID_REQUEST", "--timeout must be more than 0 and at most 10m.", "Pass a duration such as 60s.", map[string]any{"timeout": timeout.String()})
+}
+
+func callArgs(method string, args []string) []string {
+	return slices.Concat(lo.Ternary(method == "", nil, []string{method}), args)
 }
 
 func validateBatchArgs(args []string, data string, headers []string, parallel int, timeout time.Duration) *output.Error {

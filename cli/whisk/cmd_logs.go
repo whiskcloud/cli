@@ -279,8 +279,9 @@ arrives. --raw is for a person: each JSON line as the object the app wrote.`,
 
 func errorGroupsCommand(run func(*cobra.Command, []string) error) *cobra.Command {
 	return &cobra.Command{
-		Use:   "errors [CODE]",
-		Short: "Error groups the app reported, or the meaning of one platform error code",
+		Aliases: []string{"explain"},
+		Use:     "errors [CODE]",
+		Short:   "Error groups the app reported, or the meaning of one platform error code",
 		Long: `With no argument, the app's error groups: what broke, how often, and when it was last
 seen. With a code (upper case, like BUILD_FAILED), the platform's explanation of that code and how
 to fix it. whisk errors show <id> opens one group by the id the list shows: the stack, the request

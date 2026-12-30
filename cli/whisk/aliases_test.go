@@ -32,6 +32,7 @@ func TestWordsAgentsReachFor(t *testing.T) {
 		"builds log":   "whisk deploys log",
 		"deploys logs": "whisk deploys log",
 		"connection":   "whisk connections",
+		"explain":      "whisk errors",
 	} {
 		c, _, err := root.Find(strings.Fields(typed))
 		if err != nil || c.CommandPath() != want {
@@ -42,7 +43,7 @@ func TestWordsAgentsReachFor(t *testing.T) {
 		t.Errorf("-q is %v, want --quiet", f)
 	}
 	call, _, _ := root.Find([]string{"call"})
-	if err := call.ParseFlags([]string{"--body", `{"a":1}`, "-o", "out.json"}); err != nil {
+	if err := call.ParseFlags([]string{"--body", `{"a":1}`, "-o", "out.json", "-X", "POST", "-H", "Accept: text/html"}); err != nil {
 		t.Fatal(err)
 	}
 	if v, _ := call.Flags().GetString("data"); v != `{"a":1}` {
@@ -50,6 +51,21 @@ func TestWordsAgentsReachFor(t *testing.T) {
 	}
 	if v, _ := call.Flags().GetString("output"); v != "out.json" {
 		t.Errorf("-o set --output to %q", v)
+	}
+}
+
+func TestCallArgs(t *testing.T) {
+	for _, c := range []struct {
+		method     string
+		args, want []string
+	}{
+		{"", []string{"GET", "/a"}, []string{"GET", "/a"}},
+		{"POST", []string{"/a"}, []string{"POST", "/a"}},
+		{"POST", []string{"GET", "/a"}, []string{"POST", "GET", "/a"}},
+	} {
+		if got := callArgs(c.method, c.args); !slices.Equal(got, c.want) {
+			t.Errorf("callArgs(%q, %v) = %v, want %v", c.method, c.args, got, c.want)
+		}
 	}
 }
 
