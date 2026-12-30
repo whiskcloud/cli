@@ -60,6 +60,7 @@ func logsCmd(s *session) *cobra.Command {
 	f.BoolP("follow", "f", false, "keep the stream open and print lines as they arrive")
 	f.Bool("raw", false, "print each JSON line as the object the app wrote (for a person piping into jq; --json gives every line with its time and stream)")
 	f.String("since", "1h", "how far back to read: 30m, 6h, 7d, or an RFC 3339 time")
+	f.String("until", "", "only lines before this: 30m, 6h, 7d ago, or an RFC 3339 time")
 	f.String("env", "", "one environment: production or preview:<branch>")
 	f.String("grep", "", "free text, or field=value for a field of a JSON line")
 	f.Int("limit", 200, "how many lines to read when not following")
@@ -76,7 +77,7 @@ func (s *session) readLogs(flags *pflag.FlagSet) error {
 	follow, _ := flags.GetBool("follow")
 	raw, _ := flags.GetBool("raw")
 	limit, _ := flags.GetInt("limit")
-	q := api.LogQuery{Env: text("env"), Grep: text("grep"), Since: text("since"), Limit: limit}
+	q := api.LogQuery{Env: text("env"), Grep: text("grep"), Since: text("since"), Until: text("until"), Limit: limit}
 	if follow {
 		return s.followLogs(client, org, app, q, raw)
 	}
@@ -84,9 +85,8 @@ func (s *session) readLogs(flags *pflag.FlagSet) error {
 	if err != nil {
 		return wrap(err)
 	}
-	lines := orEmpty(found)
-	s.printer.Result(map[string]any{"org": org, "app": app, "lines": lines}, func(w io.Writer) {
-		_, _ = io.WriteString(w, logsView(localZone(), lines, raw))
+	s.printer.Result(logsResult(org, app, found), func(w io.Writer) {
+		_, _ = io.WriteString(w, logsView(localZone(), found, raw))
 	})
 	return nil
 }

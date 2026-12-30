@@ -24,6 +24,7 @@ type ListErrorsQuery struct {
 type GetLogsQuery struct {
 	Env        string `query:"env"`
 	Limit      int    `query:"limit"`
+	Partial    string `query:"partial"`
 	Q          string `query:"q"`
 	Since      string `query:"since"`
 	Stream     string `query:"stream"`

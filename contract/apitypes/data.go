@@ -404,7 +404,8 @@ type LogLine struct {
 }
 
 type LogPage struct {
-	Items []LogLine `json:"items"`
+	Items      []LogLine  `json:"items"`
+	SearchedTo *time.Time `json:"searched_to,omitempty"`
 }
 
 type LogHour struct {

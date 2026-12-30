@@ -17,11 +17,21 @@ import (
 	"github.com/whisk-run/contract/apitypes"
 )
 
-func logsView(loc *time.Location, lines []api.LogLine, raw bool) string {
-	if len(lines) == 0 {
+func logsResult(org, app string, page apitypes.LogPage) map[string]any {
+	out := map[string]any{"org": org, "app": app, "lines": orEmpty(page.Items)}
+	return lo.Ternary(page.SearchedTo == nil, out, lo.Assign(out, map[string]any{"searched_to": page.SearchedTo}))
+}
+
+func logsView(loc *time.Location, page apitypes.LogPage, raw bool) string {
+	lines := strings.Join(lo.Map(page.Items, func(l api.LogLine, _ int) string { return formatLine(loc, l, raw) + "\n" }), "")
+	switch {
+	case page.SearchedTo != nil:
+		at := page.SearchedTo.Format(time.RFC3339Nano)
+		return lines + fmt.Sprintf("The search ran out of time, so lines before %s are missing. For those, run it again with --until %s.\n", page.SearchedTo.In(loc).Format("2006-01-02 15:04:05"), at)
+	case lines == "":
 		return "Nothing in that window. The app prints to stdout and stderr; anything it prints appears here.\n"
 	}
-	return strings.Join(lo.Map(lines, func(l api.LogLine, _ int) string { return formatLine(loc, l, raw) + "\n" }), "")
+	return lines
 }
 
 func renderLogDestinations(loc *time.Location, list api.LogDestinations, page string) tabledText {

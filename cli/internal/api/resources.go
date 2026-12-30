@@ -262,12 +262,12 @@ type LogQuery struct {
 	Env   string
 	Grep  string
 	Since string
+	Until string
 	Limit int
 }
 
-func (c *Client) Logs(ctx context.Context, org, app string, q LogQuery) ([]LogLine, error) {
-	out, err := Send(ctx, c, endpoints.GetLogs, endpoints.GetLogsQuery{Env: q.Env, Q: q.Grep, Since: q.Since, Limit: max(q.Limit, 0)}, org, app)
-	return out.Items, err
+func (c *Client) Logs(ctx context.Context, org, app string, q LogQuery) (apitypes.LogPage, error) {
+	return Send(ctx, c, endpoints.GetLogs, endpoints.GetLogsQuery{Env: q.Env, Q: q.Grep, Since: q.Since, Until: q.Until, Limit: max(q.Limit, 0), Partial: "true"}, org, app)
 }
 
 func (c *Client) TailLogs(ctx context.Context, org, app string, q LogQuery, fn func([]LogLine) error) error {

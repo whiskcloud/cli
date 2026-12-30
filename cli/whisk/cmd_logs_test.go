@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/whisk-run/cli/internal/api"
+	"github.com/whisk-run/contract/apitypes"
 )
 
 func TestFormatLine(t *testing.T) {
@@ -40,5 +41,24 @@ func TestFormatLine(t *testing.T) {
 				t.Errorf("got  %q\nwant %q", got, c.want)
 			}
 		})
+	}
+}
+
+func TestLogsViewSaysWhereASearchStopped(t *testing.T) {
+	at := time.Date(2026, 10, 6, 3, 4, 5, 6, time.UTC)
+	line := api.LogLine{At: at, Line: "booted", Stream: "stdout"}
+	missing := "The search ran out of time, so lines before 2026-10-06 03:04:05 are missing. For those, run it again with --until 2026-10-06T03:04:05.000000006Z.\n"
+	for _, c := range []struct {
+		page apitypes.LogPage
+		want string
+	}{
+		{apitypes.LogPage{Items: []api.LogLine{line}}, "03:04:05.000  booted\n"},
+		{apitypes.LogPage{Items: []api.LogLine{line}, SearchedTo: &at}, "03:04:05.000  booted\n" + missing},
+		{apitypes.LogPage{SearchedTo: &at}, missing},
+		{apitypes.LogPage{}, "Nothing in that window. The app prints to stdout and stderr; anything it prints appears here.\n"},
+	} {
+		if got := logsView(time.UTC, c.page, false); got != c.want {
+			t.Errorf("got  %q\nwant %q", got, c.want)
+		}
 	}
 }

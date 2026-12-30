@@ -1668,6 +1668,10 @@
      {
       "name": "--since string",
       "usage": "how far back to read: 30m, 6h, 7d, or an RFC 3339 time"
+     },
+     {
+      "name": "--until string",
+      "usage": "only lines before this: 30m, 6h, 7d ago, or an RFC 3339 time"
      }
     ]
    },
