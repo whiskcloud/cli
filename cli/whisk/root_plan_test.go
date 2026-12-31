@@ -67,6 +67,8 @@ func TestInputFault(t *testing.T) {
 	}{
 		{"refused arguments show the usage", errors.New("accepts between 1 and 2 arg(s), received 0"), clone, "CLI_ERROR",
 			"whisk clone accepts between 1 and 2 arg(s), received 0.", "Run it as whisk clone <org>/<app> [directory]; whisk clone --help says more."},
+		{"a flag without its value shows the usage", errors.New("flag needs an argument: --confirm"), usageFacts{Has: true, Path: "whisk db query", Line: "whisk db query [--confirm <code>]"}, "CLI_ERROR",
+			"whisk db query: flag needs an argument: --confirm.", "Run it as whisk db query [--confirm <code>]; whisk db query --help says more."},
 		{"an unknown command points at update", errors.New(`unknown command "nosuch" for "whisk"`), usageFacts{}, "UNKNOWN_COMMAND",
 			`This whisk (v9) has no such command or flag: unknown command "nosuch" for "whisk".`, "Run whisk update to install the platform's current CLI"},
 		{"an unknown flag points at update", errors.New("unknown flag: --no-such-flag"), flagOn("whisk"), "UNKNOWN_COMMAND",
@@ -87,7 +89,7 @@ func TestInputFault(t *testing.T) {
 		}
 	}
 	other := errors.New("boom")
-	if got := inputFault(other, "v9", flagOn("whisk")); !errors.Is(got, other) {
+	if got := inputFault(other, "v9", usageFacts{}); !errors.Is(got, other) {
 		t.Errorf("any other error is left as it is: %v", got)
 	}
 	var fault *output.Error

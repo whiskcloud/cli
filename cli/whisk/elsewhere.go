@@ -53,7 +53,7 @@ type commandAlias struct {
 	Alias string
 }
 
-var wordsAgentsReachFor = map[string]string{"db query": "sql", "envs": "environments", "credentials": "rotations"}
+var wordsAgentsReachFor = map[string]string{"db query": "sql", "doctor": "check", "envs": "environments", "credentials": "rotations"}
 
 func aliasesFor(paths []string) []commandAlias {
 	return lo.FilterMap(paths, func(p string, _ int) (commandAlias, bool) {

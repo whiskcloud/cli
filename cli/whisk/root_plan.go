@@ -80,13 +80,18 @@ func inputFault(err error, version string, u usageFacts) error {
 	hint := cmp.Or(lo.Ternary(u.Has, flagHint(u.Path, unknownFlag(first)), ""), elsewhereOf(err))
 	switch {
 	case u.Has && u.Kind == apitypes.MissArgs:
-		return output.New("CLI_ERROR", u.Path+" "+strings.TrimSpace(first)+".",
-			"Run it as "+u.Line+"; "+u.Path+" --help says more.", map[string]any{"usage": u.Line})
+		return usageAnswer(u.Path+" "+strings.TrimSpace(first)+".", u)
+	case u.Has && !unknown:
+		return usageAnswer(u.Path+": "+strings.TrimSpace(first)+".", u)
 	case !unknown:
 		return err
 	}
 	return output.New("UNKNOWN_COMMAND", "This whisk ("+version+") has no such command or flag: "+strings.TrimSpace(first)+".",
 		lo.Ternary(hint != "", hint, "Run whisk update to install the platform's current CLI, then retry; run whisk --help for what this build offers."), map[string]any{"whisk_cli": version})
+}
+
+func usageAnswer(message string, u usageFacts) error {
+	return output.New("CLI_ERROR", message, "Run it as "+u.Line+"; "+u.Path+" --help says more.", map[string]any{"usage": u.Line})
 }
 
 func securityLines(notices []string, json bool) []string {
