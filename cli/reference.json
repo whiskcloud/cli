@@ -950,6 +950,10 @@
      {
       "name": "--limit int",
       "usage": "how many to show"
+     },
+     {
+      "name": "--status string",
+      "usage": "only deploys in this status, such as failed or live, among the newest 200 (default all)"
      }
     ]
    },
@@ -962,7 +966,7 @@
     "short": "Show one deploy with its phases"
    },
    {
-    "usage": "whisk deploys list [--env production|preview:\u003cbranch\u003e]",
+    "usage": "whisk deploys list [--env production|preview:\u003cbranch\u003e] [--status \u003cstatus\u003e]",
     "short": "List recent deploys, newest first",
     "flags": [
      {
@@ -972,6 +976,10 @@
      {
       "name": "--limit int",
       "usage": "how many to show"
+     },
+     {
+      "name": "--status string",
+      "usage": "only deploys in this status, such as failed or live, among the newest 200 (default all)"
      }
     ]
    },

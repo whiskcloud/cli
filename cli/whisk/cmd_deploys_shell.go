@@ -173,30 +173,36 @@ func askedDeployID(ctx context.Context, client *api.Client, org, app string, arg
 
 func deploysListCmd(s *session) *cobra.Command {
 	list := deploysListCommand(func(cmd *cobra.Command, args []string) error {
+		if err := deployStatusError(flagText(cmd, "status")); err != nil {
+			return err
+		}
 		client, org, app, err := s.appClient()
 		if err != nil {
 			return err
 		}
 		limit, _ := cmd.Flags().GetInt("limit")
 		envName, _ := cmd.Flags().GetString("env")
-		all, err := client.ListEnvDeploys(s.ctx, org, app, envName, limit)
+		wanted := flagText(cmd, "status")
+		listed, err := client.ListEnvDeploys(s.ctx, org, app, envName, deploysAsked(wanted, limit))
 		if err != nil {
 			return wrap(err)
 		}
+		all := deploysIn(listed, wanted, limit)
 		s.printer.Result(map[string]any{"org": org, "app": app, "deploys": all}, func(w io.Writer) {
-			s.printDeploys(w, all, envName)
+			s.printDeploys(w, all, noDeploysIn(wanted, envName))
 		})
 		return nil
 	})
 	list.Flags().Int("limit", 20, "how many to show")
 	list.Flags().String("env", "", "only this environment's deploys: production or preview:<branch> (default all)")
+	list.Flags().String("status", "", "only deploys in this status, such as failed or live, among the newest 200 (default all)")
 	return list
 }
 
-func (s *session) printDeploys(w io.Writer, all []api.Deploy, envName string) {
+func (s *session) printDeploys(w io.Writer, all []api.Deploy, nothing string) {
 	none := len(all) == 0
 	if none {
-		_, _ = io.WriteString(w, noDeploys(envName))
+		_, _ = io.WriteString(w, nothing)
 		return
 	}
 	s.printer.Table(w, []string{"DEPLOY", "STATUS", "ENV", "COMMIT", "BRANCH", "CHANGE", "BY", "WHEN", "WHY"}, deployRows(localZone(), all))
