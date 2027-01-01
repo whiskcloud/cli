@@ -1089,3 +1089,15 @@ Details: most schedules start on the hour or a round minute, so they all start t
 platform starts a cron whose minutes are all multiples of 5 up to a minute after its time, at a
 moment that changes each run; a schedule on an odd minute runs on time. A cron that runs every
 minute is left alone.
+
+## W183
+
+Level: warning
+Check: Node's heap is capped (`--max-old-space-size` in whisk.yaml or the Dockerfile) at less than a quarter of the memory the app has.
+Fix: Raise `--max-old-space-size` to about half of the app's memory, shared between its Node processes, or remove it and let Node choose.
+Safe fix: no
+
+Details: Node stops the app at its heap cap however much of the app's memory is free, and the
+people using it see errors until it has started again. A cap is usually left from before the app
+was given more memory. The app's memory is asked of the platform, so the rule is skipped when the
+directory is not bound to an app or the app is not running.

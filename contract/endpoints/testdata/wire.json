@@ -12685,6 +12685,9 @@
         "listing": {
           "$ref": "#/$defs/apitypes.ValidationListing"
         },
+        "memory_bytes": {
+          "type": "integer"
+        },
         "names": {
           "items": {
             "type": "string"

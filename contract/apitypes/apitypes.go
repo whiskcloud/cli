@@ -423,6 +423,7 @@ type Validation struct {
 	Calls       CallConsent        `json:"calls"`
 	Listing     *ValidationListing `json:"listing,omitempty"`
 	Names       []string           `json:"names,omitempty"`
+	MemoryBytes int64              `json:"memory_bytes,omitempty"`
 }
 
 type CallConsent struct {
