@@ -96,7 +96,7 @@ var deployMoves = map[Deploy][]Deploy{
 	DeploySwitching:      {DeployDraining, DeployLive, DeployFailed, DeploySuperseded},
 	DeployDraining:       {DeployLive, DeploySuperseded},
 	DeployLive:           {DeploySuperseded},
-	DeployBlocked:        {DeploySuperseded},
+	DeployBlocked:        {DeployCancelled, DeploySuperseded},
 	DeployFailed:         {},
 	DeployRolledBack:     {},
 	DeployCancelled:      {},

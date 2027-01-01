@@ -3311,6 +3311,9 @@
         "ai": {
           "$ref": "#/$defs/apitypes.ConnectionAI"
         },
+        "declined": {
+          "type": "boolean"
+        },
         "elsewhere": {
           "additionalProperties": {
             "items": {
@@ -4645,6 +4648,17 @@
       },
       "required": [
         "name"
+      ],
+      "type": "object"
+    },
+    "apitypes.DeclineConnectionRequest": {
+      "properties": {
+        "spec_hash": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "spec_hash"
       ],
       "type": "object"
     },
@@ -15872,6 +15886,14 @@
       },
       "body": {
         "$ref": "#/$defs/apitypes.ConnectionCallRequest"
+      }
+    },
+    "POST /v1/orgs/{org}/apps/{app}/connections/{name}/decline": {
+      "answer": {
+        "$ref": "#/$defs/apitypes.Connection"
+      },
+      "body": {
+        "$ref": "#/$defs/apitypes.DeclineConnectionRequest"
       }
     },
     "POST /v1/orgs/{org}/apps/{app}/connections/{name}/grant": {

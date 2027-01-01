@@ -164,7 +164,7 @@ var baseWire = []any{
 	named{"ConnectionSummary", connect.Summary{}}, named{"ConnectionOperationSummary", connect.SummaryOperation{}},
 	named{"ConnectionSecretUse", connect.Use{}}, named{"ConnectionOperation", connect.Operation{}}, GrantNeeded{}, GrantAI{}, ConnectionGrant{}, Connection{}, ConnectionKeypair{},
 	named{"ConnectionAISummary", connect.AISummary{}}, named{"ConnectionAIPart", connect.AIPart{}}, ConnectionAI{}, AIWindow{}, AIUnreadable{},
-	named{"SpendCap", connect.SpendCap{}}, GrantConnectionRequest{}, SpendCapRequest{}, ConnectionLimitsRequest{}, ConnectionStateRequest{}, ConnectionsChanged{},
+	named{"SpendCap", connect.SpendCap{}}, GrantConnectionRequest{}, DeclineConnectionRequest{}, SpendCapRequest{}, ConnectionLimitsRequest{}, ConnectionStateRequest{}, ConnectionsChanged{},
 	named{"ConnectionSignInSummary", connect.SignInSummary{}}, ConnectionSignIn{}, SignInRequest{}, SignInStart{},
 	GrantRef{}, KeyValue{}, ApproveDeployRequest{}, ApprovedDeploy{}, ConfirmCodeRequest{}, ConfirmCode{}, ConfirmRequest{}, Confirmed{},
 	GitHubRepo{}, GitHubInstallation{}, GitHubOverview{},

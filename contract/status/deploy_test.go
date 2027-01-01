@@ -92,7 +92,7 @@ func TestDeployMoves(t *testing.T) {
 				t.Errorf("%s moves to %q, which is no status", d, to)
 			}
 		}
-		if d.Supersedable() != d.Cancellable() {
+		if (d.Supersedable() || d == DeployBlocked) != d.Cancellable() {
 			t.Errorf("%s: supersedable %v, cancellable %v", d, d.Supersedable(), d.Cancellable())
 		}
 		if d.Supersedable() && !d.CanMove(DeploySuperseded) {

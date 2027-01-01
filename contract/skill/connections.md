@@ -155,11 +155,16 @@ and keep a client library from encoding it again. Unleashed, for example, signs 
         Accept: application/json
 ```
 
-A connection works once a person has set its keys: nobody allows it as well, in production or
-in previews, and one with no key works at once. A deploy waits with `GRANT_NEEDED` only while a
-key is unset, when a key would go to a host it has never gone to, or when the key is one this
-app does not use yet: relay its names and link to the human, and say plainly where each key
-goes. A connection a person paused or revoked stays so until that person allows it again.
+A connection that only reads (`GET` and `HEAD`) works once a person has set its keys: nobody
+allows it as well, in production or in previews, and one with no key works at once. Every other
+method can change something in the other system, so a person allows it the first time, whoever
+deploys, and is asked again only when the call's address, method, path or body changes. A search
+that uses `POST` is asked about once too. The person sees each call's `name` with its method and
+path under it, so name a call for what it does ("Refund an order"). A deploy waits with
+`GRANT_NEEDED` while such a call is not allowed, a key is unset, a key would go to a host it has
+never gone to, or the key is one this app does not use yet: relay its names and link to the
+human, and say plainly what each call changes and where each key goes. A connection a person
+paused or revoked stays so until that person allows it again.
 Use a connection for every outside API whose key the app should not hold; one with no key can
 still be a connection, with an empty `auth`. The broker's own refusals carry the header
 `Whisk-Broker: refused` and an error code (`CONNECTION_NOT_GRANTED`, `CONNECTION_PAUSED`,
@@ -172,7 +177,9 @@ private key; the human presses "Make key pair" on the connections page and uploa
 certificate it offers. When the system wants a person to sign in and allow the app (Xero,
 MYOB, QuickBooks, Google, Microsoft: "OAuth", "Connect to Xero"), name `auth.sign_in` with a `label` (the
 system's name, for its "Sign in to …" button), its `authorize` and `token` addresses, the client ID and secret as `{secret.NAME}` and the scopes
-(include the one that keeps the sign-in, such as `offline_access`), and put `Bearer {token}` in a
+(include the one that keeps the sign-in, such as `offline_access`). The system shows its own
+consent page for every scope added later, so ask at the first sign-in for the read scopes the
+business is likely to need from it, and for a scope that writes only when an operation uses it. Put `Bearer {token}` in a
 header; tell the human to register an app with the system whose redirect URI is
 `https://auth.whisk.run/connections/callback`, set its ID and secret, and press "Sign in" on
 the connections page once they allow it. Until then calls are `CONNECTION_SIGN_IN_NEEDED`;
@@ -201,12 +208,13 @@ $WHISK_SERVICE_TOKEN` and a body that is a connection block as JSON:
 It answers the connection with `url` (call it as you would `WHISK_CONNECTION_<NAME>_URL`, with
 `Whisk-Service-Token`), `state` for production and `previews` (`waiting`, `sign_in_needed`,
 `granted`, `paused`, `revoked`), `unset` (the keys a person still sets) and `grant_url`. Show the
-person `grant_url`: there they set the keys and sign in if the system asks, and the connection
-works. Until then calls are `CONNECTION_NOT_GRANTED`. Every rule above holds: the same
+person `grant_url`: there they set the keys, allow the calls that make changes and sign in if the system
+asks, and the connection works. Until then calls are `CONNECTION_NOT_GRANTED`. Every rule above holds: the same
 recipes, limits, pause and audit, and the app never sees a key. Name a connection after the
 system (`stripe`, `hubspot`) and its keys by the system's usual names (`STRIPE_API_KEY`), so a
 key another app of the business holds can be shared instead of pasted again. Sending the same
 name again replaces it; a key sent to a new host stops its calls until a person allows that,
+a new call that makes changes waits for a person while the calls already allowed keep working,
 and anything else about it changes at once. `GET $WHISK_PROPOSED_CONNECTIONS_URL`
 lists them and `DELETE …/<name>` withdraws one, revoking it and deleting keys only it used. A
 name declared under `connections` always wins (`CONNECTION_DECLARED`); a preview may call a

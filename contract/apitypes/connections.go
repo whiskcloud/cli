@@ -98,6 +98,7 @@ type Connection struct {
 	Elsewhere   map[string][]string `json:"elsewhere,omitempty"`
 	Grants      []ConnectionGrant   `json:"grants"`
 	Waiting     bool                `json:"waiting"`
+	Declined    bool                `json:"declined,omitempty"`
 	Why         string              `json:"why,omitempty"`
 	Keypair     *ConnectionKeypair  `json:"keypair,omitempty"`
 	AI          *ConnectionAI       `json:"ai,omitempty"`
@@ -148,6 +149,10 @@ type GrantConnectionRequest struct {
 	LimitPerMinute int                   `json:"limit_per_minute,omitempty"`
 	LimitPerDay    int                   `json:"limit_per_day,omitempty"`
 	SpendCap       *connect.SpendCap     `json:"spend_cap,omitempty"`
+}
+
+type DeclineConnectionRequest struct {
+	Hash string `json:"spec_hash"`
 }
 
 type SpendCapRequest struct {
