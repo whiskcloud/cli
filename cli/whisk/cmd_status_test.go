@@ -33,6 +33,12 @@ func TestStatusReport(t *testing.T) {
 		t.Errorf("lines %q", view.Lines)
 	}
 
+	app.Memory = &api.AppMemory{LimitBytes: 1 << 30, UsedBytes: 108 << 20, PeakBytes: 900 << 20}
+	full := statusReport(statusInputs{Org: "acme", App: app, Current: current, Now: created}, plain, plain, time.UTC).Lines
+	if len(full) != 4 || full[2] != "  memory 108 MiB now, peak 900 MiB of 1024 MiB (87%); /tmp counts" || !strings.HasPrefix(full[3], "  near the memory limit") {
+		t.Errorf("memory %q", full)
+	}
+
 	empty := statusReport(statusInputs{Org: "acme", App: api.App{Slug: "crm", State: "running"}}, plain, plain, time.UTC)
 	if empty.Result["deploy"] != (*api.Deploy)(nil) || empty.Result["needs_human"] != nil || empty.Result["packages"] != nil || empty.Block != nil ||
 		len(empty.Lines) != 2 || empty.Lines[1] != "  no deploy yet; run whisk deploy" {

@@ -55,7 +55,7 @@ func (s *session) status(*cobra.Command, []string) error {
 	if err != nil {
 		return err
 	}
-	view := statusReport(statusInputs{Org: org, App: a, Current: current, Packages: s.includedPackages(client, org, app), Page: secretsURL(s.dashboard(), org, app)},
+	view := statusReport(statusInputs{Org: org, App: a, Current: current, Packages: s.includedPackages(client, org, app), Page: secretsURL(s.dashboard(), org, app), Now: time.Now()},
 		s.printer.Bold, s.printer.Bad, time.Local)
 	s.printer.Result(view.Result, func(w io.Writer) {
 		for _, line := range view.Lines {

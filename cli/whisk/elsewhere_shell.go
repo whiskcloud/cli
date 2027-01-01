@@ -36,5 +36,5 @@ func addAlias(root *cobra.Command, a commandAlias) {
 	if err != nil {
 		return
 	}
-	c.Aliases = slices.Concat(c.Aliases, []string{a.Alias})
+	c.Aliases = slices.Concat(c.Aliases, a.Aliases)
 }

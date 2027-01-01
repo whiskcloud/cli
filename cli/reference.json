@@ -2225,11 +2225,11 @@
  },
  {
   "name": "status",
-  "short": "The app's state, current deploy, URL and anything waiting on a human",
+  "short": "The app's state, memory, current deploy, URL and anything waiting on a human",
   "commands": [
    {
     "usage": "whisk status",
-    "short": "The app's state, current deploy, URL and anything waiting on a human"
+    "short": "The app's state, memory, current deploy, URL and anything waiting on a human"
    }
   ]
  },

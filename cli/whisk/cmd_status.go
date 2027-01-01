@@ -17,7 +17,7 @@ import (
 func statusCommand(run func(*cobra.Command, []string) error) *cobra.Command {
 	return &cobra.Command{
 		Use:   "status",
-		Short: "The app's state, current deploy, URL and anything waiting on a human",
+		Short: "The app's state, memory, current deploy, URL and anything waiting on a human",
 		Args:  cobra.NoArgs,
 		RunE:  run,
 	}
@@ -60,6 +60,7 @@ type statusInputs struct {
 	Current  *api.Deploy
 	Packages api.Packages
 	Page     string
+	Now      time.Time
 }
 
 type statusView struct {
@@ -77,12 +78,16 @@ func statusReport(in statusInputs, bold, bad func(string) string, loc *time.Loca
 		entry("packages", in.Packages.Included, packagesSummary(in.Packages)),
 		entry("needs_human", block != nil, blockBody(block)),
 	)
-	return statusView{Result: result, Lines: statusLines(in.Org, a, in.Current, packagesLine(in.Packages), bold, bad, loc), Block: block}
+	return statusView{Result: result, Lines: slices.Concat(statusLines(in.Org, a, in.Current, packagesLine(in.Packages), bold, bad, loc), indented(memoryLines(a.Memory, in.Now))), Block: block}
 }
 
 func statusLines(org string, a api.App, current *api.Deploy, packages string, bold, bad func(string) string, loc *time.Location) []string {
 	head := fmt.Sprintf("%s/%s  %s  %s", org, a.Slug, bold(orDash(string(a.State))), a.URL)
 	return slices.Concat([]string{head}, deployLines(current, bad, loc), problemLines(a, bad, loc), lo.Compact([]string{lo.Ternary(packages != "", "  "+packages, "")}))
+}
+
+func indented(lines []string) []string {
+	return lo.Map(lines, func(l string, _ int) string { return "  " + l })
 }
 
 func deployLines(current *api.Deploy, bad func(string) string, loc *time.Location) []string {
