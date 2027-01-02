@@ -11,6 +11,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/whisk-run/cli/internal/api"
 	"github.com/whisk-run/contract/webhook"
 
 	"github.com/whisk-run/cli/internal/safefile"
@@ -79,13 +80,28 @@ func (s *session) listWebhookEvents(cmd *cobra.Command, args []string) error {
 	if err != nil {
 		return err
 	}
+	source, err := s.askedSource(client, org, app, args)
+	if err != nil {
+		return err
+	}
 	limit, _ := cmd.Flags().GetInt("limit")
-	list, err := client.WebhookEvents(s.ctx, org, app, args[0], limit)
+	list, err := client.WebhookEvents(s.ctx, org, app, source, limit)
 	if err != nil {
 		return wrap(err)
 	}
-	s.printer.Result(map[string]any{"org": org, "app": app, "source": args[0], "events": list}, func(w io.Writer) { s.printBlocks(w, webhookEventBlocks(args[0], list, time.Local)) })
+	s.printer.Result(map[string]any{"org": org, "app": app, "source": source, "events": list}, func(w io.Writer) { s.printBlocks(w, webhookEventBlocks(source, list, time.Local)) })
 	return nil
+}
+
+func (s *session) askedSource(client *api.Client, org, app string, args []string) (string, error) {
+	for _, name := range args {
+		return name, nil
+	}
+	sources, err := client.ListWebhooks(s.ctx, org, app)
+	if err != nil {
+		return "", wrap(err)
+	}
+	return onlySource(sources)
 }
 
 func (s *session) replayWebhook(cmd *cobra.Command, args []string) error {

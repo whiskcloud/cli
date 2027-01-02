@@ -2474,8 +2474,8 @@
     ]
    },
    {
-    "usage": "whisk webhooks events \u003csource\u003e",
-    "short": "What a source received, newest first",
+    "usage": "whisk webhooks events [source]",
+    "short": "What a source received, newest first; the source may be left out when the app has one",
     "flags": [
      {
       "name": "--limit int",

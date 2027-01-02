@@ -52,11 +52,24 @@ the provider appears in whisk webhooks list once that push has landed.`,
 
 func webhooksEventsCommand(run func(*cobra.Command, []string) error) *cobra.Command {
 	return &cobra.Command{
-		Use:   "events <source>",
-		Short: "What a source received, newest first",
-		Args:  cobra.ExactArgs(1),
+		Use:   "events [source]",
+		Short: "What a source received, newest first; the source may be left out when the app has one",
+		Args:  cobra.MaximumNArgs(1),
 		RunE:  run,
 	}
+}
+
+func onlySource(sources []api.Source) (string, error) {
+	names := lo.Map(sources, func(w api.Source, _ int) string { return w.Name })
+	switch len(names) {
+	case 0:
+		return "", &output.Error{Code: "NOT_FOUND", Message: "The app has no webhook sources, so nothing has been received.",
+			Fix: "Add one with whisk webhooks add <name>, then deploy.", Exit: output.ExitError}
+	case 1:
+		return names[0], nil
+	}
+	return "", &output.Error{Code: "INVALID_REQUEST", Message: "The app has more than one webhook source: " + strings.Join(names, ", ") + ".",
+		Fix: "Name one, as in whisk webhooks events " + names[0] + ".", Exit: output.ExitValidation}
 }
 
 func webhooksReplayCommand(run func(*cobra.Command, []string) error) *cobra.Command {

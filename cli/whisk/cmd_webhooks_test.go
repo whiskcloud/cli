@@ -5,6 +5,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/whisk-run/cli/internal/api"
 	"github.com/whisk-run/cli/internal/output"
 	"github.com/whisk-run/contract/manifest"
 )
@@ -100,5 +101,22 @@ func TestAddWebhookEntryTextRefusals(t *testing.T) {
 	}
 	if got := manifestMissing("/w/whisk.yaml"); got.Code != "MANIFEST_INVALID" || got.Message != "whisk.yaml was not found at /w/whisk.yaml." {
 		t.Errorf("%+v", got)
+	}
+}
+
+func TestOnlySource(t *testing.T) {
+	for _, c := range []struct {
+		sources []api.Source
+		want    string
+		says    string
+	}{
+		{nil, "", "no webhook sources"},
+		{[]api.Source{{Name: "stripe"}}, "stripe", ""},
+		{[]api.Source{{Name: "stripe"}, {Name: "github"}}, "", "stripe, github"},
+	} {
+		got, err := onlySource(c.sources)
+		if got != c.want || (err == nil) != (c.says == "") || (err != nil && !strings.Contains(err.Error(), c.says)) {
+			t.Errorf("%v: got %q, %v", c.sources, got, err)
+		}
 	}
 }
