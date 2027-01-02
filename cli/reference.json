@@ -826,8 +826,8 @@
     ]
    },
    {
-    "usage": "whisk db schema [--env name] [--database name]",
-    "short": "Print the database's tables, columns, keys and estimated row counts",
+    "usage": "whisk db schema [table...] [--env name] [--database name]",
+    "short": "Print the database's tables, or the ones named, with columns, keys and estimated row counts",
     "flags": [
      {
       "name": "--database string",

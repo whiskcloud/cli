@@ -171,9 +171,13 @@ func dbSchemaCmd(s *session) *cobra.Command {
 		if err != nil {
 			return err
 		}
-		sc, err := client.DatabaseSchema(s.ctx, org, app, environment, database)
+		all, err := client.DatabaseSchema(s.ctx, org, app, environment, database)
 		if err != nil {
 			return wrap(err)
+		}
+		sc, missing := tablesNamed(all, args)
+		if missing != nil {
+			return missing
 		}
 		s.printer.Result(map[string]any{"org": org, "app": app, "environment": sc.Environment, "database": sc.Database, "postgres": sc.Postgres, "tables": sc.Tables, "truncated": sc.Truncated}, func(w io.Writer) {
 			fmt.Fprint(w, schemaText(sc, s.printer.Bold, s.printer.Dim))

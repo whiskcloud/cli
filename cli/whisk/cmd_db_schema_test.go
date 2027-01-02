@@ -2,8 +2,11 @@ package whisk
 
 import (
 	"io/fs"
+	"slices"
 	"syscall"
 	"testing"
+
+	"github.com/samber/lo"
 
 	"github.com/whisk-run/cli/internal/api"
 	"github.com/whisk-run/contract/apitypes"
@@ -32,6 +35,38 @@ func TestSchemaText(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			if got := schemaText(c.in, bold, dim); got != c.want {
 				t.Errorf("got %q want %q", got, c.want)
+			}
+		})
+	}
+}
+
+func TestTablesNamed(t *testing.T) {
+	table := func(schema, name string) apitypes.DatabaseTable {
+		return apitypes.DatabaseTable{Schema: schema, Name: name}
+	}
+	all := api.DBSchema{Database: "main", Truncated: true, Tables: []apitypes.DatabaseTable{table("public", "notes"), table("public", "jobs"), table("old", "notes")}}
+	for _, c := range []struct {
+		name    string
+		ask     []string
+		want    []string
+		refused string
+	}{
+		{"none named", nil, []string{"public.notes", "public.jobs", "old.notes"}, ""},
+		{"a name in two schemas", []string{"notes"}, []string{"public.notes", "old.notes"}, ""},
+		{"with its schema", []string{"old.notes", "jobs"}, []string{"public.jobs", "old.notes"}, ""},
+		{"one that is missing", []string{"jobs", "nope"}, nil, "main has no table nope among its first 3."},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			got, refused := tablesNamed(all, c.ask)
+			if refused != nil || c.refused != "" {
+				if refused == nil || refused.Message != c.refused {
+					t.Fatalf("got %v want %q", refused, c.refused)
+				}
+				return
+			}
+			names := lo.Map(got.Tables, func(d apitypes.DatabaseTable, _ int) string { return d.Schema + "." + d.Name })
+			if !slices.Equal(names, c.want) {
+				t.Errorf("got %v want %v", names, c.want)
 			}
 		})
 	}

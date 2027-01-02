@@ -73,6 +73,27 @@ func schemaText(sc api.DBSchema, bold, dim func(string) string) string {
 	return strings.Join(slices.Concat(head, tables, tail), "\n") + "\n"
 }
 
+func tablesNamed(sc api.DBSchema, names []string) (api.DBSchema, *output.Error) {
+	if len(names) == 0 {
+		return sc, nil
+	}
+	missing := lo.Reject(names, func(n string, _ int) bool {
+		return lo.ContainsBy(sc.Tables, func(t apitypes.DatabaseTable) bool { return tableIs(t, n) })
+	})
+	if len(missing) > 0 {
+		return sc, output.New("NOT_FOUND", sc.Database+" has no table "+strings.Join(missing, ", ")+lo.Ternary(sc.Truncated, fmt.Sprintf(" among its first %d", len(sc.Tables)), "")+".",
+			"Run whisk db schema with no table to list them all.", map[string]any{"tables": missing})
+	}
+	return api.DBSchema{Environment: sc.Environment, Database: sc.Database, Postgres: sc.Postgres,
+		Tables: lo.Filter(sc.Tables, func(t apitypes.DatabaseTable, _ int) bool {
+			return lo.ContainsBy(names, func(n string) bool { return tableIs(t, n) })
+		})}, nil
+}
+
+func tableIs(t apitypes.DatabaseTable, name string) bool {
+	return name == t.Name || name == t.Schema+"."+t.Name
+}
+
 func tableRows(t apitypes.DatabaseTable) string {
 	switch {
 	case t.Kind != "table":
@@ -89,9 +110,9 @@ func columnLine(col apitypes.DatabaseColumn) string {
 
 func schemaCommand(run func(*cobra.Command, []string) error) *cobra.Command {
 	return &cobra.Command{
-		Use:   "schema [--env name] [--database name]",
-		Short: "Print the database's tables, columns, keys and estimated row counts",
-		Args:  cobra.NoArgs,
+		Use:   "schema [table...] [--env name] [--database name]",
+		Short: "Print the database's tables, or the ones named, with columns, keys and estimated row counts",
+		Args:  cobra.ArbitraryArgs,
 		RunE:  run,
 	}
 }

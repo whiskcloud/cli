@@ -13,6 +13,8 @@ func TestAnUnknownCommandNamesWhereThatWordIs(t *testing.T) {
 		{"a group's word that lives at the top", "access", "whisk apps", "There is no whisk apps access. Run whisk access; add --help to see what it takes."},
 		{"a top word that lives in a group", "files", "whisk", "There is no whisk files. Run whisk restore files; add --help to see what it takes."},
 		{"a word nowhere", "teleport", "whisk", ""},
+		{"a program of its own", "git", "whisk", toolsOfTheirOwn["whisk git"]},
+		{"that program's name in a group", "git", "whisk apps", ""},
 	}
 	for _, tc := range cases {
 		if got := elsewhereHint(tc.word, tc.here, paths); got != tc.want {
